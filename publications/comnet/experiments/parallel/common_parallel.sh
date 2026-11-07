@@ -12,7 +12,11 @@ for _k in $_cfg_keys; do
         eval "_preset_${_k}=\${${_k}}"
     fi
 done
-source "${SCRIPT_DIR}/group${GROUP}.env"
+while IFS='=' read -r _key _value; do
+    [ -n "$_key" ] || continue
+    _value="${_value#\"}"
+    printf -v "$_key" '%s' "${_value%\"}"
+done < "${SCRIPT_DIR}/group${GROUP}.env"
 for _k in $_cfg_keys; do
     _p="_preset_${_k}"
     if [ -n "${!_p+set}" ]; then
@@ -20,7 +24,7 @@ for _k in $_cfg_keys; do
         unset "${_p}"
     fi
 done
-unset _cfg_keys _k _p
+unset _cfg_keys _k _p _key _value
 
 : "${BROKER_IP:?Set BROKER_IP in group${GROUP}.env}"
 : "${BROKER_SSH_IP:=${BROKER_IP}}"
@@ -31,16 +35,17 @@ unset _cfg_keys _k _p
 
 SSH_USER="${SSH_USER:-bench}"
 RESULTS_DIR="${ROOT_DIR}/results_v2"
-mkdir -p "$RESULTS_DIR"
 
 SSH_OPTS="-o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o ServerAliveCountMax=10 -o ConnectTimeout=20 -o ConnectionAttempts=6"
 SUB_SSH_OPTS="$SSH_OPTS"
 if [ -n "${SUB_PROXY:-}" ]; then
     SUB_SSH_OPTS="$SSH_OPTS -o ProxyJump=${SSH_USER}@${SUB_PROXY}"
 fi
-ssh_broker() { ssh -i "$SSH_KEY_PATH" $SSH_OPTS "${SSH_USER}@${BROKER_SSH_IP}" "$@"; }
-ssh_pub()    { ssh -i "$SSH_KEY_PATH" $SSH_OPTS "${SSH_USER}@${PUB_IP}" "$@"; }
-ssh_sub()    { ssh -i "$SSH_KEY_PATH" $SUB_SSH_OPTS "${SSH_USER}@${SUB_IP}" "$@"; }
+read -ra SSH_OPT_ARGS <<< "$SSH_OPTS"
+read -ra SUB_SSH_OPT_ARGS <<< "$SUB_SSH_OPTS"
+ssh_broker() { ssh -i "$SSH_KEY_PATH" "${SSH_OPT_ARGS[@]}" "${SSH_USER}@${BROKER_SSH_IP}" "$@"; }
+ssh_pub()    { ssh -i "$SSH_KEY_PATH" "${SSH_OPT_ARGS[@]}" "${SSH_USER}@${PUB_IP}" "$@"; }
+ssh_sub()    { ssh -i "$SSH_KEY_PATH" "${SUB_SSH_OPT_ARGS[@]}" "${SSH_USER}@${SUB_IP}" "$@"; }
 REMOTE_EXPERIMENTS_DIR="/opt/mqtt-lib/experiments"
 GCP_PROJECT="${GCP_PROJECT:-$(gcloud config get-value project 2>/dev/null)}"
 GCP_ACCOUNT="${GCP_ACCOUNT:-$(gcloud config get-value account 2>/dev/null)}"
@@ -74,7 +79,7 @@ router_path_state() {
 
 ssh_router() {
     : "${ROUTER_IP:?Set ROUTER_IP in group${GROUP}.env}"
-    ssh -i "$SSH_KEY_PATH" $SSH_OPTS -o ProxyJump="${SSH_USER}@${BROKER_SSH_IP}" "${SSH_USER}@${ROUTER_IP}" "$@"
+    ssh -i "$SSH_KEY_PATH" "${SSH_OPT_ARGS[@]}" -o ProxyJump="${SSH_USER}@${BROKER_SSH_IP}" "${SSH_USER}@${ROUTER_IP}" "$@"
 }
 
 scp_from_sub() {
@@ -241,14 +246,19 @@ run_bench_split() {
     echo "  running (split): ${label}"
 
     local sub_args
-    sub_args=$(echo "$bench_args" | sed "s/--duration ${sub_duration}/--duration ${sub_total}/")
-    sub_args=$(echo "$sub_args" | sed 's/--publishers [0-9]*/--publishers 0/')
+    sub_args="${bench_args/--duration ${sub_duration}/--duration ${sub_total}}"
+    if [[ $sub_args =~ --publishers\ [0-9]+ ]]; then
+        sub_args="${sub_args/"${BASH_REMATCH[0]}"/--publishers 0}"
+    fi
     if ! echo "$sub_args" | grep -q -- '--publishers'; then
         sub_args="${sub_args} --publishers 0"
     fi
 
     local pub_args
-    pub_args=$(echo "$bench_args" | sed 's/--subscribers [0-9]*/--subscribers 0/')
+    pub_args="$bench_args"
+    if [[ $pub_args =~ --subscribers\ [0-9]+ ]]; then
+        pub_args="${pub_args/"${BASH_REMATCH[0]}"/--subscribers 0}"
+    fi
     if ! echo "$pub_args" | grep -q -- '--subscribers'; then
         pub_args="${pub_args} --subscribers 0"
     fi
