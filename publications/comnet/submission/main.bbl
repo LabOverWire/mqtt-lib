@@ -1,4 +1,4 @@
-\begin{thebibliography}{24}
+\begin{thebibliography}{27}
 \expandafter\ifx\csname natexlab\endcsname\relax\def\natexlab#1{#1}\fi
 \providecommand{\url}[1]{\texttt{#1}}
 \providecommand{\href}[2]{#2}
@@ -158,6 +158,12 @@
   draft-rtpfolks-quic-rtp-over-quic-01, IETF}.
 \newblock \URLprefix
   \url{https://datatracker.ietf.org/doc/html/draft-rtpfolks-quic-rtp-over-quic}.
+%Type = Misc
+\bibitem[{Pauly et~al.(2022)Pauly, Kinnear and Schinazi}]{rfc9221}
+\bibinfo{author}{Pauly, T.}, \bibinfo{author}{Kinnear, E.},
+  \bibinfo{author}{Schinazi, D.}, \bibinfo{year}{2022}.
+\newblock \bibinfo{title}{An unreliable datagram extension to {QUIC}}.
+\newblock \bibinfo{howpublished}{RFC 9221}.
 %Type = Inproceedings
 \bibitem[{Scharf and Kiesel(2006)}]{scharf2006hol}
 \bibinfo{author}{Scharf, M.}, \bibinfo{author}{Kiesel, S.},
@@ -167,6 +173,19 @@
   Telecommunications Conference (GLOBECOM 2006)}, \bibinfo{publisher}{IEEE},
   \bibinfo{address}{San Francisco, CA, USA}.
 \newblock \DOIprefix\doi{10.1109/GLOCOM.2006.333}.
+%Type = Misc
+\bibitem[{Shelby et~al.(2014)Shelby, Hartke and Bormann}]{rfc7252}
+\bibinfo{author}{Shelby, Z.}, \bibinfo{author}{Hartke, K.},
+  \bibinfo{author}{Bormann, C.}, \bibinfo{year}{2014}.
+\newblock \bibinfo{title}{The constrained application protocol ({CoAP})}.
+\newblock \bibinfo{howpublished}{RFC 7252}.
+%Type = Misc
+\bibitem[{Stanford-Clark and Truong(2013)}]{mqttsn}
+\bibinfo{author}{Stanford-Clark, A.}, \bibinfo{author}{Truong, H.L.},
+  \bibinfo{year}{2013}.
+\newblock \bibinfo{title}{{MQTT} for sensor networks ({MQTT-SN}) protocol
+  specification version 1.2}.
+\newblock \bibinfo{howpublished}{IBM}.
 %Type = Misc
 \bibitem[{Thomson and Turner(2021)}]{rfc9001}
 \bibinfo{author}{Thomson, M.}, \bibinfo{author}{Turner, S.},
