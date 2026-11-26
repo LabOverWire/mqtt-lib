@@ -16,6 +16,7 @@ SWEEP_CONFIGS = [
 ]
 LEGACY_CONFIGS = ["tcp", "tls", "quic-main"]
 HOL_CONFIGS = ["tcp", "quic-ctl", "quic-ptopic", "quic-ppub"]
+QOS1_CONFIGS = ["tcp-q1", "tls-q1", "quic-main-q1"]
 FIELDS = [
     "order",
     "phase",
@@ -31,6 +32,8 @@ FIELDS = [
 CAPPED_CONFIGS = ["quic-ppub", "quic-main-ppub", "quic-ctl"]
 CAPPED_RATES = [1250, 2500, 5000, 10000, 20000]
 PACED_RATES = [2500, 20000, 0]
+PAYLOADS = [64, 256, 1024, 4096]
+PAYLOAD_LOSSES = [0, 1, 5]
 
 
 def row(
@@ -179,7 +182,39 @@ def hol(rng):
     return rows
 
 
-def build(phase, group, block):
+def qos1(rng, runs):
+    rows = []
+    for run in range(1, runs + 1):
+        losses = LOSSES[:]
+        rng.shuffle(losses)
+        for loss in losses:
+            block = [
+                row("qos1", "router", config, loss, run)
+                for config in LEGACY_CONFIGS + QOS1_CONFIGS
+            ]
+            rng.shuffle(block)
+            rows += block
+    return rows
+
+
+def payload(rng, runs):
+    rows = []
+    for run in range(1, runs + 1):
+        block = [
+            {
+                **row("payload", "single", config, loss, run, workload="hol"),
+                "payload": size,
+            }
+            for size in PAYLOADS
+            for loss in PAYLOAD_LOSSES
+            for config in HOL_CONFIGS
+        ]
+        rng.shuffle(block)
+        rows += block
+    return rows
+
+
+def build(phase, group, block, runs):
     rng = random.Random(f"03e-{phase}-g{group}-b{block}")
     builders = {
         "calib": lambda: calibration("calib"),
@@ -193,6 +228,8 @@ def build(phase, group, block):
         "hol": lambda: hol(rng),
         "bcfleet": lambda: buildcheck("bcfleet", block, rng),
         "bclater": lambda: buildcheck("bclater", block, rng),
+        "qos1": lambda: qos1(rng, runs),
+        "payload": lambda: payload(rng, runs),
     }
     rows = builders[phase]()
     for index, entry in enumerate(rows, start=1):
@@ -218,9 +255,12 @@ def main():
             "paced",
             "bcfleet",
             "bclater",
+            "qos1",
+            "payload",
         ],
     )
     parser.add_argument("--block", type=int, default=1)
+    parser.add_argument("--runs", type=int, default=15)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.out.exists():
@@ -228,9 +268,10 @@ def main():
         return
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=FIELDS, lineterminator="\n")
+        fields = FIELDS + ["payload"] if args.phase == "payload" else FIELDS
+        writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
         writer.writeheader()
-        writer.writerows(build(args.phase, args.group, args.block))
+        writer.writerows(build(args.phase, args.group, args.block, args.runs))
     print(f"wrote {args.out}")
 
 

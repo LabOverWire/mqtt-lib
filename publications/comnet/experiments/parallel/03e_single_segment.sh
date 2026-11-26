@@ -2,7 +2,7 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common_parallel.sh"
 
-: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|bcfleet|bclater}"
+: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|bcfleet|bclater|qos1|payload}"
 : "${ROUTER_IP:?Set ROUTER_IP in group${GROUP}.env}"
 : "${ROUTER_HOP_US:?Set ROUTER_HOP_US (measured router one-way delay, microseconds) in group${GROUP}.env}"
 : "${PUB_INTERNAL_IP:?Set PUB_INTERNAL_IP in group${GROUP}.env}"
@@ -13,7 +13,24 @@ if [ "$ROUTER_HOP_US" -lt 0 ] || [ "$ROUTER_HOP_US" -ge 10000 ]; then
     exit 1
 fi
 
-if [ "$PHASE" = "capped" ]; then
+RESULTS_DIR="${ROOT_DIR}/results-v5"
+PLAN_RUNS=""
+revision_phase() {
+    case "$1" in
+        qos1|payload) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+if revision_phase "$PHASE"; then
+    : "${REVISION_BUILD_SHA:?Set REVISION_BUILD_SHA to the sha256 of the revision mqttv5 build installed on broker, pub and sub}"
+    RESULTS_DIR="${RESULTS_OVERRIDE:-${ROOT_DIR}/results-revision}"
+    PLAN_RUNS="${RUNS_OVERRIDE:-5}"
+fi
+if [ "$PHASE" = "qos1" ]; then
+    EXPERIMENT="03i_qos1_g${GROUP}"
+elif [ "$PHASE" = "payload" ]; then
+    EXPERIMENT="03j_payload_g${GROUP}"
+elif [ "$PHASE" = "capped" ]; then
     EXPERIMENT="03f_capped_g${GROUP}"
 elif [ "$PHASE" = "paced" ]; then
     EXPERIMENT="03g_paced_g${GROUP}"
@@ -22,9 +39,11 @@ elif [ "$PHASE" = "bcfleet" ] || [ "$PHASE" = "bclater" ]; then
 else
     EXPERIMENT="03e_single_segment_g${GROUP}"
 fi
-RESULTS_DIR="${ROOT_DIR}/results-v5"
+if revision_phase "$PHASE"; then
+    python3 -I "${SCRIPT_DIR}/results_guard.py" "$RESULTS_DIR" "${ROOT_DIR}/results-v5"
+fi
 OUTPUT_DIR="${RESULTS_DIR}/${EXPERIMENT}"
-PLAN="${OUTPUT_DIR}/plan_${PHASE}${BLOCK:+_b${BLOCK}}.csv"
+PLAN="${OUTPUT_DIR}/plan_${PHASE}${BLOCK:+_b${BLOCK}}${PLAN_RUNS:+_n${PLAN_RUNS}}.csv"
 MANIFEST="${OUTPUT_DIR}/manifest.csv"
 REMOTE_DIR="$REMOTE_EXPERIMENTS_DIR"
 mkdir -p "$OUTPUT_DIR"
@@ -52,6 +71,9 @@ declare -A CLIENT_ARGS=(
     [quic-ctl]="${QUIC_URL} --quic-stream-strategy control-only"
     [quic-ptopic]="${QUIC_URL} --quic-stream-strategy per-topic"
     [quic-ppub]="${QUIC_URL} --quic-stream-strategy per-publish"
+    [tcp-q1]="--url mqtt://${BROKER_IP}:1883"
+    [tls-q1]="--url mqtts://${BROKER_IP}:8883 ${CA}"
+    [quic-main-q1]="${QUIC_URL} --quic-stream-strategy control-only"
 )
 declare -A BROKER_EXTRA=(
     [tcp]=""
@@ -62,6 +84,9 @@ declare -A BROKER_EXTRA=(
     [quic-ctl]="--quic-delivery-strategy control-only"
     [quic-ptopic]="--quic-delivery-strategy per-topic"
     [quic-ppub]="--quic-delivery-strategy per-publish"
+    [tcp-q1]=""
+    [tls-q1]=""
+    [quic-main-q1]=""
 )
 declare -A BASE_DELAY_US=([tput]=10000 [hol]=25000)
 RERUN_SHA="7c65659d5e768d8a38f251bfbdb96c0ee9bdcaa79e2fd5eda36ac4f644377a07"
@@ -72,7 +97,9 @@ rated_phase() {
         *) return 1 ;;
     esac
 }
-if [ "$PHASE" = "bcfleet" ]; then
+if revision_phase "$PHASE"; then
+    EXPECTED_SHA="$REVISION_BUILD_SHA"
+elif [ "$PHASE" = "bcfleet" ] || ! rated_phase "$PHASE"; then
     EXPECTED_SHA="$RERUN_SHA"
 else
     EXPECTED_SHA="$FOLLOWUP_SHA"
@@ -80,7 +107,6 @@ fi
 if rated_phase "$PHASE"; then
     MANIFEST_HEADER="label,order,phase,mode,config,loss,run,workload,router_probe,broker_probe,rate,delay_us,router_hop_us,router_guard,path_state,ilb_health,ilb_health_after,started,finished,binary_sha,broker_flags,bench_args"
 else
-    EXPECTED_SHA="$RERUN_SHA"
     MANIFEST_HEADER="label,order,phase,mode,config,loss,run,workload,router_probe,broker_probe,delay_us,router_hop_us,router_guard,path_state,ilb_health,ilb_health_after,started,finished,broker_flags,bench_args"
 fi
 SKIPPED=0
@@ -307,8 +333,11 @@ run_recorded() {
 }
 
 run_line() {
-    local order="$1" phase="$2" mode="$3" config="$4" loss="$5" run="$6" workload="$7" router_probe="$8" broker_probe="$9" rate="${10:-0}"
+    local order="$1" phase="$2" mode="$3" config="$4" loss="$5" run="$6" workload="$7" router_probe="$8" broker_probe="$9" rate="${10:-0}" payload="${11:-}"
     local label="${phase}_${mode}_${config}_loss${loss}pct_run${run}"
+    if [ -n "$payload" ]; then
+        label="${phase}_${mode}_${config}_p${payload}_loss${loss}pct_run${run}"
+    fi
     if rated_phase "$phase"; then
         label="${phase}_${mode}_${config}_r${rate}_loss${loss}pct_run${run}"
     fi
@@ -321,11 +350,16 @@ run_line() {
     local bench_args
     if [ "$workload" = "hol" ]; then
         bench_args="${CLIENT_ARGS[$config]} ${HOL_ARGS}"
+    elif [[ "$config" == *-q1 ]]; then
+        bench_args="${CLIENT_ARGS[$config]} ${TPUT_ARGS/--qos 0/--qos 1}"
     else
         bench_args="${CLIENT_ARGS[$config]} ${TPUT_ARGS}"
     fi
     if [ "$rate" -gt 0 ]; then
         bench_args="${bench_args} --rate ${rate}"
+    fi
+    if [ -n "$payload" ]; then
+        bench_args="${bench_args/--payload-size 256/--payload-size ${payload}}"
     fi
     echo "[${EXPERIMENT}] #${order} ${label} delay=${delay_us}us"
 
@@ -408,13 +442,13 @@ case "$PHASE" in
         ;;
 esac
 
-python3 "${SCRIPT_DIR}/03e_plan.py" --group "$GROUP" --phase "$PHASE" ${BLOCK:+--block "$BLOCK"} --out "$PLAN"
+python3 "${SCRIPT_DIR}/03e_plan.py" --group "$GROUP" --phase "$PHASE" ${BLOCK:+--block "$BLOCK"} ${PLAN_RUNS:+--runs "$PLAN_RUNS"} --out "$PLAN"
 deploy_scripts
 preflight
 
-while IFS=, read -r order phase mode config loss run workload router_probe broker_probe rate; do
+while IFS=, read -r order phase mode config loss run workload router_probe broker_probe rate payload; do
     [ "$order" = "order" ] && continue
-    run_line "$order" "$phase" "$mode" "$config" "$loss" "$run" "$workload" "$router_probe" "$broker_probe" "${rate%$'\r'}" < /dev/null
+    run_line "$order" "$phase" "$mode" "$config" "$loss" "$run" "$workload" "$router_probe" "$broker_probe" "${rate%$'\r'}" "${payload%$'\r'}" < /dev/null
 done < "$PLAN"
 
 if [ "$SKIPPED" -gt 0 ]; then
