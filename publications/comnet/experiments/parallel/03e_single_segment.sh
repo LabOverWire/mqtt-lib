@@ -59,6 +59,7 @@ fi
 CA="--ca-cert /opt/mqtt-certs/ca.pem"
 BROKER_BASE="--tls-cert /opt/mqtt-certs/server.pem --tls-key /opt/mqtt-certs/server.key --quic-host 0.0.0.0:14567"
 TPUT_ARGS="--mode throughput --duration 60 --warmup 5 --payload-size 256 --qos 0 --publishers 16 --subscribers 8 --inflight 64"
+PAYLOAD_BYTES_PER_SEC=$((500 * 256))
 HOL_ARGS="--mode hol-blocking --topics 8 --duration 60 --warmup 5 --payload-size 256 --rate 500 --trace-dir /tmp/hol-traces"
 QUIC_URL="--url quic://${BROKER_IP}:14567 ${CA}"
 
@@ -360,6 +361,7 @@ run_line() {
     fi
     if [ -n "$payload" ]; then
         bench_args="${bench_args/--payload-size 256/--payload-size ${payload}}"
+        bench_args="${bench_args/--rate 500/--rate $((PAYLOAD_BYTES_PER_SEC / payload))}"
     fi
     echo "[${EXPERIMENT}] #${order} ${label} delay=${delay_us}us"
 

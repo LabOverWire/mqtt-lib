@@ -24,7 +24,7 @@ case "$ACTION" in
                 dev) dev="${hop[$((i + 1))]}" ;;
             esac
         done
-        ip route replace "${DST}/32" ${via:+via "$via"} dev "$dev" rto_min lock "${RTO_MIN_MS}ms"
+        ip route replace "${DST}/32" ${via:+via "$via"} dev "$dev" rto_min "${RTO_MIN_MS}ms"
         ip route flush cache
         show
         ;;

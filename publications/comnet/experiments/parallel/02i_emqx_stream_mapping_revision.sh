@@ -5,7 +5,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/common_parallel.sh"
 EXPERIMENT="02i_emqx_stream_mapping"
 LOSSES=(0 1 2 5)
 DELAY=25
-RUNS_PER_DATAPOINT=15
+RUNS_PER_DATAPOINT="${RUNS_OVERRIDE:-15}"
 TOPICS=8
 RATE=500
 PAYLOAD=256

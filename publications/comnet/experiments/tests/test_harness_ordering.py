@@ -8,10 +8,15 @@ import pytest
 
 EXPERIMENTS = Path(__file__).resolve().parent.parent
 PARALLEL = EXPERIMENTS / "parallel"
-BROKER_HOST = "35.197.5.208"
-PUB_HOST = "136.86.210.25"
-SUB_HOST = "136.67.121.123"
-ROUTER_HOST = "10.138.0.31"
+GROUP_ENV = dict(
+    re.match(r'^([A-Z_]+)="([^"]*)"$', line).groups()
+    for line in (PARALLEL / "group1.env").read_text().splitlines()
+    if re.match(r'^[A-Z_]+="[^"]*"$', line)
+)
+BROKER_HOST = GROUP_ENV["BROKER_SSH_IP"]
+PUB_HOST = GROUP_ENV["PUB_IP"]
+SUB_HOST = GROUP_ENV["SUB_IP"]
+ROUTER_HOST = GROUP_ENV["ROUTER_IP"]
 SHA = "f" * 64
 
 SSH_STUB = r"""#!/usr/bin/env bash
@@ -223,6 +228,8 @@ def test_payload_phase_runs_per_packet_cells_with_each_payload(mock):
     for row in rows:
         size = re.search(r"--payload-size (\d+)", row["bench_args"])[1]
         assert row["bench_args"].count("--payload-size") == 1
+        assert row["bench_args"].count("--rate") == 1
+        assert f"--rate {500 * 256 // int(size)}" in row["bench_args"]
         assert row["label"] == (
             f"payload_single_{row['config']}_p{size}_loss{row['loss']}pct_run1"
         )
@@ -381,7 +388,7 @@ def rto_min(tmp_path, *args, existing=""):
     ]
 
 
-def test_rto_min_adds_locked_host_route_and_deletes_it(tmp_path):
+def test_rto_min_adds_host_route_and_deletes_it(tmp_path):
     rto_min(tmp_path, "apply", "10.138.0.22", "50")
     rto_min(
         tmp_path,
@@ -393,10 +400,10 @@ def test_rto_min_adds_locked_host_route_and_deletes_it(tmp_path):
     log = rto_min(tmp_path, "restore", "10.138.0.22")
     assert log == [
         "route get 10.138.0.22",
-        "route replace 10.138.0.22/32 via 10.138.0.1 dev ens4 rto_min lock 50ms",
+        "route replace 10.138.0.22/32 via 10.138.0.1 dev ens4 rto_min 50ms",
         "route flush cache",
         "route get 10.138.0.22",
-        "route replace 10.138.0.22/32 via 10.138.0.1 dev ens4 rto_min lock 50ms",
+        "route replace 10.138.0.22/32 via 10.138.0.1 dev ens4 rto_min 50ms",
         "route flush cache",
         "route del 10.138.0.22/32",
         "route flush cache",
