@@ -547,13 +547,25 @@ struct PendingDisconnects {
 
 pub(crate) struct DisconnectRequests {
     waiting: watch::Sender<PendingDisconnects>,
+    stopped_connect: std::sync::atomic::AtomicBool,
 }
 
 impl DisconnectRequests {
     fn new() -> Self {
         Self {
             waiting: watch::channel(PendingDisconnects::default()).0,
+            stopped_connect: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn stopped_the_last_connect(&self) -> bool {
+        self.stopped_connect
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn record_connect_outcome(&self, stopped: bool) {
+        self.stopped_connect
+            .store(stopped, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(crate) fn begin(self: &Arc<Self>) -> DisconnectRequest {
@@ -964,14 +976,17 @@ impl DirectClientInner {
     async fn exchange_connect_unless_disconnected(
         &self,
         mut transport: TransportType,
-    ) -> Result<(crate::packet::connack::ConnAckPacket, TransportType)> {
+    ) -> std::result::Result<
+        Result<(crate::packet::connack::ConnAckPacket, TransportType)>,
+        MqttError,
+    > {
         let mut between_packets = false;
         let exchanged = tokio::select! {
             connack = self.exchange_connect(&mut transport, &mut between_packets) => Ok(connack),
             graceful = self.disconnect_requests.requested_graceful() => Err(graceful),
         };
         match exchanged {
-            Ok(connack) => Ok((connack?, transport)),
+            Ok(connack) => Ok(connack.map(|connack| (connack, transport))),
             Err(graceful) => Err(self
                 .close_cancelled_connect(transport, between_packets && graceful)
                 .await),
@@ -1040,8 +1055,16 @@ impl DirectClientInner {
     /// Returns an error if the operation fails
     pub async fn connect(&mut self, transport: TransportType) -> Result<ConnectResult> {
         self.reset_connection_runtime(b"reconnect").await;
+        self.disconnect_requests.record_connect_outcome(false);
 
-        let (connack, mut transport) = self.exchange_connect_unless_disconnected(transport).await?;
+        let (connack, mut transport) =
+            match self.exchange_connect_unless_disconnected(transport).await {
+                Ok(exchanged) => exchanged?,
+                Err(stopped) => {
+                    self.disconnect_requests.record_connect_outcome(true);
+                    return Err(stopped);
+                }
+            };
 
         if connack.reason_code == ReasonCode::UseAnotherServer
             || connack.reason_code == ReasonCode::ServerMoved

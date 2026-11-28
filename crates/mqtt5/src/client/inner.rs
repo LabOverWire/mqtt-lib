@@ -769,7 +769,8 @@ impl MqttClient {
                 ConnectAttempt::Finished(Ok(result))
             }
             Err(e)
-                if inner.disconnect_requests.pending()
+                if inner.disconnect_requests.stopped_the_last_connect()
+                    || inner.disconnect_requests.pending()
                     || matches!(
                         e,
                         MqttError::ConnectionRefused(
