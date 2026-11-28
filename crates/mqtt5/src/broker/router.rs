@@ -2532,6 +2532,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_message_replacing_a_broker_sys_topic_takes_a_slot() {
+        let router = MessageRouter::new().with_retained_limits(1, 0);
+        let mut sys = PublishPacket::new("$SYS/broker/uptime", &b"1"[..], QoS::AtMostOnce);
+        sys.retain = true;
+        router.route_sys_message(&sys).await;
+        assert!(!router.retained_store_full("limits/a").await);
+        retain(&router, "$SYS/broker/uptime", b"x").await;
+        assert_eq!(
+            retained_payload(&router, "$SYS/broker/uptime").await,
+            Some(Bytes::from_static(b"x"))
+        );
+        assert!(router.retained_store_full("limits/a").await);
+    }
+
+    #[tokio::test]
+    async fn a_client_deleting_a_broker_sys_topic_leaves_the_client_count_unchanged() {
+        let router = MessageRouter::new().with_retained_limits(1, 0);
+        let mut sys = PublishPacket::new("$SYS/broker/uptime", &b"1"[..], QoS::AtMostOnce);
+        sys.retain = true;
+        router.route_sys_message(&sys).await;
+        retain(&router, "limits/a", b"x").await;
+        retain(&router, "$SYS/broker/uptime", b"").await;
+        assert_eq!(retained_payload(&router, "$SYS/broker/uptime").await, None);
+        assert_eq!(router.retained_count().await, 1);
+        assert!(router.retained_store_full("limits/b").await);
+    }
+
+    #[tokio::test]
     async fn updated_retained_limits_apply_to_later_messages() {
         let router = MessageRouter::new();
         retain(&router, "limits/a", b"x").await;
