@@ -173,6 +173,30 @@ async fn publish_with_id(
     payload: &[u8],
     packet_id: u16,
 ) {
+    let (packet, len) = publish_packet(version, qos, retain, topic, payload, packet_id);
+    stream
+        .write_all(&packet[..len])
+        .await
+        .expect("send PUBLISH");
+}
+
+async fn resend_qos2(stream: &mut TcpStream, version: u8) {
+    let (mut packet, len) = publish_packet(version, 2, false, ALLOWED, SMALL, PACKET_ID);
+    packet[0] |= 0x08;
+    stream
+        .write_all(&packet[..len])
+        .await
+        .expect("send PUBLISH");
+}
+
+fn publish_packet(
+    version: u8,
+    qos: u8,
+    retain: bool,
+    topic: &str,
+    payload: &[u8],
+    packet_id: u16,
+) -> ([u8; MAX_PACKET], usize) {
     let topic = topic.as_bytes();
     let topic_len = u16::try_from(topic.len()).expect("topic length");
     let mut packet = [0u8; MAX_PACKET];
@@ -193,7 +217,7 @@ async fn publish_with_id(
     at += payload.len();
     packet[0] = 0x30 | (qos << 1) | u8::from(retain);
     packet[1] = u8::try_from(at - 2).expect("remaining length");
-    stream.write_all(&packet[..at]).await.expect("send PUBLISH");
+    (packet, at)
 }
 
 async fn assert_accepted(stream: &mut TcpStream, qos: u8) {
@@ -334,7 +358,7 @@ async fn resent_qos2_publish_is_acknowledged(config: BrokerConfig, version: u8) 
     let mut stream = connect(running.addr, version, "qos2-resend").await;
     publish(&mut stream, version, 2, false, ALLOWED, SMALL).await;
     assert_accepted(&mut stream, 2).await;
-    publish(&mut stream, version, 2, false, ALLOWED, SMALL).await;
+    resend_qos2(&mut stream, version).await;
     let pubrec = read_packet(&mut stream)
         .await
         .expect("PUBREC for a PUBLISH whose PUBREL is still awaited [MQTT-4.3.3-10]");

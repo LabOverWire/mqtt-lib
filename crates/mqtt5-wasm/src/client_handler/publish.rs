@@ -127,7 +127,9 @@ impl WasmClientHandler {
 
     fn awaiting_pubrel(&self, publish: &PublishPacket) -> Option<u16> {
         let packet_id = publish.packet_id.filter(|id| {
-            publish.qos == QoS::ExactlyOnce && self.inflight_publishes.contains_key(id)
+            publish.dup
+                && publish.qos == QoS::ExactlyOnce
+                && self.inflight_publishes.contains_key(id)
         })?;
         debug!(
             packet_id,

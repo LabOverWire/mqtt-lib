@@ -138,7 +138,9 @@ impl ClientHandler {
 
     fn awaiting_pubrel(&self, publish: &PublishPacket) -> Option<u16> {
         publish.packet_id.filter(|id| {
-            publish.qos == QoS::ExactlyOnce && self.inflight_publishes.contains_key(id)
+            publish.dup
+                && publish.qos == QoS::ExactlyOnce
+                && self.inflight_publishes.contains_key(id)
         })
     }
 

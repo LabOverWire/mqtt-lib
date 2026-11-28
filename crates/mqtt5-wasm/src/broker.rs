@@ -3434,7 +3434,9 @@ mod tests {
             .add_acl_rule("*".to_string(), "ok/#".to_string(), "deny".to_string())
             .await
             .unwrap();
-        let resent = v311_answer_then_ping(&client, &refusal_publish(2, "ok/x", false)).await;
+        let mut duplicate = refusal_publish(2, "ok/x", false);
+        duplicate[0] |= 0x08;
+        let resent = v311_answer_then_ping(&client, &duplicate).await;
         assert_eq!(
             resent,
             [0x50, 0x02, 0, 7, 0xD0, 0x00],
