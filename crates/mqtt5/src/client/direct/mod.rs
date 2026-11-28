@@ -545,6 +545,13 @@ struct PendingDisconnects {
     graceful: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelledConnectEnding {
+    SayGoodbye,
+    Close,
+    Abandon,
+}
+
 pub(crate) struct DisconnectRequests {
     waiting: watch::Sender<PendingDisconnects>,
     stopped_connect: std::sync::atomic::AtomicBool,
@@ -987,19 +994,27 @@ impl DirectClientInner {
         };
         match exchanged {
             Ok(connack) => Ok(connack.map(|connack| (connack, transport))),
-            Err(graceful) => Err(self
-                .close_cancelled_connect(transport, between_packets && graceful)
-                .await),
+            Err(graceful) => {
+                let ending = match (between_packets, graceful) {
+                    (false, _) => CancelledConnectEnding::Abandon,
+                    (true, true) => CancelledConnectEnding::SayGoodbye,
+                    (true, false) => CancelledConnectEnding::Close,
+                };
+                Err(self.close_cancelled_connect(transport, ending).await)
+            }
         }
     }
 
     async fn close_cancelled_connect(
         &self,
         transport: TransportType,
-        say_goodbye: bool,
+        ending: CancelledConnectEnding,
     ) -> MqttError {
-        tracing::debug!("CLIENT: Disconnect requested while waiting for CONNACK");
-        let farewell = say_goodbye.then(|| {
+        tracing::debug!(
+            ?ending,
+            "CLIENT: Disconnect requested while waiting for CONNACK"
+        );
+        let farewell = (ending == CancelledConnectEnding::SayGoodbye).then(|| {
             Packet::Disconnect(crate::packet::disconnect::DisconnectPacket::new(
                 ReasonCode::Success,
             ))
@@ -1008,10 +1023,16 @@ impl DirectClientInner {
             #[cfg(feature = "transport-quic")]
             TransportType::Quic(quic) => match (*quic).into_split() {
                 Ok(split) => {
-                    let writer =
-                        UnifiedWriter::quic_control(split.send, Arc::new(split.connection));
-                    if let Err(e) = self.within_packet_limit(writer.close(farewell)).await {
-                        tracing::debug!("Failed to close a cancelled QUIC connect: {e}");
+                    if ending == CancelledConnectEnding::Abandon {
+                        split
+                            .connection
+                            .close(0u32.into(), b"connect cancelled mid-packet");
+                    } else {
+                        let writer =
+                            UnifiedWriter::quic_control(split.send, Arc::new(split.connection));
+                        if let Err(e) = self.within_packet_limit(writer.close(farewell)).await {
+                            tracing::debug!("Failed to close a cancelled QUIC connect: {e}");
+                        }
                     }
                     let endpoint = split.endpoint;
                     tokio::spawn(async move {
@@ -1028,6 +1049,7 @@ impl DirectClientInner {
                 }
                 Err(e) => tracing::debug!("Failed to split a cancelled QUIC connect: {e}"),
             },
+            other if ending == CancelledConnectEnding::Abandon => drop(other),
             mut other => {
                 if let Some(disconnect) = farewell {
                     if let Err(e) = self
