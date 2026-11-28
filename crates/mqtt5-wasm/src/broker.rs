@@ -3421,6 +3421,28 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn a_v311_qos_2_resend_awaiting_pubrel_gets_pubrec_after_a_deny_rule() {
+        let broker = broker();
+        let client = v311_connected(&broker, "v4-resend").await;
+        let accepted = v311_answer_then_ping(&client, &refusal_publish(2, "ok/x", false)).await;
+        assert_eq!(
+            accepted,
+            [0x50, 0x02, 0, 7, 0xD0, 0x00],
+            "PUBREC, then PINGRESP"
+        );
+        broker
+            .add_acl_rule("*".to_string(), "ok/#".to_string(), "deny".to_string())
+            .await
+            .unwrap();
+        let resent = v311_answer_then_ping(&client, &refusal_publish(2, "ok/x", false)).await;
+        assert_eq!(
+            resent,
+            [0x50, 0x02, 0, 7, 0xD0, 0x00],
+            "PUBREC for a PUBLISH whose PUBREL is still awaited [MQTT-4.3.3-10]"
+        );
+    }
+
+    #[wasm_bindgen_test]
     async fn an_unauthorized_qos_1_publish_gets_a_reason_code_on_v5() {
         let broker = broker();
         broker

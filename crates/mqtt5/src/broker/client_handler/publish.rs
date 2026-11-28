@@ -55,9 +55,18 @@ impl ClientHandler {
     pub(super) async fn handle_publish(&mut self, mut publish: PublishPacket) -> Result<()> {
         let client_id = self.client_id.clone().unwrap();
 
-        self.check_receive_maximum(&client_id, &publish).await?;
         self.resolve_topic_alias(&mut publish)?;
         Self::validate_publish_properties(&publish)?;
+        if let Some(packet_id) = self.awaiting_pubrel(&publish) {
+            debug!(
+                packet_id,
+                "QoS 2 PUBLISH resent before its PUBREL, acknowledged again [MQTT-4.3.3-10]"
+            );
+            let mut pubrec = PubRecPacket::new(packet_id);
+            pubrec.reason_code = ReasonCode::Success;
+            return self.write_to_client(Packet::PubRec(pubrec)).await;
+        }
+        self.check_receive_maximum(&client_id, &publish).await?;
 
         let payload_size = publish.payload.len();
         self.stats.publish_received(payload_size);
@@ -122,6 +131,12 @@ impl ClientHandler {
                 self.route_publish_by_qos(modified, &client_id).await
             }
         }
+    }
+
+    fn awaiting_pubrel(&self, publish: &PublishPacket) -> Option<u16> {
+        publish.packet_id.filter(|id| {
+            publish.qos == QoS::ExactlyOnce && self.inflight_publishes.contains_key(id)
+        })
     }
 
     async fn check_receive_maximum(

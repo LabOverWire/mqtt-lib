@@ -23,6 +23,9 @@ impl WasmClientHandler {
         writer: &SharedWriter,
     ) -> Result<()> {
         self.resolve_topic_alias(&mut publish, writer)?;
+        if let Some(packet_id) = self.awaiting_pubrel(&publish) {
+            return Self::write_packet(&Packet::PubRec(PubRecPacket::new(packet_id)), writer);
+        }
         let client_id = self.client_id.as_ref().ok_or_else(|| {
             MqttError::ProtocolError("no client id for this connection".to_string())
         })?;
@@ -120,6 +123,17 @@ impl WasmClientHandler {
         }
 
         Ok(())
+    }
+
+    fn awaiting_pubrel(&self, publish: &PublishPacket) -> Option<u16> {
+        let packet_id = publish.packet_id.filter(|id| {
+            publish.qos == QoS::ExactlyOnce && self.inflight_publishes.contains_key(id)
+        })?;
+        debug!(
+            packet_id,
+            "QoS 2 PUBLISH resent before its PUBREL, acknowledged again [MQTT-4.3.3-10]"
+        );
+        Some(packet_id)
     }
 
     fn resolve_topic_alias(

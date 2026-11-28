@@ -161,6 +161,18 @@ async fn publish(
     topic: &str,
     payload: &[u8],
 ) {
+    publish_with_id(stream, version, qos, retain, topic, payload, PACKET_ID).await;
+}
+
+async fn publish_with_id(
+    stream: &mut TcpStream,
+    version: u8,
+    qos: u8,
+    retain: bool,
+    topic: &str,
+    payload: &[u8],
+    packet_id: u16,
+) {
     let topic = topic.as_bytes();
     let topic_len = u16::try_from(topic.len()).expect("topic length");
     let mut packet = [0u8; MAX_PACKET];
@@ -170,7 +182,7 @@ async fn publish(
     packet[at..at + topic.len()].copy_from_slice(topic);
     at += topic.len();
     if qos > 0 {
-        packet[at..at + 2].copy_from_slice(&PACKET_ID.to_be_bytes());
+        packet[at..at + 2].copy_from_slice(&packet_id.to_be_bytes());
         at += 2;
     }
     if version == V5 {
@@ -279,9 +291,69 @@ async fn receive_maximum_exceeded_closes_a_v311_connection_without_disconnect() 
     let mut stream = connect(running.addr, V311, "v311-receive-max").await;
     publish(&mut stream, V311, 2, false, ALLOWED, SMALL).await;
     assert_accepted(&mut stream, 2).await;
-    publish(&mut stream, V311, 2, false, "allowed/other", SMALL).await;
+    publish_with_id(
+        &mut stream,
+        V311,
+        2,
+        false,
+        "allowed/other",
+        SMALL,
+        PACKET_ID + 1,
+    )
+    .await;
     assert_closed_without_answer(&mut stream).await;
     running.stop().await;
+}
+
+async fn resent_qos2_publish_is_acknowledged(config: BrokerConfig, version: u8) {
+    let running = start(config).await;
+    let mut stream = connect(running.addr, version, "qos2-resend").await;
+    publish(&mut stream, version, 2, false, ALLOWED, SMALL).await;
+    assert_accepted(&mut stream, 2).await;
+    publish(&mut stream, version, 2, false, ALLOWED, SMALL).await;
+    let pubrec = read_packet(&mut stream)
+        .await
+        .expect("PUBREC for a PUBLISH whose PUBREL is still awaited [MQTT-4.3.3-10]");
+    assert_eq!(pubrec.header, 0x50, "PUBREC");
+    assert_eq!(
+        pubrec.body(),
+        PACKET_ID.to_be_bytes(),
+        "positive PUBREC with only the packet identifier"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn v311_qos2_resend_awaiting_pubrel_is_acknowledged_past_the_rate_limit() {
+    resent_qos2_publish_is_acknowledged(
+        BrokerConfig {
+            max_message_rate_per_client: 1,
+            ..BrokerConfig::default()
+        },
+        V311,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn v311_qos2_resend_awaiting_pubrel_is_acknowledged_at_the_receive_maximum() {
+    resent_qos2_publish_is_acknowledged(
+        BrokerConfig::default().with_server_receive_maximum(1),
+        V311,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn v5_qos2_resend_awaiting_pubrel_is_acknowledged_past_the_rate_limit() {
+    resent_qos2_publish_is_acknowledged(
+        BrokerConfig {
+            max_message_rate_per_client: 1,
+            ..BrokerConfig::default()
+        },
+        V5,
+    )
+    .await;
 }
 
 #[tokio::test]
