@@ -39,8 +39,7 @@ impl CliResult {
 pub fn ensure_cli_built() {
     static READY: std::sync::Once = std::sync::Once::new();
     READY.call_once(|| {
-        let cli_binary = get_cli_binary_path();
-        if !cli_binary.exists() {
+        if !get_cli_binary_path().exists() {
             let workspace_root = find_workspace_root();
             let output = Command::new("cargo")
                 .current_dir(&workspace_root)
@@ -54,7 +53,7 @@ pub fn ensure_cli_built() {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        let warm_up = Command::new(&cli_binary)
+        let warm_up = Command::new(get_cli_binary_path())
             .arg("--version")
             .output()
             .expect("Failed to run CLI");
