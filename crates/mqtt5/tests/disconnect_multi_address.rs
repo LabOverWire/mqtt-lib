@@ -125,7 +125,10 @@ async fn cancel_quic_connect_to(host: &str) {
     let client = MqttClient::with_options(
         ConnectOptions::new("cancel-quic").with_automatic_reconnect(false),
     );
-    client.set_tls_config(None, None, Some(cert)).await;
+    client
+        .set_tls_config(None, None, Some(cert))
+        .await
+        .expect("test CA loads");
     client
         .set_quic_connect_timeout(Duration::from_secs(8))
         .await;

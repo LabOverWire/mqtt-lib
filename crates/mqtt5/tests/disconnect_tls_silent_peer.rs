@@ -56,7 +56,8 @@ async fn disconnect_against_silent_tls_peer(will_size: usize) -> (Duration, Stri
             None,
             Some(std::fs::read(certs().join("ca.pem")).unwrap()),
         )
-        .await;
+        .await
+        .expect("test CA loads");
     let connecting = client.clone();
     let url = format!("mqtts://localhost:{}", addr.port());
     let connect = tokio::spawn(async move { connecting.connect(&url).await });

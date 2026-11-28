@@ -98,7 +98,10 @@ async fn disconnect_during_connack_on_a_severed_quic_link_returns_within_about_o
     let client = MqttClient::with_options(
         ConnectOptions::new("cancel-severed").with_automatic_reconnect(false),
     );
-    client.set_tls_config(None, None, Some(cert)).await;
+    client
+        .set_tls_config(None, None, Some(cert))
+        .await
+        .expect("test CA loads");
     client.set_quic_server_name("127.0.0.1", "localhost").await;
     let connecting = client.clone();
     let url = format!("quics://127.0.0.1:{}", relay.port());

@@ -115,7 +115,8 @@ async fn cancel_during_connack(topic: &str, abort_instead: bool) -> (usize, Stri
     );
     client
         .set_tls_config(None, None, Some(broker.cert.clone()))
-        .await;
+        .await
+        .expect("test CA loads");
     client.set_quic_server_name("127.0.0.1", "localhost").await;
     let connecting = client.clone();
     let url = format!("quics://127.0.0.1:{}", relay.port());
