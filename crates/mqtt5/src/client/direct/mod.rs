@@ -832,6 +832,7 @@ impl DirectClientInner {
         &self,
         auth: AuthPacket,
         transport: &mut TransportType,
+        between_packets: &mut bool,
     ) -> Result<()> {
         tracing::debug!("CLIENT: Got AUTH with reason code: {:?}", auth.reason_code);
 
@@ -858,8 +859,10 @@ impl DirectClientInner {
                 match response {
                     AuthResponse::Continue(data) => {
                         let auth_packet = AuthPacket::continue_authentication(method, Some(data))?;
+                        *between_packets = false;
                         self.within_packet_limit(transport.write_packet(Packet::Auth(auth_packet)))
                             .await?;
+                        *between_packets = true;
                     }
                     AuthResponse::Success => {
                         tracing::debug!(
@@ -907,6 +910,7 @@ impl DirectClientInner {
     async fn wait_for_connack(
         &self,
         transport: &mut TransportType,
+        between_packets: &mut bool,
     ) -> Result<crate::packet::connack::ConnAckPacket> {
         let mut auth_steps = 0;
         loop {
@@ -922,7 +926,8 @@ impl DirectClientInner {
                         ));
                     }
                     auth_steps += 1;
-                    self.handle_connect_auth(auth, transport).await?;
+                    self.handle_connect_auth(auth, transport, between_packets)
+                        .await?;
                 }
                 Packet::ConnAck(connack) => {
                     tracing::debug!(
@@ -943,32 +948,32 @@ impl DirectClientInner {
     async fn exchange_connect(
         &self,
         transport: &mut TransportType,
-        connect_written: &mut bool,
+        between_packets: &mut bool,
     ) -> Result<crate::packet::connack::ConnAckPacket> {
         let connect_packet = self.sendable_connect_packet().await?;
 
         self.within_packet_limit(transport.write_packet(connect_packet))
             .await?;
-        *connect_written = true;
+        *between_packets = true;
 
         tracing::debug!("CLIENT: Waiting for CONNACK or AUTH");
 
-        self.wait_for_connack(transport).await
+        self.wait_for_connack(transport, between_packets).await
     }
 
     async fn exchange_connect_unless_disconnected(
         &self,
         mut transport: TransportType,
     ) -> Result<(crate::packet::connack::ConnAckPacket, TransportType)> {
-        let mut connect_written = false;
+        let mut between_packets = false;
         let exchanged = tokio::select! {
-            connack = self.exchange_connect(&mut transport, &mut connect_written) => Ok(connack),
+            connack = self.exchange_connect(&mut transport, &mut between_packets) => Ok(connack),
             graceful = self.disconnect_requests.requested_graceful() => Err(graceful),
         };
         match exchanged {
             Ok(connack) => Ok((connack?, transport)),
             Err(graceful) => Err(self
-                .close_cancelled_connect(transport, connect_written && graceful)
+                .close_cancelled_connect(transport, between_packets && graceful)
                 .await),
         }
     }

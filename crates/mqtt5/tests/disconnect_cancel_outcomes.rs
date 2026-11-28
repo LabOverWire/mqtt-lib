@@ -5,8 +5,8 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
-#[tokio::test]
-async fn withdrawn_graceful_disconnect_during_connack_wait() {
+#[tokio::test(flavor = "current_thread")]
+async fn a_disconnect_withdrawn_before_the_connect_task_runs_leaves_it_waiting() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let client = MqttClient::with_options(
@@ -37,7 +37,7 @@ async fn withdrawn_graceful_disconnect_during_connack_wait() {
     let sent_disconnect = rest.first() == Some(&0xE0);
     assert!(
         !finished,
-        "a dropped disconnect future cancelled the connect: ready_at_first_poll={ready} outcome={outcome:?} sent_disconnect={sent_disconnect}"
+        "a disconnect future dropped before the connect task ran cancelled the connect: ready_at_first_poll={ready} outcome={outcome:?} sent_disconnect={sent_disconnect}"
     );
 }
 

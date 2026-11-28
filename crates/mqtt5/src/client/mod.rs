@@ -399,7 +399,9 @@ impl MqttClient {
     /// Once the client has started closing the connection, dropping the returned future
     /// does not stop it: the disconnect finishes in the background and still fires
     /// [`ConnectionEvent::Disconnected`]. Dropped before that,
-    /// it leaves the client connected.
+    /// it leaves a connected client connected. A connect that is waiting for its CONNACK
+    /// stops as soon as the returned future is first polled, and returns an error, even
+    /// if the future is dropped afterwards.
     ///
     /// # Errors
     ///
