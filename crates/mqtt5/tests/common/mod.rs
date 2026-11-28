@@ -26,18 +26,23 @@ pub fn find_workspace_root() -> PathBuf {
 
 #[allow(dead_code)]
 pub fn get_cli_binary_path() -> PathBuf {
-    let target_dir = std::env::current_exe()
+    let binary = format!("mqttv5{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
         .ok()
         .and_then(|test_binary| {
             test_binary
                 .ancestors()
-                .nth(3)
-                .map(std::path::Path::to_path_buf)
+                .skip(3)
+                .take(2)
+                .map(|target_dir| target_dir.join("release").join(&binary))
+                .find(|candidate| candidate.exists())
         })
-        .unwrap_or_else(|| find_workspace_root().join("target"));
-    target_dir
-        .join("release")
-        .join(format!("mqttv5{}", std::env::consts::EXE_SUFFIX))
+        .unwrap_or_else(|| {
+            find_workspace_root()
+                .join("target")
+                .join("release")
+                .join(&binary)
+        })
 }
 
 #[allow(dead_code)]
