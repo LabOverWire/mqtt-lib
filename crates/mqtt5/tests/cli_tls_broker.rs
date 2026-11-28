@@ -2,12 +2,17 @@
 
 mod common;
 use common::{find_workspace_root, get_cli_binary_path};
+
+fn cli_binary() -> std::path::PathBuf {
+    common::cli_helpers::ensure_cli_built();
+    get_cli_binary_path()
+}
 use mqtt5::time::Duration;
 use tokio::process::Command;
 
 fn tls_broker_command(tls_host: &str) -> Command {
     let workspace_root = find_workspace_root();
-    let mut command = Command::new(get_cli_binary_path());
+    let mut command = Command::new(cli_binary());
     command
         .arg("broker")
         .arg("--tls-cert")

@@ -3,11 +3,16 @@
 mod common;
 use common::{find_workspace_root, get_cli_binary_path, TestBroker};
 
+fn cli_binary() -> std::path::PathBuf {
+    common::cli_helpers::ensure_cli_built();
+    get_cli_binary_path()
+}
+
 #[tokio::test]
 async fn test_cli_tcp_transport() {
     let broker = TestBroker::start().await;
 
-    let result = tokio::process::Command::new(get_cli_binary_path())
+    let result = tokio::process::Command::new(cli_binary())
         .args([
             "pub",
             "--url",
@@ -30,7 +35,7 @@ async fn test_cli_tls_transport() {
     let broker = TestBroker::start_with_tls().await;
     let ca_cert = find_workspace_root().join("test_certs/ca.pem");
 
-    let result = tokio::process::Command::new(get_cli_binary_path())
+    let result = tokio::process::Command::new(cli_binary())
         .args([
             "pub",
             "--url",
@@ -56,7 +61,7 @@ async fn test_cli_tls_transport() {
 
 #[tokio::test]
 async fn test_cli_url_custom_ports() {
-    let tcp_result = tokio::process::Command::new(get_cli_binary_path())
+    let tcp_result = tokio::process::Command::new(cli_binary())
         .args([
             "pub",
             "--url",
@@ -77,7 +82,7 @@ async fn test_cli_url_custom_ports() {
         "Should try to connect to custom port"
     );
 
-    let tls_result = tokio::process::Command::new(get_cli_binary_path())
+    let tls_result = tokio::process::Command::new(cli_binary())
         .args([
             "pub",
             "--url",
@@ -105,7 +110,7 @@ async fn test_cli_url_custom_ports() {
 
 #[tokio::test]
 async fn test_cli_transport_help() {
-    let pub_help = tokio::process::Command::new(get_cli_binary_path())
+    let pub_help = tokio::process::Command::new(cli_binary())
         .args(["pub", "--help"])
         .output()
         .await
