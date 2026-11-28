@@ -305,6 +305,30 @@ async fn receive_maximum_exceeded_closes_a_v311_connection_without_disconnect() 
     running.stop().await;
 }
 
+#[tokio::test]
+async fn v5_receive_maximum_is_checked_before_a_topic_alias() {
+    let running = start(BrokerConfig::default().with_server_receive_maximum(1)).await;
+    let mut stream = connect(running.addr, V5, "v5-receive-max-alias").await;
+    publish(&mut stream, V5, 2, false, ALLOWED, SMALL).await;
+    assert_accepted(&mut stream, 2).await;
+    let [high, low] = (PACKET_ID + 1).to_be_bytes();
+    let mut packet = [0u8; 25];
+    packet[..4].copy_from_slice(&[0x34, 23, 0x00, 13]);
+    packet[4..17].copy_from_slice(ALLOWED.as_bytes());
+    packet[17..19].copy_from_slice(&[high, low]);
+    packet[19..23].copy_from_slice(&[0x03, 0x23, 0x00, 0x00]);
+    packet[23..].copy_from_slice(SMALL);
+    stream.write_all(&packet).await.expect("send PUBLISH");
+    let disconnect = read_packet(&mut stream).await.expect("DISCONNECT");
+    assert_eq!(disconnect.header, 0xe0, "DISCONNECT");
+    assert_eq!(
+        disconnect.body()[0],
+        0x93,
+        "Receive Maximum exceeded, not the invalid Topic Alias 0"
+    );
+    running.stop().await;
+}
+
 async fn resent_qos2_publish_is_acknowledged(config: BrokerConfig, version: u8) {
     let running = start(config).await;
     let mut stream = connect(running.addr, version, "qos2-resend").await;
