@@ -33,7 +33,7 @@ impl WasmClientHandler {
 
         let authorized = self
             .auth_provider
-            .authorize_publish(client_id, self.user_id.as_deref(), &publish.topic_name)
+            .authorize_publish(self.identity(client_id), &publish.topic_name)
             .await;
 
         if !authorized {

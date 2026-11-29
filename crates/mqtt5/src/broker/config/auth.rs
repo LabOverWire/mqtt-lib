@@ -207,8 +207,8 @@ pub struct JwtIssuerConfig {
     pub default_roles: Vec<String>,
     #[serde(default)]
     pub trusted_role_claims: Vec<String>,
-    /// Has no effect: a user's federated roles are kept until the user's next authentication
-    /// replaces them. Accepted so that configurations that set it still load.
+    /// Has no effect: each connection has the federated roles of its own token, for as long as
+    /// it lasts. Accepted so that configurations that set it still load.
     #[serde(default = "default_session_scoped_roles")]
     pub session_scoped_roles: bool,
     #[serde(default)]

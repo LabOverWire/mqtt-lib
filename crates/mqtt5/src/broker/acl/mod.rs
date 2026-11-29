@@ -5,7 +5,7 @@
 
 pub(crate) mod rules;
 
-pub use rules::{AclRule, FederatedRoleEntry, Permission, Role, RoleRule};
+pub use rules::{AclRule, Permission, Role, RoleRule};
 
 use crate::error::{MqttError, Result};
 use crate::validation::parse_shared_subscription;
@@ -26,7 +26,6 @@ pub struct AclManager {
     rules: Arc<RwLock<Vec<AclRule>>>,
     roles: Arc<RwLock<HashMap<String, Role>>>,
     user_roles: Arc<RwLock<HashMap<String, HashSet<String>>>>,
-    federated_user_roles: Arc<RwLock<HashMap<String, FederatedRoleEntry>>>,
     #[cfg(not(target_arch = "wasm32"))]
     acl_file: Option<std::path::PathBuf>,
     default_permission: RwLock<Permission>,
@@ -45,7 +44,6 @@ impl AclManager {
             rules: Arc::new(RwLock::new(Vec::new())),
             roles: Arc::new(RwLock::new(HashMap::new())),
             user_roles: Arc::new(RwLock::new(HashMap::new())),
-            federated_user_roles: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(not(target_arch = "wasm32"))]
             acl_file: None,
             default_permission: RwLock::new(Permission::Deny),
@@ -58,7 +56,6 @@ impl AclManager {
             rules: Arc::new(RwLock::new(Vec::new())),
             roles: Arc::new(RwLock::new(HashMap::new())),
             user_roles: Arc::new(RwLock::new(HashMap::new())),
-            federated_user_roles: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(not(target_arch = "wasm32"))]
             acl_file: None,
             default_permission: RwLock::new(Permission::ReadWrite),
@@ -77,7 +74,6 @@ impl AclManager {
             rules: Arc::new(RwLock::new(Vec::new())),
             roles: Arc::new(RwLock::new(HashMap::new())),
             user_roles: Arc::new(RwLock::new(HashMap::new())),
-            federated_user_roles: Arc::new(RwLock::new(HashMap::new())),
             acl_file: Some(path.clone()),
             default_permission: RwLock::new(Permission::Deny),
         };
@@ -363,52 +359,47 @@ impl AclManager {
         self.user_roles.write().await.clear();
     }
 
-    pub async fn set_federated_roles(&self, user_id: &str, entry: FederatedRoleEntry) {
-        self.federated_user_roles
-            .write()
-            .await
-            .insert(user_id.to_string(), entry);
-    }
-
-    pub async fn get_federated_roles(&self, user_id: &str) -> Option<FederatedRoleEntry> {
-        self.federated_user_roles.read().await.get(user_id).cloned()
-    }
-
-    pub async fn clear_federated_roles(&self, user_id: &str) {
-        self.federated_user_roles.write().await.remove(user_id);
-    }
-
-    pub async fn clear_session_bound_roles(&self, user_id: &str) {
-        let mut fed_roles = self.federated_user_roles.write().await;
-        if let Some(entry) = fed_roles.get(user_id) {
-            if entry.session_bound {
-                fed_roles.remove(user_id);
-            }
-        }
-    }
-
-    pub async fn check_publish(&self, username: Option<&str>, topic: &str) -> bool {
-        self.check_permission(username, topic, |p| p.allows_write())
+    /// Checks whether the user may publish to the topic. `connection_roles` are the roles the
+    /// connection's credentials gave it, in addition to those this ACL assigns the user.
+    pub async fn check_publish(
+        &self,
+        username: Option<&str>,
+        connection_roles: &[String],
+        topic: &str,
+    ) -> bool {
+        self.check_permission(username, connection_roles, topic, |p| p.allows_write())
             .await
     }
 
     /// A shared subscription is checked as the filter it subscribes to, whatever its group.
-    pub async fn check_subscribe(&self, username: Option<&str>, topic_filter: &str) -> bool {
+    /// `connection_roles` are as for `check_publish`.
+    pub async fn check_subscribe(
+        &self,
+        username: Option<&str>,
+        connection_roles: &[String],
+        topic_filter: &str,
+    ) -> bool {
         let (filter, _) = parse_shared_subscription(topic_filter);
-        self.check_permission(username, filter, |p| p.allows_read())
+        self.check_permission(username, connection_roles, filter, |p| p.allows_read())
             .await
     }
 
     /// Whether a message on `topic` may be sent to a client whose subscription was authorized
     /// when it was made: only a rule that denies the topic withholds it. A rule that only allows
     /// writing doesn't decide: the next rule in the same step does if it is a deny rule.
-    pub async fn check_delivery(&self, username: Option<&str>, topic: &str) -> bool {
+    /// `connection_roles` are as for `check_publish`.
+    pub async fn check_delivery(
+        &self,
+        username: Option<&str>,
+        connection_roles: &[String],
+        topic: &str,
+    ) -> bool {
         let rules = self.rules.read().await;
         if let Some(verdict) = Self::delivery_verdict(&rules, username, topic, false) {
             return verdict;
         }
         if let Some(verdict) = self
-            .role_verdict(username, topic, |p| p.allows_read())
+            .role_verdict(username, connection_roles, topic, |p| p.allows_read())
             .await
         {
             return verdict;
@@ -456,20 +447,22 @@ impl AclManager {
             .is_some_and(|rule| rule.permission.is_deny())
     }
 
-    async fn role_verdict<F>(&self, username: Option<&str>, topic: &str, check: F) -> Option<bool>
+    async fn role_verdict<F>(
+        &self,
+        username: Option<&str>,
+        connection_roles: &[String],
+        topic: &str,
+        check: F,
+    ) -> Option<bool>
     where
         F: Fn(Permission) -> bool,
     {
         if let Some(user) = username {
             let user_roles_map = self.user_roles.read().await;
-            let fed_roles_map = self.federated_user_roles.read().await;
 
             let mut all_assigned_roles: HashSet<String> =
                 user_roles_map.get(user).cloned().unwrap_or_default();
-
-            if let Some(fed_entry) = fed_roles_map.get(user) {
-                all_assigned_roles.extend(fed_entry.roles.iter().cloned());
-            }
+            all_assigned_roles.extend(connection_roles.iter().cloned());
 
             if !all_assigned_roles.is_empty() {
                 let roles_map = self.roles.read().await;
@@ -511,7 +504,13 @@ impl AclManager {
         None
     }
 
-    async fn check_permission<F>(&self, username: Option<&str>, topic: &str, check: F) -> bool
+    async fn check_permission<F>(
+        &self,
+        username: Option<&str>,
+        connection_roles: &[String],
+        topic: &str,
+        check: F,
+    ) -> bool
     where
         F: Fn(Permission) -> bool,
     {
@@ -539,7 +538,10 @@ impl AclManager {
             }
         }
 
-        if let Some(verdict) = self.role_verdict(username, topic, &check).await {
+        if let Some(verdict) = self
+            .role_verdict(username, connection_roles, topic, &check)
+            .await
+        {
             return verdict;
         }
 
@@ -636,8 +638,11 @@ mod tests {
             ))
             .await;
         }
-        assert!(!acl.check_delivery(Some("alice"), "data/secret/x").await);
-        assert!(acl.check_delivery(Some("alice"), "data/open").await);
+        assert!(
+            !acl.check_delivery(Some("alice"), &[], "data/secret/x")
+                .await
+        );
+        assert!(acl.check_delivery(Some("alice"), &[], "data/open").await);
     }
 
     #[tokio::test]
@@ -655,8 +660,8 @@ mod tests {
             ))
             .await;
         }
-        assert!(!acl.check_delivery(None, "data/in/x").await);
-        assert!(acl.check_delivery(None, "other").await);
+        assert!(!acl.check_delivery(None, &[], "data/in/x").await);
+        assert!(acl.check_delivery(None, &[], "other").await);
     }
 
     async fn user_rules(rules: [(&str, Permission); 3]) -> AclManager {
@@ -681,10 +686,10 @@ mod tests {
             ("#", Permission::ReadWrite),
         ])
         .await;
-        assert!(!acl.check_subscribe(Some("alice"), "data/x").await);
-        assert!(!acl.check_delivery(Some("alice"), "data/x").await);
-        assert!(acl.check_publish(Some("alice"), "data/x").await);
-        assert!(acl.check_subscribe(Some("alice"), "other").await);
+        assert!(!acl.check_subscribe(Some("alice"), &[], "data/x").await);
+        assert!(!acl.check_delivery(Some("alice"), &[], "data/x").await);
+        assert!(acl.check_publish(Some("alice"), &[], "data/x").await);
+        assert!(acl.check_subscribe(Some("alice"), &[], "other").await);
     }
 
     #[tokio::test]
@@ -695,9 +700,9 @@ mod tests {
             ("#", Permission::ReadWrite),
         ])
         .await;
-        assert!(!acl.check_publish(Some("alice"), "data/x").await);
-        assert!(acl.check_subscribe(Some("alice"), "data/x").await);
-        assert!(acl.check_publish(Some("alice"), "other").await);
+        assert!(!acl.check_publish(Some("alice"), &[], "data/x").await);
+        assert!(acl.check_subscribe(Some("alice"), &[], "data/x").await);
+        assert!(acl.check_publish(Some("alice"), &[], "other").await);
     }
 
     #[tokio::test]
@@ -708,8 +713,8 @@ mod tests {
             ("#", Permission::Deny),
         ])
         .await;
-        assert!(!acl.check_subscribe(Some("alice"), "data/x").await);
-        assert!(!acl.check_delivery(Some("alice"), "data/x").await);
+        assert!(!acl.check_subscribe(Some("alice"), &[], "data/x").await);
+        assert!(!acl.check_delivery(Some("alice"), &[], "data/x").await);
     }
 
     #[tokio::test]
@@ -741,7 +746,7 @@ mod tests {
             ))
             .await;
             assert_eq!(
-                acl.check_subscribe(None, filter).await,
+                acl.check_subscribe(None, &[], filter).await,
                 granted,
                 "{pattern} for {filter}"
             );
@@ -762,7 +767,7 @@ mod tests {
             ))
             .await;
         }
-        assert!(acl.check_delivery(None, "data/in/x").await);
+        assert!(acl.check_delivery(None, &[], "data/in/x").await);
     }
 
     #[tokio::test]
@@ -774,12 +779,12 @@ mod tests {
             Permission::Deny,
         ))
         .await;
-        assert!(!acl.check_subscribe(Some("ab"), "ab/secret/x").await);
-        assert!(acl.check_subscribe(Some("ab"), "ab/open").await);
-        assert!(!acl.check_subscribe(Some("a/b"), "a/b/secret/x").await);
-        assert!(!acl.check_delivery(Some("a/b"), "a/b/secret/x").await);
-        assert!(!acl.check_subscribe(Some("a+b"), "anything").await);
-        assert!(acl.check_subscribe(None, "anything").await);
+        assert!(!acl.check_subscribe(Some("ab"), &[], "ab/secret/x").await);
+        assert!(acl.check_subscribe(Some("ab"), &[], "ab/open").await);
+        assert!(!acl.check_subscribe(Some("a/b"), &[], "a/b/secret/x").await);
+        assert!(!acl.check_delivery(Some("a/b"), &[], "a/b/secret/x").await);
+        assert!(!acl.check_subscribe(Some("a+b"), &[], "anything").await);
+        assert!(acl.check_subscribe(None, &[], "anything").await);
     }
 
     #[tokio::test]
@@ -791,7 +796,7 @@ mod tests {
             Permission::ReadWrite,
         ))
         .await;
-        assert!(!acl.check_subscribe(Some("a/b"), "a/b/x").await);
+        assert!(!acl.check_subscribe(Some("a/b"), &[], "a/b/x").await);
     }
 
     #[tokio::test]
@@ -803,9 +808,12 @@ mod tests {
             Permission::ReadWrite,
         ))
         .await;
-        assert!(!acl.check_subscribe(Some("$SYS"), "$SYS/#").await);
-        assert!(!acl.check_publish(Some("$SYS"), "$SYS/broker/version").await);
-        assert!(acl.check_subscribe(Some("ab"), "ab/#").await);
+        assert!(!acl.check_subscribe(Some("$SYS"), &[], "$SYS/#").await);
+        assert!(
+            !acl.check_publish(Some("$SYS"), &[], "$SYS/broker/version")
+                .await
+        );
+        assert!(acl.check_subscribe(Some("ab"), &[], "ab/#").await);
     }
 
     #[tokio::test]
@@ -817,8 +825,8 @@ mod tests {
             Permission::Deny,
         ))
         .await;
-        assert!(!acl.check_subscribe(None, "$share/g/secret/x").await);
-        assert!(acl.check_subscribe(None, "$share/g/open/x").await);
+        assert!(!acl.check_subscribe(None, &[], "$share/g/secret/x").await);
+        assert!(acl.check_subscribe(None, &[], "$share/g/open/x").await);
     }
 
     #[tokio::test]
@@ -830,8 +838,8 @@ mod tests {
             Permission::ReadWrite,
         ))
         .await;
-        assert!(acl.check_subscribe(None, "$share/g/open/x").await);
-        assert!(!acl.check_subscribe(None, "$share/g/other/x").await);
+        assert!(acl.check_subscribe(None, &[], "$share/g/open/x").await);
+        assert!(!acl.check_subscribe(None, &[], "$share/g/other/x").await);
     }
 
     #[tokio::test]
@@ -843,15 +851,15 @@ mod tests {
             Permission::ReadWrite,
         ))
         .await;
-        assert!(!acl.check_subscribe(None, "$share/g/open/x").await);
+        assert!(!acl.check_subscribe(None, &[], "$share/g/open/x").await);
     }
 
     #[tokio::test]
     async fn test_acl_basic_operations() {
         let acl = AclManager::new();
 
-        assert!(!acl.check_publish(Some("alice"), "sensors/temp").await);
-        assert!(!acl.check_subscribe(Some("alice"), "sensors/+").await);
+        assert!(!acl.check_publish(Some("alice"), &[], "sensors/temp").await);
+        assert!(!acl.check_subscribe(Some("alice"), &[], "sensors/+").await);
 
         acl.add_rule(AclRule::new(
             "alice".to_string(),
@@ -860,8 +868,11 @@ mod tests {
         ))
         .await;
 
-        assert!(!acl.check_publish(Some("alice"), "sensors/temp").await);
-        assert!(acl.check_subscribe(Some("alice"), "sensors/temp").await);
+        assert!(!acl.check_publish(Some("alice"), &[], "sensors/temp").await);
+        assert!(
+            acl.check_subscribe(Some("alice"), &[], "sensors/temp")
+                .await
+        );
 
         acl.add_rule(AclRule::new(
             "bob".to_string(),
@@ -870,14 +881,17 @@ mod tests {
         ))
         .await;
 
-        assert!(acl.check_publish(Some("bob"), "actuators/fan/speed").await);
         assert!(
-            !acl.check_subscribe(Some("bob"), "actuators/fan/speed")
+            acl.check_publish(Some("bob"), &[], "actuators/fan/speed")
+                .await
+        );
+        assert!(
+            !acl.check_subscribe(Some("bob"), &[], "actuators/fan/speed")
                 .await
         );
 
-        assert!(!acl.check_publish(Some("alice"), "actuators/fan").await);
-        assert!(!acl.check_subscribe(Some("bob"), "sensors/temp").await);
+        assert!(!acl.check_publish(Some("alice"), &[], "actuators/fan").await);
+        assert!(!acl.check_subscribe(Some("bob"), &[], "sensors/temp").await);
     }
 
     #[tokio::test]
@@ -898,29 +912,41 @@ mod tests {
         ))
         .await;
 
-        assert!(!acl.check_publish(Some("alice"), "data/secret/file1").await);
         assert!(
-            !acl.check_subscribe(Some("alice"), "data/secret/file1")
+            !acl.check_publish(Some("alice"), &[], "data/secret/file1")
+                .await
+        );
+        assert!(
+            !acl.check_subscribe(Some("alice"), &[], "data/secret/file1")
                 .await
         );
 
-        assert!(acl.check_publish(Some("alice"), "data/public/file1").await);
         assert!(
-            acl.check_subscribe(Some("alice"), "data/public/file1")
+            acl.check_publish(Some("alice"), &[], "data/public/file1")
+                .await
+        );
+        assert!(
+            acl.check_subscribe(Some("alice"), &[], "data/public/file1")
                 .await
         );
 
-        assert!(acl.check_publish(Some("bob"), "data/secret/file1").await);
-        assert!(acl.check_subscribe(Some("bob"), "data/secret/file1").await);
+        assert!(
+            acl.check_publish(Some("bob"), &[], "data/secret/file1")
+                .await
+        );
+        assert!(
+            acl.check_subscribe(Some("bob"), &[], "data/secret/file1")
+                .await
+        );
     }
 
     #[tokio::test]
     async fn test_acl_allow_all_manager() {
         let acl = AclManager::allow_all();
 
-        assert!(acl.check_publish(Some("alice"), "any/topic").await);
-        assert!(acl.check_subscribe(Some("alice"), "any/topic").await);
-        assert!(acl.check_publish(None, "anonymous/topic").await);
+        assert!(acl.check_publish(Some("alice"), &[], "any/topic").await);
+        assert!(acl.check_subscribe(Some("alice"), &[], "any/topic").await);
+        assert!(acl.check_publish(None, &[], "anonymous/topic").await);
 
         acl.add_rule(AclRule::new(
             "alice".to_string(),
@@ -929,11 +955,20 @@ mod tests {
         ))
         .await;
 
-        assert!(!acl.check_publish(Some("alice"), "forbidden/secret").await);
-        assert!(!acl.check_subscribe(Some("alice"), "forbidden/secret").await);
+        assert!(
+            !acl.check_publish(Some("alice"), &[], "forbidden/secret")
+                .await
+        );
+        assert!(
+            !acl.check_subscribe(Some("alice"), &[], "forbidden/secret")
+                .await
+        );
 
-        assert!(acl.check_publish(Some("alice"), "allowed/topic").await);
-        assert!(acl.check_subscribe(Some("alice"), "allowed/topic").await);
+        assert!(acl.check_publish(Some("alice"), &[], "allowed/topic").await);
+        assert!(
+            acl.check_subscribe(Some("alice"), &[], "allowed/topic")
+                .await
+        );
     }
 
     #[tokio::test]
@@ -955,20 +990,26 @@ mod tests {
         let acl = AclManager::from_file(temp_file.path()).await.unwrap();
         assert_eq!(acl.rule_count().await, 4);
 
-        assert!(!acl.check_publish(Some("alice"), "sensors/temp").await);
-        assert!(acl.check_subscribe(Some("alice"), "sensors/temp").await);
+        assert!(!acl.check_publish(Some("alice"), &[], "sensors/temp").await);
         assert!(
-            acl.check_publish(Some("alice"), "public/announcements")
+            acl.check_subscribe(Some("alice"), &[], "sensors/temp")
                 .await
         );
-        assert!(!acl.check_publish(Some("alice"), "admin/users").await);
+        assert!(
+            acl.check_publish(Some("alice"), &[], "public/announcements")
+                .await
+        );
+        assert!(!acl.check_publish(Some("alice"), &[], "admin/users").await);
 
-        assert!(acl.check_publish(Some("bob"), "actuators/fan").await);
-        assert!(!acl.check_subscribe(Some("bob"), "actuators/fan").await);
-        assert!(acl.check_publish(Some("bob"), "public/messages").await);
+        assert!(acl.check_publish(Some("bob"), &[], "actuators/fan").await);
+        assert!(!acl.check_subscribe(Some("bob"), &[], "actuators/fan").await);
+        assert!(acl.check_publish(Some("bob"), &[], "public/messages").await);
 
-        assert!(acl.check_publish(Some("charlie"), "public/chat").await);
-        assert!(!acl.check_publish(Some("charlie"), "sensors/temp").await);
+        assert!(acl.check_publish(Some("charlie"), &[], "public/chat").await);
+        assert!(
+            !acl.check_publish(Some("charlie"), &[], "sensors/temp")
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1059,16 +1100,28 @@ mod tests {
         acl.assign_role("charlie", "sensor-reader").await.unwrap();
         acl.assign_role("charlie", "actuator-writer").await.unwrap();
 
-        assert!(acl.check_subscribe(Some("alice"), "sensors/temp").await);
-        assert!(!acl.check_publish(Some("alice"), "sensors/temp").await);
-        assert!(!acl.check_subscribe(Some("alice"), "actuators/fan").await);
+        assert!(
+            acl.check_subscribe(Some("alice"), &[], "sensors/temp")
+                .await
+        );
+        assert!(!acl.check_publish(Some("alice"), &[], "sensors/temp").await);
+        assert!(
+            !acl.check_subscribe(Some("alice"), &[], "actuators/fan")
+                .await
+        );
 
-        assert!(acl.check_publish(Some("bob"), "actuators/fan").await);
-        assert!(!acl.check_subscribe(Some("bob"), "actuators/fan").await);
-        assert!(!acl.check_publish(Some("bob"), "sensors/temp").await);
+        assert!(acl.check_publish(Some("bob"), &[], "actuators/fan").await);
+        assert!(!acl.check_subscribe(Some("bob"), &[], "actuators/fan").await);
+        assert!(!acl.check_publish(Some("bob"), &[], "sensors/temp").await);
 
-        assert!(acl.check_subscribe(Some("charlie"), "sensors/temp").await);
-        assert!(acl.check_publish(Some("charlie"), "actuators/fan").await);
+        assert!(
+            acl.check_subscribe(Some("charlie"), &[], "sensors/temp")
+                .await
+        );
+        assert!(
+            acl.check_publish(Some("charlie"), &[], "actuators/fan")
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1085,9 +1138,18 @@ mod tests {
         acl.assign_role("alice", "full-access").await.unwrap();
         acl.assign_role("alice", "restricted").await.unwrap();
 
-        assert!(acl.check_publish(Some("alice"), "data/public/file").await);
-        assert!(!acl.check_publish(Some("alice"), "data/secret/file").await);
-        assert!(!acl.check_subscribe(Some("alice"), "data/secret/file").await);
+        assert!(
+            acl.check_publish(Some("alice"), &[], "data/public/file")
+                .await
+        );
+        assert!(
+            !acl.check_publish(Some("alice"), &[], "data/secret/file")
+                .await
+        );
+        assert!(
+            !acl.check_subscribe(Some("alice"), &[], "data/secret/file")
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1107,11 +1169,11 @@ mod tests {
         .await;
 
         assert!(
-            acl.check_subscribe(Some("alice"), "docs/public/readme")
+            acl.check_subscribe(Some("alice"), &[], "docs/public/readme")
                 .await
         );
         assert!(
-            !acl.check_subscribe(Some("alice"), "docs/private/secret")
+            !acl.check_subscribe(Some("alice"), &[], "docs/private/secret")
                 .await
         );
     }
@@ -1146,26 +1208,29 @@ mod tests {
         assert_eq!(acl.rule_count().await, 1);
         assert_eq!(acl.role_count().await, 3);
 
-        assert!(acl.check_publish(Some("superadmin"), "anything/here").await);
-
-        assert!(acl.check_publish(Some("alice"), "admin/users").await);
-        assert!(acl.check_subscribe(Some("alice"), "$SYS/stats").await);
-        assert!(!acl.check_publish(Some("alice"), "$SYS/stats").await);
-
         assert!(
-            acl.check_publish(Some("bob"), "devices/sensor1/telemetry")
-                .await
-        );
-        assert!(
-            acl.check_subscribe(Some("bob"), "devices/sensor1/status")
-                .await
-        );
-        assert!(
-            !acl.check_publish(Some("bob"), "devices/sensor1/status")
+            acl.check_publish(Some("superadmin"), &[], "anything/here")
                 .await
         );
 
-        assert!(!acl.check_publish(Some("charlie"), "admin/users").await);
+        assert!(acl.check_publish(Some("alice"), &[], "admin/users").await);
+        assert!(acl.check_subscribe(Some("alice"), &[], "$SYS/stats").await);
+        assert!(!acl.check_publish(Some("alice"), &[], "$SYS/stats").await);
+
+        assert!(
+            acl.check_publish(Some("bob"), &[], "devices/sensor1/telemetry")
+                .await
+        );
+        assert!(
+            acl.check_subscribe(Some("bob"), &[], "devices/sensor1/status")
+                .await
+        );
+        assert!(
+            !acl.check_publish(Some("bob"), &[], "devices/sensor1/status")
+                .await
+        );
+
+        assert!(!acl.check_publish(Some("charlie"), &[], "admin/users").await);
     }
 
     #[tokio::test]
@@ -1194,7 +1259,7 @@ mod tests {
             .unwrap();
         acl.assign_role("alice", "restrictive").await.unwrap();
 
-        assert!(!acl.check_publish(Some("alice"), "admin/users").await);
+        assert!(!acl.check_publish(Some("alice"), &[], "admin/users").await);
 
         acl.add_rule(AclRule::new(
             "alice".to_string(),
@@ -1203,8 +1268,8 @@ mod tests {
         ))
         .await;
 
-        assert!(acl.check_publish(Some("alice"), "admin/users").await);
-        assert!(acl.check_subscribe(Some("alice"), "admin/users").await);
+        assert!(acl.check_publish(Some("alice"), &[], "admin/users").await);
+        assert!(acl.check_subscribe(Some("alice"), &[], "admin/users").await);
     }
 
     #[tokio::test]
@@ -1235,14 +1300,26 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(acl.check_subscribe(Some("alice"), "data/public").await);
-        assert!(!acl.check_publish(Some("alice"), "data/public").await);
+        assert!(acl.check_subscribe(Some("alice"), &[], "data/public").await);
+        assert!(!acl.check_publish(Some("alice"), &[], "data/public").await);
 
-        assert!(acl.check_publish(Some("alice"), "data/logs/access").await);
-        assert!(acl.check_subscribe(Some("alice"), "data/logs/access").await);
+        assert!(
+            acl.check_publish(Some("alice"), &[], "data/logs/access")
+                .await
+        );
+        assert!(
+            acl.check_subscribe(Some("alice"), &[], "data/logs/access")
+                .await
+        );
 
-        assert!(!acl.check_publish(Some("alice"), "data/logs/secret").await);
-        assert!(!acl.check_subscribe(Some("alice"), "data/logs/secret").await);
+        assert!(
+            !acl.check_publish(Some("alice"), &[], "data/logs/secret")
+                .await
+        );
+        assert!(
+            !acl.check_subscribe(Some("alice"), &[], "data/logs/secret")
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1261,14 +1338,26 @@ mod tests {
             .unwrap();
         acl.assign_role("alice", "premium").await.unwrap();
 
-        assert!(acl.check_publish(Some("alice"), "public/messages").await);
-        assert!(acl.check_subscribe(Some("alice"), "public/messages").await);
+        assert!(
+            acl.check_publish(Some("alice"), &[], "public/messages")
+                .await
+        );
+        assert!(
+            acl.check_subscribe(Some("alice"), &[], "public/messages")
+                .await
+        );
 
-        assert!(acl.check_publish(Some("alice"), "premium/content").await);
-        assert!(acl.check_subscribe(Some("alice"), "premium/content").await);
+        assert!(
+            acl.check_publish(Some("alice"), &[], "premium/content")
+                .await
+        );
+        assert!(
+            acl.check_subscribe(Some("alice"), &[], "premium/content")
+                .await
+        );
 
-        assert!(acl.check_publish(Some("bob"), "public/messages").await);
-        assert!(!acl.check_publish(Some("bob"), "premium/content").await);
+        assert!(acl.check_publish(Some("bob"), &[], "public/messages").await);
+        assert!(!acl.check_publish(Some("bob"), &[], "premium/content").await);
     }
 
     #[tokio::test]
@@ -1294,10 +1383,13 @@ mod tests {
         ))
         .await;
 
-        assert!(acl.check_publish(Some("alice"), "normal/topic").await);
-        assert!(!acl.check_publish(Some("alice"), "restricted/secret").await);
+        assert!(acl.check_publish(Some("alice"), &[], "normal/topic").await);
         assert!(
-            !acl.check_subscribe(Some("alice"), "restricted/secret")
+            !acl.check_publish(Some("alice"), &[], "restricted/secret")
+                .await
+        );
+        assert!(
+            !acl.check_subscribe(Some("alice"), &[], "restricted/secret")
                 .await
         );
     }
@@ -1311,11 +1403,11 @@ mod tests {
             .unwrap();
         acl.assign_role("alice", "deleted-role").await.unwrap();
 
-        assert!(acl.check_publish(Some("alice"), "data/file").await);
+        assert!(acl.check_publish(Some("alice"), &[], "data/file").await);
 
         acl.remove_role("deleted-role").await;
 
-        assert!(!acl.check_publish(Some("alice"), "data/file").await);
+        assert!(!acl.check_publish(Some("alice"), &[], "data/file").await);
     }
 
     #[tokio::test]
@@ -1347,21 +1439,24 @@ mod tests {
         acl.assign_role("alice", "multi-pattern").await.unwrap();
 
         assert!(
-            acl.check_subscribe(Some("alice"), "sensors/room1/temp")
+            acl.check_subscribe(Some("alice"), &[], "sensors/room1/temp")
                 .await
         );
         assert!(
-            acl.check_subscribe(Some("alice"), "sensors/room2/humidity")
+            acl.check_subscribe(Some("alice"), &[], "sensors/room2/humidity")
                 .await
         );
-        assert!(!acl.check_publish(Some("alice"), "sensors/room1/temp").await);
+        assert!(
+            !acl.check_publish(Some("alice"), &[], "sensors/room1/temp")
+                .await
+        );
 
         assert!(
-            acl.check_publish(Some("alice"), "actuators/fan/speed")
+            acl.check_publish(Some("alice"), &[], "actuators/fan/speed")
                 .await
         );
         assert!(
-            !acl.check_subscribe(Some("alice"), "actuators/fan/speed")
+            !acl.check_subscribe(Some("alice"), &[], "actuators/fan/speed")
                 .await
         );
     }
@@ -1387,12 +1482,12 @@ mod tests {
 
         acl.clear_rules().await;
         assert_eq!(acl.rule_count().await, 0);
-        assert!(acl.check_subscribe(Some("alice"), "topic2").await);
+        assert!(acl.check_subscribe(Some("alice"), &[], "topic2").await);
 
         acl.clear_roles().await;
         assert_eq!(acl.role_count().await, 0);
         assert_eq!(acl.get_user_roles("alice").await.len(), 0);
-        assert!(!acl.check_subscribe(Some("alice"), "topic2").await);
+        assert!(!acl.check_subscribe(Some("alice"), &[], "topic2").await);
     }
 
     #[tokio::test]
@@ -1452,9 +1547,13 @@ mod tests {
             let acl_clone = Arc::clone(&acl);
             let handle = tokio::spawn(async move {
                 if i % 2 == 0 {
-                    acl_clone.check_subscribe(Some("alice"), "data/file").await
+                    acl_clone
+                        .check_subscribe(Some("alice"), &[], "data/file")
+                        .await
                 } else {
-                    acl_clone.check_publish(Some("alice"), "data/file").await
+                    acl_clone
+                        .check_publish(Some("alice"), &[], "data/file")
+                        .await
                 }
             });
             handles.push(handle);
@@ -1510,9 +1609,9 @@ mod tests {
         ))
         .await;
 
-        assert!(acl.check_subscribe(None, "public/messages").await);
-        assert!(!acl.check_publish(None, "public/messages").await);
-        assert!(!acl.check_subscribe(None, "private/data").await);
+        assert!(acl.check_subscribe(None, &[], "public/messages").await);
+        assert!(!acl.check_publish(None, &[], "public/messages").await);
+        assert!(!acl.check_subscribe(None, &[], "private/data").await);
     }
 
     #[tokio::test]
@@ -1532,11 +1631,11 @@ mod tests {
         acl.assign_role("alice", "rw-role").await.unwrap();
         acl.assign_role("bob", "split-role").await.unwrap();
 
-        assert!(acl.check_publish(Some("alice"), "data/file").await);
-        assert!(acl.check_subscribe(Some("alice"), "data/file").await);
+        assert!(acl.check_publish(Some("alice"), &[], "data/file").await);
+        assert!(acl.check_subscribe(Some("alice"), &[], "data/file").await);
 
-        assert!(acl.check_publish(Some("bob"), "split/file").await);
-        assert!(acl.check_subscribe(Some("bob"), "split/file").await);
+        assert!(acl.check_publish(Some("bob"), &[], "split/file").await);
+        assert!(acl.check_subscribe(Some("bob"), &[], "split/file").await);
     }
 
     #[tokio::test]
@@ -1552,9 +1651,15 @@ mod tests {
 
         acl.assign_role("alice", "mixed").await.unwrap();
 
-        assert!(acl.check_publish(Some("alice"), "data/public").await);
-        assert!(!acl.check_publish(Some("alice"), "data/secret/file").await);
-        assert!(!acl.check_subscribe(Some("alice"), "data/secret/file").await);
+        assert!(acl.check_publish(Some("alice"), &[], "data/public").await);
+        assert!(
+            !acl.check_publish(Some("alice"), &[], "data/secret/file")
+                .await
+        );
+        assert!(
+            !acl.check_subscribe(Some("alice"), &[], "data/secret/file")
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1624,9 +1729,12 @@ mod tests {
         acl.assign_role("alice", "restrictive").await.unwrap();
         acl.assign_role("alice", "permissive").await.unwrap();
 
-        assert!(acl.check_publish(Some("alice"), "normal/topic").await);
-        assert!(!acl.check_publish(Some("alice"), "admin/users").await);
-        assert!(!acl.check_publish(Some("alice"), "admin/logs/access").await);
+        assert!(acl.check_publish(Some("alice"), &[], "normal/topic").await);
+        assert!(!acl.check_publish(Some("alice"), &[], "admin/users").await);
+        assert!(
+            !acl.check_publish(Some("alice"), &[], "admin/logs/access")
+                .await
+        );
 
         acl.add_rule(AclRule::new(
             "alice".to_string(),
@@ -1635,8 +1743,14 @@ mod tests {
         ))
         .await;
 
-        assert!(acl.check_publish(Some("alice"), "admin/logs/access").await);
-        assert!(!acl.check_publish(Some("alice"), "admin/logs/error").await);
+        assert!(
+            acl.check_publish(Some("alice"), &[], "admin/logs/access")
+                .await
+        );
+        assert!(
+            !acl.check_publish(Some("alice"), &[], "admin/logs/error")
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1651,22 +1765,22 @@ mod tests {
         .await;
 
         assert!(
-            acl.check_publish(Some("alice@gmail.com"), "$DB/u/alice@gmail.com/nodes")
+            acl.check_publish(Some("alice@gmail.com"), &[], "$DB/u/alice@gmail.com/nodes")
                 .await
         );
         assert!(
-            acl.check_subscribe(Some("alice@gmail.com"), "$DB/u/alice@gmail.com/nodes")
-                .await
-        );
-
-        assert!(
-            !acl.check_publish(Some("alice@gmail.com"), "$DB/u/bob@gmail.com/nodes")
+            acl.check_subscribe(Some("alice@gmail.com"), &[], "$DB/u/alice@gmail.com/nodes")
                 .await
         );
 
-        assert!(acl.check_publish(Some("bob"), "$DB/u/bob/data").await);
         assert!(
-            !acl.check_publish(Some("bob"), "$DB/u/alice@gmail.com/data")
+            !acl.check_publish(Some("alice@gmail.com"), &[], "$DB/u/bob@gmail.com/nodes")
+                .await
+        );
+
+        assert!(acl.check_publish(Some("bob"), &[], "$DB/u/bob/data").await);
+        assert!(
+            !acl.check_publish(Some("bob"), &[], "$DB/u/alice@gmail.com/data")
                 .await
         );
     }
@@ -1682,8 +1796,8 @@ mod tests {
         ))
         .await;
 
-        assert!(!acl.check_publish(None, "$DB/u/anyone/data").await);
-        assert!(!acl.check_subscribe(None, "$DB/u/anyone/data").await);
+        assert!(!acl.check_publish(None, &[], "$DB/u/anyone/data").await);
+        assert!(!acl.check_subscribe(None, &[], "$DB/u/anyone/data").await);
     }
 
     #[tokio::test]
@@ -1696,16 +1810,25 @@ mod tests {
         acl.assign_role("alice", "db-user").await.unwrap();
         acl.assign_role("bob", "db-user").await.unwrap();
 
-        assert!(acl.check_publish(Some("alice"), "$DB/u/alice/nodes").await);
         assert!(
-            acl.check_subscribe(Some("alice"), "$DB/u/alice/nodes")
+            acl.check_publish(Some("alice"), &[], "$DB/u/alice/nodes")
+                .await
+        );
+        assert!(
+            acl.check_subscribe(Some("alice"), &[], "$DB/u/alice/nodes")
                 .await
         );
 
-        assert!(!acl.check_publish(Some("alice"), "$DB/u/bob/nodes").await);
+        assert!(
+            !acl.check_publish(Some("alice"), &[], "$DB/u/bob/nodes")
+                .await
+        );
 
-        assert!(acl.check_publish(Some("bob"), "$DB/u/bob/data").await);
-        assert!(!acl.check_publish(Some("bob"), "$DB/u/alice/data").await);
+        assert!(acl.check_publish(Some("bob"), &[], "$DB/u/bob/data").await);
+        assert!(
+            !acl.check_publish(Some("bob"), &[], "$DB/u/alice/data")
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1720,19 +1843,19 @@ mod tests {
         .await;
 
         assert!(
-            acl.check_publish(Some("alice"), "$DB/u/alice/nodes/events/created")
+            acl.check_publish(Some("alice"), &[], "$DB/u/alice/nodes/events/created")
                 .await
         );
         assert!(
-            acl.check_publish(Some("alice"), "$DB/u/alice/edges/events/updated")
+            acl.check_publish(Some("alice"), &[], "$DB/u/alice/edges/events/updated")
                 .await
         );
         assert!(
-            !acl.check_publish(Some("alice"), "$DB/u/bob/nodes/events/created")
+            !acl.check_publish(Some("alice"), &[], "$DB/u/bob/nodes/events/created")
                 .await
         );
         assert!(
-            !acl.check_publish(Some("alice"), "$DB/u/alice/events/created")
+            !acl.check_publish(Some("alice"), &[], "$DB/u/alice/events/created")
                 .await
         );
     }
@@ -1748,8 +1871,8 @@ mod tests {
         ))
         .await;
 
-        assert!(acl.check_publish(Some("alice"), "public/data").await);
-        assert!(acl.check_publish(None, "public/data").await);
+        assert!(acl.check_publish(Some("alice"), &[], "public/data").await);
+        assert!(acl.check_publish(None, &[], "public/data").await);
     }
 
     #[tokio::test]
@@ -1764,30 +1887,36 @@ mod tests {
         .await;
 
         assert!(
-            acl.check_publish(Some("alice"), "$DB/u/alice/secrets")
+            acl.check_publish(Some("alice"), &[], "$DB/u/alice/secrets")
                 .await
         );
-        assert!(!acl.check_publish(Some("alice"), "$DB/u/bob/secrets").await);
+        assert!(
+            !acl.check_publish(Some("alice"), &[], "$DB/u/bob/secrets")
+                .await
+        );
 
         // username "+" expands pattern to "$DB/u/+/#"
         // + is a single-level MQTT wildcard, so this matches ANY user's namespace
         assert!(
-            !acl.check_publish(Some("+"), "$DB/u/alice/secrets").await,
+            !acl.check_publish(Some("+"), &[], "$DB/u/alice/secrets")
+                .await,
             "BUG: username '+' expanded ACL to $DB/u/+/# which matches alice's namespace"
         );
         assert!(
-            !acl.check_publish(Some("+"), "$DB/u/bob/secrets").await,
+            !acl.check_publish(Some("+"), &[], "$DB/u/bob/secrets").await,
             "BUG: username '+' expanded ACL to $DB/u/+/# which matches bob's namespace"
         );
 
         // username "#" expands pattern to "$DB/u/#/#"
         // first # matches all remaining levels
         assert!(
-            !acl.check_publish(Some("#"), "$DB/u/alice/secrets").await,
+            !acl.check_publish(Some("#"), &[], "$DB/u/alice/secrets")
+                .await,
             "BUG: username '#' expanded ACL to $DB/u/#/# which matches everything"
         );
         assert!(
-            !acl.check_publish(Some("#"), "$DB/u/deep/nested/path").await,
+            !acl.check_publish(Some("#"), &[], "$DB/u/deep/nested/path")
+                .await,
             "BUG: username '#' matches arbitrary depth"
         );
     }
@@ -1803,13 +1932,16 @@ mod tests {
         ))
         .await;
 
-        assert!(acl.check_publish(Some("alice"), "home/alice/data").await);
-        assert!(!acl.check_publish(Some("alice"), "home/bob/data").await);
+        assert!(
+            acl.check_publish(Some("alice"), &[], "home/alice/data")
+                .await
+        );
+        assert!(!acl.check_publish(Some("alice"), &[], "home/bob/data").await);
 
         // username "bob/data/../../alice" contains slashes that change topic structure
         // pattern expands to "home/alice/+/data" — different structure than intended
         assert!(
-            !acl.check_publish(Some("alice/+"), "home/alice/anything/data")
+            !acl.check_publish(Some("alice/+"), &[], "home/alice/anything/data")
                 .await,
             "BUG: username with / and + injects extra wildcard level"
         );
@@ -1825,11 +1957,12 @@ mod tests {
         acl.assign_role("+", "db-user").await.unwrap();
 
         assert!(
-            !acl.check_publish(Some("+"), "$DB/u/alice/secrets").await,
+            !acl.check_publish(Some("+"), &[], "$DB/u/alice/secrets")
+                .await,
             "BUG: role rule with username '+' expands to $DB/u/+/# matching alice's namespace"
         );
         assert!(
-            !acl.check_publish(Some("+"), "$DB/u/bob/secrets").await,
+            !acl.check_publish(Some("+"), &[], "$DB/u/bob/secrets").await,
             "BUG: role rule with username '+' expands to $DB/u/+/# matching bob's namespace"
         );
     }

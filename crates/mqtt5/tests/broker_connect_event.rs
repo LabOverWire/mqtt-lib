@@ -1,5 +1,6 @@
 #![cfg(feature = "broker")]
 
+use mqtt5::broker::auth::Identity;
 use mqtt5::broker::auth::{AuthProvider, AuthResult, EnhancedAuthResult};
 use mqtt5::broker::config::{BrokerConfig, StorageBackend, StorageConfig};
 use mqtt5::broker::events::{BrokerEventHandler, ClientConnectEvent};
@@ -47,8 +48,7 @@ impl AuthProvider for ChallengeProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        _: &str,
-        _: Option<&'a str>,
+        _: Identity<'a>,
         _: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
@@ -56,8 +56,7 @@ impl AuthProvider for ChallengeProvider {
 
     fn authorize_subscribe<'a>(
         &'a self,
-        _: &str,
-        _: Option<&'a str>,
+        _: Identity<'a>,
         _: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })

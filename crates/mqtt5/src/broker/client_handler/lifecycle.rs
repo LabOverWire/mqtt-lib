@@ -1,3 +1,4 @@
+use crate::broker::auth::Identity;
 use crate::broker::storage::ClientSession;
 use crate::error::{MqttError, Result};
 use crate::packet::disconnect::DisconnectPacket;
@@ -106,6 +107,7 @@ impl ClientHandler {
         let router = Arc::clone(&self.router);
         let auth_provider = Arc::clone(&self.auth_provider);
         let user_id = self.user_id.clone();
+        let roles = self.roles.clone();
         let client_id = client_id.to_string();
         let generation = self.generation;
         let skip_bridges = self.skip_bridge_forwarding;
@@ -122,7 +124,10 @@ impl ClientHandler {
                 return;
             }
             let authorized = auth_provider
-                .authorize_publish(&client_id, user_id.as_deref(), &publish.topic_name)
+                .authorize_publish(
+                    Identity::new(&client_id, user_id.as_deref()).with_roles(&roles),
+                    &publish.topic_name,
+                )
                 .await;
             if !authorized {
                 warn!(
@@ -143,7 +148,10 @@ impl ClientHandler {
     async fn authorize_will(&self, client_id: &str, publish: &PublishPacket) -> bool {
         let authorized = self
             .auth_provider
-            .authorize_publish(client_id, self.user_id.as_deref(), &publish.topic_name)
+            .authorize_publish(
+                Identity::new(client_id, self.user_id.as_deref()).with_roles(&self.roles),
+                &publish.topic_name,
+            )
             .await;
         if !authorized {
             warn!(

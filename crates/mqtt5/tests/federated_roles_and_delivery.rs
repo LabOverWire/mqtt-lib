@@ -2,6 +2,7 @@
 
 use base64::prelude::*;
 use mqtt5::broker::acl::{AclManager, AclRule, Permission};
+use mqtt5::broker::auth::Identity;
 use mqtt5::broker::auth::{
     AuthProvider, AuthorizationMode, CompositeAuthProvider, ComprehensiveAuthProvider,
     PasswordAuthProvider,
@@ -160,12 +161,14 @@ async fn composite_or_withholds_a_topic_both_providers_refuse() {
     );
     assert!(
         !composite
-            .authorize_subscribe("c", None, "data/secret/x")
+            .authorize_subscribe(Identity::new("c", None), "data/secret/x")
             .await,
         "control: both providers refuse data/secret/x"
     );
     assert!(
-        composite.authorize_subscribe("c", None, "data/#").await,
+        composite
+            .authorize_subscribe(Identity::new("c", None), "data/#")
+            .await,
         "control: data/# is granted"
     );
     let (addr, router) = start(composite).await;
@@ -301,18 +304,10 @@ async fn a_same_user_reauthentication_losing_a_role_drops_its_subscription() {
     conn.send(&reauth).await;
     let reply = conn.frames(300).await;
     assert_eq!(reply.first().map(|f| f[0]), Some(0xF0), "AUTH success");
-    let roles = acl
-        .read()
-        .await
-        .get_federated_roles("idp.test:user1")
-        .await
-        .unwrap()
-        .roles;
-    assert!(!roles.contains("secret"), "control: secret role revoked");
     assert!(
         !acl.read()
             .await
-            .check_subscribe(Some("idp.test:user1"), "secret/#")
+            .check_subscribe(Some("idp.test:user1"), &["open".to_string()], "secret/#")
             .await,
         "control: a new SUBSCRIBE to secret/# would be refused"
     );
@@ -385,16 +380,14 @@ impl AuthProvider for SlowCleanup {
     }
     fn authorize_publish<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
     }
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic_filter: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
