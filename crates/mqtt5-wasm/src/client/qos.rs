@@ -142,11 +142,7 @@ pub fn release_quota(state: &Rc<RefCell<ClientState>>) {
             .min(state_mut.server.receive_maximum);
         let mut resend = None;
         while let Some(packet_id) = state_mut.pending_resends.pop_front() {
-            if let Some(flight) = state_mut
-                .outbound
-                .get_mut(&packet_id)
-                .filter(|flight| !flight.released)
-            {
+            if let Some(flight) = state_mut.outbound.get_mut(&packet_id) {
                 resend = Some(flight.publish.clone().with_dup(flight.transmitted));
                 flight.transmitted = true;
                 break;
