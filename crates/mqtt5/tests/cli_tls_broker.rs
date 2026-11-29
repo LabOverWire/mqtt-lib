@@ -19,8 +19,6 @@ fn tls_broker_command(tls_host: &str) -> Command {
             "127.0.0.1:0",
             "--tls-host",
             tls_host,
-            "--quic-host",
-            "127.0.0.1:0",
             "--allow-anonymous",
             "--non-interactive",
             "--storage-backend",
