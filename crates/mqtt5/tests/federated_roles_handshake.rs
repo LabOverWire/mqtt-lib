@@ -3,6 +3,7 @@
 use base64::prelude::*;
 use mqtt5::broker::acl::{AclManager, Permission};
 use mqtt5::broker::auth::AuthProvider;
+use mqtt5::broker::auth::Identity;
 use mqtt5::broker::auth_mechanisms::FederatedJwtAuthProvider;
 use mqtt5::broker::config::{
     BrokerConfig, FederatedAuthMode, JwtAlgorithm, JwtIssuerConfig, JwtKeySource, StorageBackend,
@@ -23,7 +24,6 @@ use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 
 const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
-const USER1: &str = "idp.test:user1";
 
 async fn start(auth: Arc<dyn AuthProvider>) -> (SocketAddr, Arc<MessageRouter>) {
     let config = BrokerConfig::default()
@@ -207,20 +207,18 @@ impl AuthProvider for Slow {
     }
     fn authorize_publish<'a>(
         &'a self,
-        c: &str,
-        u: Option<&'a str>,
+        identity: Identity<'a>,
         t: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        self.inner.authorize_publish(c, u, t)
+        self.inner.authorize_publish(identity, t)
     }
     fn authorize_subscribe<'a>(
         &'a self,
-        c: &str,
-        u: Option<&'a str>,
+        identity: Identity<'a>,
         t: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         let slow = self.delay.load(std::sync::atomic::Ordering::SeqCst);
-        let fut = self.inner.authorize_subscribe(c, u, t);
+        let fut = self.inner.authorize_subscribe(identity, t);
         Box::pin(async move {
             let verdict = fut.await;
             if slow {
@@ -234,11 +232,10 @@ impl AuthProvider for Slow {
     }
     fn authorize_delivery<'a>(
         &'a self,
-        c: &str,
-        u: Option<&'a str>,
+        identity: Identity<'a>,
         t: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        self.inner.authorize_delivery(c, u, t)
+        self.inner.authorize_delivery(identity, t)
     }
     fn supports_enhanced_auth(&self) -> bool {
         true
@@ -330,7 +327,6 @@ async fn scenario(sibling_closes: bool) {
     assert_eq!(a2_connack[0][0], 0x20, "a2 connected");
     assert_eq!(a2_connack[0][2], 1, "session present");
 
-    let roles = acl.read().await.get_federated_roles(USER1).await;
     route(&router, "data/open").await;
     route(&router, "data/secret/x").await;
     let topics: Vec<String> = a2
@@ -339,6 +335,5 @@ async fn scenario(sibling_closes: bool) {
         .iter()
         .filter_map(|f| publish_topic(f))
         .collect();
-    assert!(roles.is_some(), "roles cleared while dev-a is connected");
     assert_eq!(topics, ["data/open"]);
 }

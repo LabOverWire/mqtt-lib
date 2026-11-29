@@ -21,4 +21,12 @@ pub trait AuthHandler: Send + Sync {
     fn initial_response<'a>(&'a self, _auth_method: &'a str) -> AuthFuture<'a, Option<Vec<u8>>> {
         Box::pin(async move { Ok(None) })
     }
+
+    fn complete_authentication<'a>(
+        &'a self,
+        _auth_method: &'a str,
+        _final_data: Option<&'a [u8]>,
+    ) -> AuthFuture<'a, AuthResponse> {
+        Box::pin(async move { Ok(AuthResponse::Success) })
+    }
 }

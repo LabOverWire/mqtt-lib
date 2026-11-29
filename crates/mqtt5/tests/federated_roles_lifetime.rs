@@ -301,10 +301,11 @@ async fn a_reauthentication_as_another_user_gives_the_connection_that_users_role
         .set_authentication_data(token("user2").into_bytes().into());
     conn.send(&reauth).await;
     conn.frames(300).await;
-    assert!(acl
-        .read()
-        .await
-        .get_federated_roles("idp.test:user2")
-        .await
-        .is_some());
+    conn.raw(&subscribe_bytes("data/#")).await;
+    let suback = conn.frames(300).await;
+    assert_eq!(
+        suback.first().map(|f| (f[0], f[5])),
+        Some((0x90, 0x00)),
+        "user2's reader role grants data/#"
+    );
 }

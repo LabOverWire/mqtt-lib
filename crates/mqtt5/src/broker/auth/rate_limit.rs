@@ -1,5 +1,4 @@
-//! Rate limiting for authentication attempts
-
+use crate::broker::auth::Identity;
 use crate::error::Result;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -64,9 +63,15 @@ impl AuthRateLimiter {
         map: &Arc<Mutex<HashMap<K, RateLimitEntry>>>,
         key: &K,
     ) -> bool {
-        let mut entries = map.lock();
-        let now = Instant::now();
+        self.admits(&mut map.lock(), key, Instant::now())
+    }
 
+    fn admits<K: std::hash::Hash + Eq + std::fmt::Display>(
+        &self,
+        entries: &mut HashMap<K, RateLimitEntry>,
+        key: &K,
+        now: Instant,
+    ) -> bool {
         if let Some(entry) = entries.get(key) {
             if entry.attempts >= self.max_attempts {
                 if now.duration_since(entry.window_start) < self.lockout_duration {
@@ -79,6 +84,43 @@ impl AuthRateLimiter {
             }
         }
         true
+    }
+
+    #[must_use]
+    pub fn reserve_attempt(&self, addr: IpAddr, username: Option<&str>) -> bool {
+        let mut ip_entries = self.ip_entries.lock();
+        let mut username_entries = self.username_entries.lock();
+        let now = Instant::now();
+        if !self.admits(&mut ip_entries, &addr, now) {
+            return false;
+        }
+        if let Some(name) = username {
+            if !self.admits(&mut username_entries, &name.to_string(), now) {
+                warn!(username = %name, "rate limit exceeded for username, rejecting authentication");
+                return false;
+            }
+        }
+        self.count(&mut ip_entries, addr, now);
+        if let Some(name) = username {
+            self.count(&mut username_entries, name.to_string(), now);
+        }
+        true
+    }
+
+    pub fn release_attempt(&self, addr: IpAddr, username: Option<&str>) {
+        Self::uncount(&mut self.ip_entries.lock(), &addr);
+        if let Some(name) = username {
+            Self::uncount(&mut self.username_entries.lock(), &name.to_string());
+        }
+    }
+
+    fn uncount<K: std::hash::Hash + Eq>(entries: &mut HashMap<K, RateLimitEntry>, key: &K) {
+        if let Some(entry) = entries.get_mut(key) {
+            entry.attempts = entry.attempts.saturating_sub(1);
+            if entry.attempts == 0 {
+                entries.remove(key);
+            }
+        }
     }
 
     pub fn record_attempt(&self, addr: IpAddr, success: bool) {
@@ -108,9 +150,15 @@ impl AuthRateLimiter {
             return;
         }
 
-        let mut entries = map.lock();
-        let now = Instant::now();
+        self.count(&mut map.lock(), key, Instant::now());
+    }
 
+    fn count<K: std::hash::Hash + Eq>(
+        &self,
+        entries: &mut HashMap<K, RateLimitEntry>,
+        key: K,
+        now: Instant,
+    ) {
         let entry = entries.entry(key).or_insert(RateLimitEntry {
             attempts: 0,
             window_start: now,
@@ -170,49 +218,43 @@ impl AuthProvider for RateLimitedAuthProvider {
             let ip = client_addr.ip();
             let username = connect.username.as_deref();
 
-            if !self
-                .rate_limiter
-                .check_rate_limit_with_username(ip, username)
-            {
+            if !self.rate_limiter.reserve_attempt(ip, username) {
                 return Ok(AuthResult::fail_with_reason(
                     ReasonCode::ConnectionRateExceeded,
                     "Rate limit exceeded".to_string(),
                 ));
             }
 
-            let result = self.inner.authenticate(connect, client_addr).await?;
-            self.rate_limiter
-                .record_attempt_with_username(ip, username, result.authenticated);
-            Ok(result)
+            match self.inner.authenticate(connect, client_addr).await {
+                Ok(result) => {
+                    if result.authenticated {
+                        self.rate_limiter
+                            .record_attempt_with_username(ip, username, true);
+                    }
+                    Ok(result)
+                }
+                Err(error) => {
+                    self.rate_limiter.release_attempt(ip, username);
+                    Err(error)
+                }
+            }
         })
     }
 
     fn authorize_publish<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let client_id = client_id.to_string();
-        Box::pin(async move {
-            self.inner
-                .authorize_publish(&client_id, user_id, topic)
-                .await
-        })
+        Box::pin(async move { self.inner.authorize_publish(identity, topic).await })
     }
 
     fn authorize_subscribe<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let client_id = client_id.to_string();
-        Box::pin(async move {
-            self.inner
-                .authorize_subscribe(&client_id, user_id, topic_filter)
-                .await
-        })
+        Box::pin(async move { self.inner.authorize_subscribe(identity, topic_filter).await })
     }
 
     fn checks_delivery(&self) -> bool {
@@ -221,11 +263,10 @@ impl AuthProvider for RateLimitedAuthProvider {
 
     fn authorize_delivery<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        self.inner.authorize_delivery(client_id, user_id, topic)
+        self.inner.authorize_delivery(identity, topic)
     }
 
     fn supports_enhanced_auth(&self) -> bool {

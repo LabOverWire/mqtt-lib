@@ -1,3 +1,4 @@
+use crate::broker::auth::Identity;
 use crate::broker::config::{BrokerConfig, StorageBackend as BackendKind, StorageConfig};
 use crate::broker::router::MessageRouter;
 use crate::broker::server::MqttBroker;
@@ -487,19 +488,17 @@ impl crate::broker::auth::AuthProvider for R4Provider {
     }
     fn authorize_publish<'a>(
         &'a self,
-        _c: &str,
-        _u: Option<&'a str>,
+        _identity: Identity<'a>,
         _t: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
     }
     fn authorize_subscribe<'a>(
         &'a self,
-        _c: &str,
-        user: Option<&'a str>,
+        identity: Identity<'a>,
         filter: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(async move { user != Some("bob") || !filter.starts_with("old/") })
+        Box::pin(async move { identity.user_id != Some("bob") || !filter.starts_with("old/") })
     }
     fn supports_enhanced_auth(&self) -> bool {
         true

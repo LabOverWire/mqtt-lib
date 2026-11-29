@@ -1,5 +1,7 @@
 #![cfg(feature = "broker")]
 
+mod bind_retry;
+
 use mqtt5::broker::bridge::{BridgeConfig, BridgeConnection, BridgeDirection};
 use mqtt5::broker::router::MessageRouter;
 use mqtt5::broker::{BrokerConfig, MqttBroker, StorageConfig};
@@ -63,10 +65,8 @@ async fn black_hole_backup(publishes: Arc<AtomicUsize>) -> u16 {
     port
 }
 
-fn bring_up_primary(primary_port: u16, primary_broker: SocketAddr) {
-    let std_listener = std::net::TcpListener::bind(("127.0.0.1", primary_port)).unwrap();
-    std_listener.set_nonblocking(true).unwrap();
-    let listener = TcpListener::from_std(std_listener).unwrap();
+async fn bring_up_primary(primary_port: u16, primary_broker: SocketAddr) {
+    let listener = bind_retry::until_bound(|| TcpListener::bind(("127.0.0.1", primary_port))).await;
     tokio::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {
             tokio::spawn(async move {
@@ -136,7 +136,7 @@ async fn inflight_message_across_failback(qos: QoS) -> (bool, usize) {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let sent_to_backup = publishes.load(Ordering::SeqCst);
 
-    bring_up_primary(primary_port, primary_broker);
+    bring_up_primary(primary_port, primary_broker).await;
     let mut on_primary = false;
     for _ in 0..100 {
         let stats = bridge.get_stats().await;

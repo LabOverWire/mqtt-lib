@@ -243,12 +243,8 @@ async fn live_copies(
     bridge.first_retry_delay = Duration::from_millis(100);
     bridge.max_reconnect_delay = Duration::from_millis(300);
     bridge.retry_jitter = false;
-    let bind = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
     let config = BrokerConfig::default()
-        .with_bind_address(bind)
+        .with_bind_address(([127, 0, 0, 1], 0))
         .with_storage(StorageConfig::new().with_persistence(false));
     let mut config = config;
     config.bridges = vec![bridge];

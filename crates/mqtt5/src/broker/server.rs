@@ -24,6 +24,9 @@ use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
 #[cfg(feature = "transport-quic")]
 use crate::broker::quic_acceptor::{
     run_quic_cluster_connection_handler, run_quic_connection_handler, QuicAcceptorConfig,
@@ -1070,7 +1073,14 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
+                        biased;
+                        _ = shutdown_rx_ws.recv() => {
+                            debug!("WebSocket accept task shutting down");
+                            break;
+                        }
+
                         accept_result = ws_listener.accept() => {
                             match accept_result {
                                 Ok((tcp_stream, addr)) => {
@@ -1083,49 +1093,57 @@ impl MqttBroker {
 
                                     disable_nagle(&tcp_stream, addr);
 
-                                    match accept_websocket_connection(tcp_stream, &ws_cfg, addr).await {
-                                        Ok(ws_stream) => {
-                                            let transport = BrokerTransport::websocket(ws_stream);
-
-                                            let handler = ClientHandler::new(
-                                                transport,
-                                                addr,
-                                                state.snapshot_config(),
-                                                Arc::clone(&state.router),
-                                                state.snapshot_auth(),
-                                                state.storage.clone(),
-                                                Arc::clone(&state.stats),
-                                                Arc::clone(&state.resource_monitor),
-                                                state.shutdown_tx.subscribe(),
-                                            );
-
-                                            let connection = state.connections.clone();
-                                            tokio::spawn(async move {
-                                                let outcome = handler.run().await;
-                                                drop(connection);
-                                                if let Err(e) = outcome {
-                                                    if e.is_normal_disconnect() {
-                                                        debug!("Client handler finished");
-                                                    } else {
-                                                        warn!("Client handler error: {e}");
-                                                    }
-                                                }
-                                            });
+                                    let ws_cfg = ws_cfg.clone();
+                                    let state = state.clone();
+                                    let connection = state.connections.clone();
+                                    let mut shutdown_rx = next_shutdown_rx;
+                                    tokio::spawn(async move {
+                                        let handshake = tokio::select! {
+                                            biased;
+                                            _ = shutdown_rx.recv() => return,
+                                            handshake = tokio::time::timeout(
+                                                HANDSHAKE_TIMEOUT,
+                                                accept_websocket_connection(tcp_stream, &ws_cfg, addr),
+                                            ) => handshake,
+                                        };
+                                        let ws_stream = match handshake {
+                                            Ok(Ok(ws_stream)) => ws_stream,
+                                            Ok(Err(e)) => {
+                                                error!("WebSocket handshake failed: {e}");
+                                                return;
+                                            }
+                                            Err(_) => {
+                                                warn!("WebSocket handshake from {addr} timed out");
+                                                return;
+                                            }
+                                        };
+                                        let handler = ClientHandler::new(
+                                            BrokerTransport::websocket(ws_stream),
+                                            addr,
+                                            state.snapshot_config(),
+                                            Arc::clone(&state.router),
+                                            state.snapshot_auth(),
+                                            state.storage.clone(),
+                                            Arc::clone(&state.stats),
+                                            Arc::clone(&state.resource_monitor),
+                                            shutdown_rx,
+                                        );
+                                        let outcome = handler.run().await;
+                                        drop(connection);
+                                        if let Err(e) = outcome {
+                                            if e.is_normal_disconnect() {
+                                                debug!("Client handler finished");
+                                            } else {
+                                                warn!("Client handler error: {e}");
+                                            }
                                         }
-                                        Err(e) => {
-                                            error!("WebSocket handshake failed: {e}");
-                                        }
-                                    }
+                                    });
                                 }
                                 Err(e) => {
                                     error!("WebSocket accept error: {e}");
+                                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                                 }
                             }
-                        }
-
-                        _ = shutdown_rx_ws.recv() => {
-                            debug!("WebSocket accept task shutting down");
-                            break;
                         }
                     }
                 }
@@ -1153,7 +1171,14 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
+                        biased;
+                        _ = shutdown_rx_wss.recv() => {
+                            debug!("WebSocket TLS accept task shutting down");
+                            break;
+                        }
+
                         accept_result = ws_tls_listener.accept() => {
                             match accept_result {
                                 Ok((tcp_stream, addr)) => {
@@ -1169,56 +1194,58 @@ impl MqttBroker {
                                     let acc_clone = acceptor.clone();
                                     let cfg_clone = ws_cfg.clone();
                                     let state_clone = state.clone();
+                                    let connection = state.connections.clone();
+                                    let mut shutdown_rx = next_shutdown_rx;
 
                                     tokio::spawn(async move {
-                                        let cfg = state_clone.snapshot_config();
-                                        let auth = state_clone.snapshot_auth();
-                                        match accept_tls_connection(&acc_clone, tcp_stream, addr).await {
-                                            Ok(tls_stream) => {
-                                                match accept_websocket_connection(tls_stream, &cfg_clone, addr).await {
-                                                    Ok(ws_stream) => {
-                                                        let transport = BrokerTransport::websocket(ws_stream);
-
-                                                        let handler = ClientHandler::new(
-                                                            transport,
-                                                            addr,
-                                                            cfg,
-                                                            state_clone.router,
-                                                            auth,
-                                                            state_clone.storage,
-                                                            state_clone.stats,
-                                                            state_clone.resource_monitor,
-                                                            state_clone.shutdown_tx.subscribe(),
-                                                        );
-
-                                                        if let Err(e) = handler.run().await {
-                                                            if e.to_string().contains("Connection closed") {
-                                                                info!("Client handler finished: {e}");
-                                                            } else {
-                                                                warn!("Client handler error: {e}");
-                                                            }
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        error!("WebSocket TLS handshake failed: {e}");
+                                        let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                                            let tls_stream = accept_tls_connection(&acc_clone, tcp_stream, addr)
+                                                .await
+                                                .map_err(|e| format!("TLS handshake failed for WebSocket: {e}"))?;
+                                            accept_websocket_connection(tls_stream, &cfg_clone, addr)
+                                                .await
+                                                .map_err(|e| format!("WebSocket TLS handshake failed: {e}"))
+                                        });
+                                        let handshake = tokio::select! {
+                                            biased;
+                                            _ = shutdown_rx.recv() => return,
+                                            handshake = handshake => handshake,
+                                        };
+                                        match handshake {
+                                            Ok(Ok(ws_stream)) => {
+                                                let cfg = state_clone.snapshot_config();
+                                                let auth = state_clone.snapshot_auth();
+                                                let handler = ClientHandler::new(
+                                                    BrokerTransport::websocket(ws_stream),
+                                                    addr,
+                                                    cfg,
+                                                    state_clone.router,
+                                                    auth,
+                                                    state_clone.storage,
+                                                    state_clone.stats,
+                                                    state_clone.resource_monitor,
+                                                    shutdown_rx,
+                                                );
+                                                let outcome = handler.run().await;
+                                                drop(connection);
+                                                if let Err(e) = outcome {
+                                                    if e.is_normal_disconnect() {
+                                                        debug!("Client handler finished");
+                                                    } else {
+                                                        warn!("Client handler error: {e}");
                                                     }
                                                 }
                                             }
-                                            Err(e) => {
-                                                error!("TLS handshake failed for WebSocket: {e}");
-                                            }
+                                            Ok(Err(e)) => error!("{e}"),
+                                            Err(_) => warn!("WebSocket TLS handshake from {addr} timed out"),
                                         }
                                     });
                                 }
                                 Err(e) => {
                                     error!("WebSocket TLS accept error: {e}");
+                                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                                 }
                             }
-                        }
-
-                        _ = shutdown_rx_wss.recv() => {
-                            debug!("WebSocket TLS accept task shutting down");
-                            break;
                         }
                     }
                 }
@@ -1243,7 +1270,14 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
+                        biased;
+                        _ = shutdown_rx_tls.recv() => {
+                            debug!("TLS accept task shutting down");
+                            break;
+                        }
+
                         accept_result = tls_listener.accept() => {
                             match accept_result {
                                 Ok((tcp_stream, addr)) => {
@@ -1256,49 +1290,57 @@ impl MqttBroker {
 
                                     disable_nagle(&tcp_stream, addr);
 
-                                    match accept_tls_connection(&acceptor, tcp_stream, addr).await {
-                                        Ok(tls_stream) => {
-                                            let transport = BrokerTransport::tls(tls_stream);
-
-                                            let handler = ClientHandler::new(
-                                                transport,
-                                                addr,
-                                                state.snapshot_config(),
-                                                Arc::clone(&state.router),
-                                                state.snapshot_auth(),
-                                                state.storage.clone(),
-                                                Arc::clone(&state.stats),
-                                                Arc::clone(&state.resource_monitor),
-                                                state.shutdown_tx.subscribe(),
-                                            );
-
-                                            let connection = state.connections.clone();
-                                            tokio::spawn(async move {
-                                                let outcome = handler.run().await;
-                                                drop(connection);
-                                                if let Err(e) = outcome {
-                                                    if e.is_normal_disconnect() {
-                                                        debug!("Client handler finished");
-                                                    } else {
-                                                        warn!("Client handler error: {e}");
-                                                    }
-                                                }
-                                            });
+                                    let acceptor = Arc::clone(&acceptor);
+                                    let state = state.clone();
+                                    let connection = state.connections.clone();
+                                    let mut shutdown_rx = next_shutdown_rx;
+                                    tokio::spawn(async move {
+                                        let handshake = tokio::select! {
+                                            biased;
+                                            _ = shutdown_rx.recv() => return,
+                                            handshake = tokio::time::timeout(
+                                                HANDSHAKE_TIMEOUT,
+                                                accept_tls_connection(&acceptor, tcp_stream, addr),
+                                            ) => handshake,
+                                        };
+                                        let tls_stream = match handshake {
+                                            Ok(Ok(tls_stream)) => tls_stream,
+                                            Ok(Err(e)) => {
+                                                error!("TLS handshake failed: {e}");
+                                                return;
+                                            }
+                                            Err(_) => {
+                                                warn!("TLS handshake from {addr} timed out");
+                                                return;
+                                            }
+                                        };
+                                        let handler = ClientHandler::new(
+                                            BrokerTransport::tls(tls_stream),
+                                            addr,
+                                            state.snapshot_config(),
+                                            Arc::clone(&state.router),
+                                            state.snapshot_auth(),
+                                            state.storage.clone(),
+                                            Arc::clone(&state.stats),
+                                            Arc::clone(&state.resource_monitor),
+                                            shutdown_rx,
+                                        );
+                                        let outcome = handler.run().await;
+                                        drop(connection);
+                                        if let Err(e) = outcome {
+                                            if e.is_normal_disconnect() {
+                                                debug!("Client handler finished");
+                                            } else {
+                                                warn!("Client handler error: {e}");
+                                            }
                                         }
-                                        Err(e) => {
-                                            error!("TLS handshake failed: {e}");
-                                        }
-                                    }
+                                    });
                                 }
                                 Err(e) => {
                                     error!("TLS accept error: {e}");
+                                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                                 }
                             }
-                        }
-
-                        _ = shutdown_rx_tls.recv() => {
-                            debug!("TLS accept task shutting down");
-                            break;
                         }
                     }
                 }
@@ -1386,6 +1428,56 @@ impl MqttBroker {
         }
     }
 
+    async fn serve_cluster_tls(
+        acceptor: Arc<TlsAcceptor>,
+        tcp_stream: TcpStream,
+        addr: std::net::SocketAddr,
+        state: AcceptLoopState,
+        mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+    ) {
+        let connection = state.connections.clone();
+        let handshake = tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => return,
+            handshake = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                accept_tls_connection(&acceptor, tcp_stream, addr),
+            ) => handshake,
+        };
+        let tls_stream = match handshake {
+            Ok(Ok(tls_stream)) => tls_stream,
+            Ok(Err(e)) => {
+                error!("Cluster TLS handshake failed: {e}");
+                return;
+            }
+            Err(_) => {
+                warn!("Cluster TLS handshake from {addr} timed out");
+                return;
+            }
+        };
+        let handler = ClientHandler::new(
+            BrokerTransport::tls(tls_stream),
+            addr,
+            state.snapshot_config(),
+            Arc::clone(&state.router),
+            state.snapshot_auth(),
+            state.storage.clone(),
+            Arc::clone(&state.stats),
+            Arc::clone(&state.resource_monitor),
+            shutdown_rx,
+        )
+        .with_skip_bridge_forwarding(true);
+        let outcome = handler.run().await;
+        drop(connection);
+        if let Err(e) = outcome {
+            if e.is_normal_disconnect() {
+                debug!("Cluster client handler finished");
+            } else {
+                warn!("Cluster client handler error: {e}");
+            }
+        }
+    }
+
     fn spawn_cluster_accept_tasks(
         cluster_listeners: Vec<TcpListener>,
         cluster_tls_acceptor: Option<TlsAcceptor>,
@@ -1407,7 +1499,14 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
+                        biased;
+                        _ = shutdown_rx_cluster.recv() => {
+                            debug!("Cluster accept task shutting down");
+                            break;
+                        }
+
                         accept_result = cluster_listener.accept() => {
                             match accept_result {
                                 Ok((tcp_stream, addr)) => {
@@ -1421,42 +1520,13 @@ impl MqttBroker {
                                     disable_nagle(&tcp_stream, addr);
 
                                     if let Some(ref tls_acceptor) = acceptor {
-                                        let acc_clone = Arc::clone(tls_acceptor);
-                                        let state_clone = state.clone();
-
-                                        tokio::spawn(async move {
-                                            let cfg = state_clone.snapshot_config();
-                                            let auth = state_clone.snapshot_auth();
-                                            match accept_tls_connection(&acc_clone, tcp_stream, addr).await {
-                                                Ok(tls_stream) => {
-                                                    let transport = BrokerTransport::tls(tls_stream);
-
-                                                    let handler = ClientHandler::new(
-                                                        transport,
-                                                        addr,
-                                                        cfg,
-                                                        state_clone.router,
-                                                        auth,
-                                                        state_clone.storage,
-                                                        state_clone.stats,
-                                                        state_clone.resource_monitor,
-                                                        state_clone.shutdown_tx.subscribe(),
-                                                    )
-                                                    .with_skip_bridge_forwarding(true);
-
-                                                    if let Err(e) = handler.run().await {
-                                                        if e.is_normal_disconnect() {
-                                                            debug!("Cluster client handler finished");
-                                                        } else {
-                                                            warn!("Cluster client handler error: {e}");
-                                                        }
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    error!("Cluster TLS handshake failed: {e}");
-                                                }
-                                            }
-                                        });
+                                        tokio::spawn(Self::serve_cluster_tls(
+                                            Arc::clone(tls_acceptor),
+                                            tcp_stream,
+                                            addr,
+                                            state.clone(),
+                                            next_shutdown_rx,
+                                        ));
                                     } else {
                                         let transport = BrokerTransport::tcp(tcp_stream);
 
@@ -1469,7 +1539,7 @@ impl MqttBroker {
                                             state.storage.clone(),
                                             Arc::clone(&state.stats),
                                             Arc::clone(&state.resource_monitor),
-                                            state.shutdown_tx.subscribe(),
+                                            next_shutdown_rx,
                                         )
                                         .with_skip_bridge_forwarding(true);
 
@@ -1489,13 +1559,9 @@ impl MqttBroker {
                                 }
                                 Err(e) => {
                                     error!("Cluster accept error: {e}");
+                                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                                 }
                             }
-                        }
-
-                        _ = shutdown_rx_cluster.recv() => {
-                            debug!("Cluster accept task shutting down");
-                            break;
                         }
                     }
                 }
@@ -1719,6 +1785,7 @@ impl MqttBroker {
                                 }
                                 Err(e) => {
                                     error!("TCP accept error: {e}");
+                                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                                 }
                             }
                         }
@@ -2005,6 +2072,17 @@ impl MqttBroker {
     #[must_use]
     pub fn ws_local_addr(&self) -> Option<std::net::SocketAddr> {
         self.ws_listeners.first()?.local_addr().ok()
+    }
+
+    #[cfg(feature = "transport-websocket")]
+    #[must_use]
+    pub fn ws_tls_local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.ws_tls_listeners.first()?.local_addr().ok()
+    }
+
+    #[must_use]
+    pub fn cluster_local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.cluster_listeners.first()?.local_addr().ok()
     }
 
     /// Returns the address the first QUIC endpoint is bound to, if any.

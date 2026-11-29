@@ -262,11 +262,41 @@ impl FileBackend {
     }
 
     async fn write_out(queues_dir: &Path, inflight_dir: &Path, batch: WriteBatch) {
+        for client_id in batch.emptied_inflight {
+            match fs::remove_dir(inflight_dir.join(&client_id)).await {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                Err(e) => warn!(client_id, "Failed to remove empty inflight directory: {e}"),
+            }
+        }
         for client_id in batch.cleared_inflight {
             match fs::remove_dir_all(inflight_dir.join(&client_id)).await {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => warn!(client_id, "Failed to remove inflight directory: {e}"),
+            }
+        }
+        for key in batch.expired_inflight {
+            if batch.inflight.contains_key(&key) {
+                continue;
+            }
+            let path = Self::inflight_path(inflight_dir, &key);
+            let still_expired = fs::read(&path).await.is_ok_and(|data| {
+                serde_json::from_slice::<InflightMessage>(&data).is_ok_and(|m| m.is_expired())
+            });
+            if still_expired {
+                Self::remove_if_present(&path, || {
+                    warn!(
+                        client_id = key.0,
+                        packet_id = key.1,
+                        "Failed to delete expired inflight file"
+                    );
+                })
+                .await;
             }
         }
         for ((client_id, seq), entry) in batch.queue {
@@ -692,22 +722,24 @@ impl FileBackend {
                     if is_dir {
                         let files = self.list_files(&client_dir, "json").await?;
                         for file_path in files {
-                            if let Some(msg) =
-                                self.read_file::<InflightMessage>(file_path.clone()).await?
-                            {
+                            if let Some(msg) = self.read_file::<InflightMessage>(file_path).await? {
                                 if msg.is_expired() {
-                                    if let Err(e) = fs::remove_file(&file_path).await {
-                                        warn!("failed to remove expired inflight: {e}");
-                                    } else {
-                                        removed += 1;
-                                    }
+                                    self.write_behind.expire_inflight((
+                                        msg.client_id,
+                                        msg.packet_id,
+                                        msg.direction,
+                                    ));
+                                    removed += 1;
                                 }
                             }
                         }
 
-                        if let Ok(mut dir) = fs::read_dir(&client_dir).await {
+                        let emptied_client = client_dir.file_name().and_then(|name| name.to_str());
+                        if let (Some(client_id), Ok(mut dir)) =
+                            (emptied_client, fs::read_dir(&client_dir).await)
+                        {
                             if dir.next_entry().await.ok().flatten().is_none() {
-                                let _ = fs::remove_dir(&client_dir).await;
+                                self.write_behind.prune_inflight_dir(client_id);
                             }
                         }
                     }
@@ -910,11 +942,15 @@ impl StorageBackend for FileBackend {
         let mut messages = Vec::new();
 
         for file_path in files {
-            if let Some(msg) = self.read_file::<InflightMessage>(file_path.clone()).await? {
-                if !msg.is_expired() {
+            if let Some(msg) = self.read_file::<InflightMessage>(file_path).await? {
+                if msg.is_expired() {
+                    self.write_behind.expire_inflight((
+                        msg.client_id,
+                        msg.packet_id,
+                        msg.direction,
+                    ));
+                } else {
                     messages.push(msg);
-                } else if let Err(e) = fs::remove_file(&file_path).await {
-                    warn!("failed to remove expired inflight file: {e}");
                 }
             }
         }

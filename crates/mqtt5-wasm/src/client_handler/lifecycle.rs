@@ -1,5 +1,5 @@
 use futures::future::{select, Either};
-use mqtt5::broker::auth::{EnhancedAuthResult, EnhancedAuthStatus};
+use mqtt5::broker::auth::{EnhancedAuthResult, EnhancedAuthStatus, Identity};
 use mqtt5::broker::router::Release;
 use mqtt5::broker::storage::{unix_millis_now, ClientSession, StorageBackend};
 use mqtt5_protocol::error::{MqttError, Result};
@@ -8,6 +8,7 @@ use mqtt5_protocol::packet::disconnect::DisconnectPacket;
 use mqtt5_protocol::packet::publish::PublishPacket;
 use mqtt5_protocol::packet::Packet;
 use mqtt5_protocol::protocol::v5::reason_codes::ReasonCode;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::{debug, warn};
 use wasm_bindgen_futures::spawn_local;
@@ -196,7 +197,8 @@ impl WasmClientHandler {
             EnhancedAuthStatus::Success => {
                 debug!("Re-authentication successful");
                 self.auth_state = AuthState::Completed;
-                self.adopt_reauthenticated_user(result.user_id).await?;
+                self.adopt_reauthenticated_user(result.user_id, result.roles)
+                    .await?;
                 ReasonCode::Success
             }
             EnhancedAuthStatus::Continue => {
@@ -225,13 +227,18 @@ impl WasmClientHandler {
     /// A re-authentication that names a user makes it the connection's and the session's, and
     /// the session keeps only the subscriptions that user is now authorized for. One that names
     /// none keeps them.
-    async fn adopt_reauthenticated_user(&mut self, user_id: Option<String>) -> Result<()> {
+    async fn adopt_reauthenticated_user(
+        &mut self,
+        user_id: Option<String>,
+        roles: Option<HashSet<String>>,
+    ) -> Result<()> {
         let (Some(user_id), Some(client_id)) = (user_id, self.client_id.clone()) else {
             return Ok(());
         };
         let owner = Some(user_id);
         let unchanged = self.user_id == owner;
         self.user_id.clone_from(&owner);
+        self.set_roles(roles.map(Vec::from_iter).unwrap_or_default());
         let held = self.session.borrow().clone();
         let Some(mut session) = held else {
             return Ok(());
@@ -269,7 +276,7 @@ impl WasmClientHandler {
     async fn authorize_will(&self, client_id: &str, publish: &PublishPacket) -> bool {
         let authorized = self
             .auth_provider
-            .authorize_publish(client_id, self.user_id.as_deref(), &publish.topic_name)
+            .authorize_publish(self.identity(client_id), &publish.topic_name)
             .await;
         if !authorized {
             warn!(
@@ -401,6 +408,7 @@ impl WasmClientHandler {
         let router = Arc::clone(&self.router);
         let auth_provider = Arc::clone(&self.auth_provider);
         let user_id = self.user_id.clone();
+        let roles = self.roles.clone();
         let client_id = client_id.to_string();
         let generation = self.generation;
         spawn_local(async move {
@@ -413,7 +421,10 @@ impl WasmClientHandler {
                 return;
             }
             let authorized = auth_provider
-                .authorize_publish(&client_id, user_id.as_deref(), &publish.topic_name)
+                .authorize_publish(
+                    Identity::new(&client_id, user_id.as_deref()).with_roles(&roles),
+                    &publish.topic_name,
+                )
                 .await;
             if !authorized {
                 warn!(

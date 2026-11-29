@@ -201,7 +201,7 @@ enum RegisteredCallback {
 struct SubscribeUndo {
     callback: RegisteredCallback,
     callback_id: CallbackId,
-    pending: Option<(SharedSubacks, u16)>,
+    pending: Option<(SharedSubacks, u16, oneshot::Receiver<SubAckPacket>)>,
     stored: Option<(StoredSubscriptions, Vec<String>)>,
     armed: bool,
 }
@@ -248,8 +248,15 @@ impl Drop for SubscribeUndo {
             RegisteredCallback::Plain(callbacks) => callbacks.unregister_callback(self.callback_id),
             RegisteredCallback::Ack(callbacks) => callbacks.unregister_callback(self.callback_id),
         }
-        if let Some((pending, packet_id)) = &self.pending {
-            pending.lock().remove(packet_id);
+        if let Some((pending, packet_id, suback)) = &mut self.pending {
+            suback.close();
+            let mut pending = pending.lock();
+            if pending
+                .get(packet_id)
+                .is_some_and(oneshot::Sender::is_closed)
+            {
+                pending.remove(packet_id);
+            }
         }
         if let Some((stored, filters)) = &self.stored {
             stored.lock().retain(|(topic, _, _, callback_id)| {
@@ -263,7 +270,6 @@ type SharedSubacks = Arc<Mutex<HashMap<u16, oneshot::Sender<SubAckPacket>>>>;
 
 pub(crate) struct SubscribeSent {
     written: PendingFlush,
-    suback: oneshot::Receiver<SubAckPacket>,
     packet: SubscribePacket,
     undo: SubscribeUndo,
     session: Arc<tokio::sync::RwLock<SessionState>>,
@@ -277,12 +283,18 @@ impl SubscribeSent {
     pub(crate) async fn acknowledged(self) -> Result<Vec<(u16, QoS)>> {
         let Self {
             written,
-            suback,
             packet,
-            undo,
+            mut undo,
             session,
         } = self;
-        let suback = acknowledgement(written, suback).await?;
+        let suback = match undo.pending.as_mut() {
+            Some((_, _, suback)) => acknowledgement(written, suback).await?,
+            None => {
+                return Err(MqttError::InvalidState(
+                    "SUBSCRIBE sent without a SUBACK wait".to_string(),
+                ))
+            }
+        };
         if suback.reason_codes.is_empty() {
             return Err(MqttError::ProtocolError(
                 "No results returned for subscription".to_string(),
@@ -330,7 +342,8 @@ pub(crate) struct UnsubscribeSent {
 impl UnsubscribeSent {
     pub(crate) async fn acknowledged(self) -> Result<()> {
         let packet_id = self.packet.packet_id;
-        let acknowledged = acknowledgement(self.written, self.unsuback).await;
+        let mut unsuback = self.unsuback;
+        let acknowledged = acknowledgement(self.written, &mut unsuback).await;
         if acknowledged.is_err() {
             self.pending_unsubacks.lock().remove(&packet_id);
         }
@@ -354,7 +367,7 @@ impl UnsubscribeSent {
     }
 }
 
-async fn acknowledgement<T>(written: PendingFlush, ack: oneshot::Receiver<T>) -> Result<T> {
+async fn acknowledgement<T>(written: PendingFlush, ack: &mut oneshot::Receiver<T>) -> Result<T> {
     if written.await.is_err() {
         return Err(MqttError::OutcomeUnknown);
     }
@@ -539,34 +552,78 @@ pub struct DirectClientInner {
     pub(crate) disconnect_requests: Arc<DisconnectRequests>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct PendingDisconnects {
+    all: usize,
+    graceful: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelledConnectEnding {
+    SayGoodbye,
+    Close,
+    Abandon,
+}
+
 pub(crate) struct DisconnectRequests {
-    waiting: watch::Sender<usize>,
+    waiting: watch::Sender<PendingDisconnects>,
+    stopped_connect: std::sync::atomic::AtomicBool,
 }
 
 impl DisconnectRequests {
     fn new() -> Self {
         Self {
-            waiting: watch::channel(0).0,
+            waiting: watch::channel(PendingDisconnects::default()).0,
+            stopped_connect: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn stopped_the_last_connect(&self) -> bool {
+        self.stopped_connect
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn record_connect_outcome(&self, stopped: bool) {
+        self.stopped_connect
+            .store(stopped, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(crate) fn begin(self: &Arc<Self>) -> DisconnectRequest {
-        self.waiting.send_modify(|waiting| *waiting += 1);
+        self.start(true)
+    }
+
+    pub(crate) fn begin_abnormal(self: &Arc<Self>) -> DisconnectRequest {
+        self.start(false)
+    }
+
+    fn start(self: &Arc<Self>, graceful: bool) -> DisconnectRequest {
+        self.waiting.send_modify(|pending| {
+            pending.all += 1;
+            pending.graceful += usize::from(graceful);
+        });
         DisconnectRequest {
             requests: Arc::clone(self),
+            graceful,
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn pending(&self) -> bool {
-        *self.waiting.borrow() > 0
+        self.waiting.borrow().all > 0
     }
 
     async fn requested(&self) {
+        self.requested_graceful().await;
+    }
+
+    async fn requested_graceful(&self) -> bool {
         let mut waiting = self.waiting.subscribe();
-        while *waiting.borrow_and_update() == 0 {
+        loop {
+            let pending = *waiting.borrow_and_update();
+            if pending.all > 0 {
+                return pending.graceful > 0;
+            }
             if waiting.changed().await.is_err() {
-                return;
+                return true;
             }
         }
     }
@@ -574,11 +631,15 @@ impl DisconnectRequests {
 
 pub(crate) struct DisconnectRequest {
     requests: Arc<DisconnectRequests>,
+    graceful: bool,
 }
 
 impl Drop for DisconnectRequest {
     fn drop(&mut self) {
-        self.requests.waiting.send_modify(|waiting| *waiting -= 1);
+        self.requests.waiting.send_modify(|pending| {
+            pending.all -= 1;
+            pending.graceful -= usize::from(self.graceful);
+        });
     }
 }
 
@@ -803,31 +864,28 @@ impl DirectClientInner {
         &self,
         auth: AuthPacket,
         transport: &mut TransportType,
+        between_packets: &mut bool,
     ) -> Result<()> {
         tracing::debug!("CLIENT: Got AUTH with reason code: {:?}", auth.reason_code);
 
         match auth.reason_code {
             ReasonCode::ContinueAuthentication => {
-                let method = self.auth_method.clone().ok_or_else(|| {
-                    MqttError::ProtocolError(
-                        "AUTH received but CONNECT carried no Authentication Method".to_string(),
-                    )
-                })?;
+                let method = reader::server_auth_method(&auth, self.auth_method.as_deref())?;
                 let handler = self
                     .auth_handler
                     .as_ref()
                     .ok_or(MqttError::AuthenticationFailed)?;
-
-                let auth_method = auth.authentication_method().unwrap_or("");
                 let auth_data = auth.authentication_data();
 
-                let response = handler.handle_challenge(auth_method, auth_data).await?;
+                let response = handler.handle_challenge(&method, auth_data).await?;
 
                 match response {
                     AuthResponse::Continue(data) => {
                         let auth_packet = AuthPacket::continue_authentication(method, Some(data))?;
+                        *between_packets = false;
                         self.within_packet_limit(transport.write_packet(Packet::Auth(auth_packet)))
                             .await?;
+                        *between_packets = true;
                     }
                     AuthResponse::Success => {
                         tracing::debug!(
@@ -840,7 +898,13 @@ impl DirectClientInner {
                     }
                 }
             }
+            ReasonCode::ReAuthenticate => {
+                return Err(MqttError::ProtocolError(
+                    "server sent AUTH with reason code Re-authenticate (0x19)".to_string(),
+                ));
+            }
             ReasonCode::Success => {
+                reader::server_auth_method(&auth, self.auth_method.as_deref())?;
                 tracing::debug!("CLIENT: AUTH success, waiting for CONNACK");
             }
             _ => {
@@ -867,9 +931,33 @@ impl DirectClientInner {
             .map_err(|_| MqttError::Timeout)?
     }
 
+    async fn verify_connack_authentication(
+        &self,
+        connack: &crate::packet::connack::ConnAckPacket,
+    ) -> Result<()> {
+        let (Some(method), Some(handler)) = (self.auth_method.as_ref(), self.auth_handler.as_ref())
+        else {
+            return Ok(());
+        };
+        let response = handler
+            .complete_authentication(method, connack.properties.get_authentication_data())
+            .await?;
+        match response {
+            AuthResponse::Abort(reason) => {
+                tracing::warn!("CLIENT: Authentication not completed by server: {}", reason);
+                Err(MqttError::AuthenticationFailed)
+            }
+            AuthResponse::Continue(_) => Err(MqttError::ProtocolError(
+                "auth handler asked to continue after CONNACK".to_string(),
+            )),
+            AuthResponse::Success => Ok(()),
+        }
+    }
+
     async fn wait_for_connack(
         &self,
         transport: &mut TransportType,
+        between_packets: &mut bool,
     ) -> Result<crate::packet::connack::ConnAckPacket> {
         let mut auth_steps = 0;
         loop {
@@ -885,13 +973,17 @@ impl DirectClientInner {
                         ));
                     }
                     auth_steps += 1;
-                    self.handle_connect_auth(auth, transport).await?;
+                    self.handle_connect_auth(auth, transport, between_packets)
+                        .await?;
                 }
                 Packet::ConnAck(connack) => {
                     tracing::debug!(
                         "CLIENT: Got CONNACK with reason code: {:?}",
                         connack.reason_code
                     );
+                    if connack.reason_code == ReasonCode::Success {
+                        self.verify_connack_authentication(&connack).await?;
+                    }
                     return Ok(connack);
                 }
                 _ => {
@@ -903,20 +995,129 @@ impl DirectClientInner {
         }
     }
 
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails
-    pub async fn connect(&mut self, mut transport: TransportType) -> Result<ConnectResult> {
-        self.reset_connection_runtime(b"reconnect").await;
-
+    async fn exchange_connect(
+        &self,
+        transport: &mut TransportType,
+        between_packets: &mut bool,
+    ) -> Result<crate::packet::connack::ConnAckPacket> {
         let connect_packet = self.sendable_connect_packet().await?;
 
         self.within_packet_limit(transport.write_packet(connect_packet))
             .await?;
+        *between_packets = true;
 
         tracing::debug!("CLIENT: Waiting for CONNACK or AUTH");
 
-        let connack = self.wait_for_connack(&mut transport).await?;
+        self.wait_for_connack(transport, between_packets).await
+    }
+
+    async fn exchange_connect_unless_disconnected(
+        &self,
+        mut transport: TransportType,
+    ) -> std::result::Result<
+        Result<(crate::packet::connack::ConnAckPacket, TransportType)>,
+        MqttError,
+    > {
+        let mut between_packets = false;
+        let exchanged = tokio::select! {
+            connack = self.exchange_connect(&mut transport, &mut between_packets) => Ok(connack),
+            graceful = self.disconnect_requests.requested_graceful() => Err(graceful),
+        };
+        match exchanged {
+            Ok(connack) => Ok(connack.map(|connack| (connack, transport))),
+            Err(graceful) => {
+                let ending = match (between_packets, graceful) {
+                    (false, _) => CancelledConnectEnding::Abandon,
+                    (true, true) => CancelledConnectEnding::SayGoodbye,
+                    (true, false) => CancelledConnectEnding::Close,
+                };
+                Err(self.close_cancelled_connect(transport, ending).await)
+            }
+        }
+    }
+
+    async fn close_cancelled_connect(
+        &self,
+        transport: TransportType,
+        ending: CancelledConnectEnding,
+    ) -> MqttError {
+        tracing::debug!(
+            ?ending,
+            "CLIENT: Disconnect requested while waiting for CONNACK"
+        );
+        let farewell = (ending == CancelledConnectEnding::SayGoodbye).then(|| {
+            Packet::Disconnect(crate::packet::disconnect::DisconnectPacket::new(
+                ReasonCode::Success,
+            ))
+        });
+        match transport {
+            #[cfg(feature = "transport-quic")]
+            TransportType::Quic(quic) => match (*quic).into_split() {
+                Ok(split) => {
+                    if ending == CancelledConnectEnding::Abandon {
+                        split
+                            .connection
+                            .close(0u32.into(), b"connect cancelled mid-packet");
+                    } else {
+                        let writer =
+                            UnifiedWriter::quic_control(split.send, Arc::new(split.connection));
+                        if let Err(e) = self.within_packet_limit(writer.close(farewell)).await {
+                            tracing::debug!("Failed to close a cancelled QUIC connect: {e}");
+                        }
+                    }
+                    let endpoint = split.endpoint;
+                    tokio::spawn(async move {
+                        if tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            endpoint.wait_idle(),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            tracing::debug!("QUIC endpoint of a cancelled connect not idle in 2 s");
+                        }
+                    });
+                }
+                Err(e) => tracing::debug!("Failed to split a cancelled QUIC connect: {e}"),
+            },
+            other if ending == CancelledConnectEnding::Abandon => drop(other),
+            mut other => {
+                if let Some(disconnect) = farewell {
+                    if let Err(e) = self
+                        .within_packet_limit(other.write_packet(disconnect))
+                        .await
+                    {
+                        tracing::debug!("Failed to send DISCONNECT for a cancelled connect: {e}");
+                    }
+                }
+                if let Err(e) = self
+                    .within_packet_limit(crate::Transport::close(&mut other))
+                    .await
+                {
+                    tracing::debug!("Failed to close a cancelled connect: {e}");
+                }
+            }
+        }
+        MqttError::ConnectionError(
+            "disconnect was called while the connection was being opened".to_string(),
+        )
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails
+    pub async fn connect(&mut self, transport: TransportType) -> Result<ConnectResult> {
+        self.reset_connection_runtime(b"reconnect").await;
+        self.disconnect_requests.record_connect_outcome(false);
+
+        let (connack, mut transport) =
+            match self.exchange_connect_unless_disconnected(transport).await {
+                Ok(exchanged) => exchanged?,
+                Err(stopped) => {
+                    self.disconnect_requests.record_connect_outcome(true);
+                    return Err(stopped);
+                }
+            };
 
         if connack.reason_code == ReasonCode::UseAnotherServer
             || connack.reason_code == ReasonCode::ServerMoved
@@ -2014,9 +2215,12 @@ impl DirectClientInner {
             &self.stored_subscriptions
         };
         let mut registered = None;
+        let mut suback = Some(rx);
         let committed = target.commit_then(&Packet::Subscribe(packet.clone()), || {
             let mut undo = SubscribeUndo::register(callback, &topic_filter);
-            undo.pending = Some((Arc::clone(&self.pending_subacks), packet.packet_id));
+            undo.pending = suback
+                .take()
+                .map(|rx| (Arc::clone(&self.pending_subacks), packet.packet_id, rx));
             maybe_store_subscriptions(
                 stored_subscriptions,
                 &packet.filters,
@@ -2052,7 +2256,6 @@ impl DirectClientInner {
 
         Ok(SubscribeSent {
             written,
-            suback: rx,
             packet,
             undo,
             session: Arc::clone(&self.session),
@@ -3881,6 +4084,52 @@ pub mod tests {
                 .ok()
                 .map(|r| r.packet_id()),
             Some(1)
+        );
+    }
+}
+
+#[cfg(test)]
+mod subscribe_undo_tests {
+    use super::*;
+
+    fn undo_for(
+        pending: &SharedSubacks,
+        packet_id: u16,
+        suback: oneshot::Receiver<SubAckPacket>,
+    ) -> SubscribeUndo {
+        let mut undo = SubscribeUndo::register(SubscriptionCallback::Restored(7), "undo/a");
+        undo.pending = Some((Arc::clone(pending), packet_id, suback));
+        undo
+    }
+
+    #[test]
+    fn an_ended_subscribe_keeps_the_entry_of_a_reused_packet_id() {
+        let pending: SharedSubacks = Arc::new(Mutex::new(HashMap::new()));
+        let (first_sender, first_receiver) = oneshot::channel();
+        pending.lock().insert(1, first_sender);
+        let undo = undo_for(&pending, 1, first_receiver);
+        let answered = pending.lock().remove(&1);
+        drop(answered);
+        let (second_sender, second_receiver) = oneshot::channel::<SubAckPacket>();
+        pending.lock().insert(1, second_sender);
+        drop(undo);
+        assert!(
+            pending.lock().contains_key(&1),
+            "the ended subscribe removed the entry another subscribe registered for packet id 1"
+        );
+        drop(second_receiver);
+    }
+
+    #[test]
+    fn an_unanswered_subscribe_removes_its_own_entry() {
+        let pending: SharedSubacks = Arc::new(Mutex::new(HashMap::new()));
+        let (sender, receiver) = oneshot::channel::<SubAckPacket>();
+        pending.lock().insert(1, sender);
+        let undo = undo_for(&pending, 1, receiver);
+        drop(undo);
+        assert!(
+            !pending.lock().contains_key(&1),
+            "the subscribe left its own entry"
         );
     }
 }

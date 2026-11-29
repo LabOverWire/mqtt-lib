@@ -387,6 +387,7 @@ fn handle_puback(state: &Rc<RefCell<ClientState>>, packet_id: u16, reason_code: 
             tracing::debug!(packet_id, "PUBACK for unknown packet identifier");
             return;
         }
+        state_mut.claim_queued_resend(packet_id);
         state_mut.outbound.remove(&packet_id);
         state_mut.pending_pubacks.remove(&packet_id)
     };
@@ -405,10 +406,12 @@ fn handle_pubrec(state: &Rc<RefCell<ClientState>>, packet_id: u16, reason_code: 
         let failed = u8::from(reason_code) >= 0x80;
         match state_mut.outbound.get_mut(&packet_id) {
             Some(flight) if flight.publish.qos == QoS::ExactlyOnce && !failed => {
-                flight.released = true;
+                state_mut.claim_queued_resend(packet_id);
+                state_mut.release_flight(packet_id);
                 PubRecOutcome::Release
             }
             Some(flight) if flight.publish.qos == QoS::ExactlyOnce && !flight.released => {
+                state_mut.claim_queued_resend(packet_id);
                 state_mut.outbound.remove(&packet_id);
                 PubRecOutcome::Failed(
                     state_mut

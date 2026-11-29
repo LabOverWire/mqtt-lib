@@ -11,7 +11,6 @@ use mqtt5::{ConnectOptions, MqttClient};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::net::TcpListener;
 
 fn certs() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_certs")
@@ -87,21 +86,17 @@ async fn wss_broker(
     tls: BrokerTlsConfig,
     balances_to: Option<String>,
 ) -> (u16, tokio::task::JoinHandle<()>) {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut config = base().with_tls(tls).with_websocket_tls(
-        BrokerWebSocketConfig::new()
-            .with_bind_addresses(vec![format!("127.0.0.1:{port}").parse().unwrap()])
-            .with_path("/mqtt".to_string()),
-    );
+    let mut config = base().with_tls(tls);
     if let Some(reference) = balances_to {
         config = config.with_load_balancer(LoadBalancerConfig::new(vec![reference]));
     }
+    let config = config.with_websocket_tls(
+        BrokerWebSocketConfig::new()
+            .with_bind_addresses(vec!["127.0.0.1:0".parse().unwrap()])
+            .with_path("/mqtt".to_string()),
+    );
     let broker = MqttBroker::with_config(config).await.unwrap();
+    let port = broker.ws_tls_local_addr().unwrap().port();
     (port, run(broker).await)
 }
 

@@ -37,10 +37,18 @@ async fn start(auth: Arc<dyn AuthProvider>) -> (SocketAddr, Arc<MessageRouter>) 
     let addr = broker.local_addr().unwrap();
     let router = broker.router();
     tokio::spawn(async move {
-        let _ = broker.run().await;
+        if let Err(e) = broker.run().await {
+            tracing::warn!(error = %e, "test broker stopped");
+        }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     (addr, router)
+}
+
+fn signing_key() -> Vec<u8> {
+    let mut key = vec![0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key).unwrap();
+    key
 }
 
 fn token(key: &[u8]) -> String {
@@ -77,7 +85,7 @@ async fn route(router: &MessageRouter, topic: &str) {
 
 async fn role_deny_after_other_connection_closes(session_scoped: bool) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let key = b"0123456789abcdef0123456789abcdef".to_vec();
+    let key = signing_key();
     let key_path = dir.path().join("key");
     std::fs::write(&key_path, &key).unwrap();
     let issuer = JwtIssuerConfig::new(
@@ -150,7 +158,7 @@ async fn a_role_deny_withholds_after_another_connection_closes_with_unscoped_rol
 
 async fn role_deny_after_takeover(session_scoped: bool) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let key = b"0123456789abcdef0123456789abcdef".to_vec();
+    let key = signing_key();
     let key_path = dir.path().join("key");
     std::fs::write(&key_path, &key).unwrap();
     let issuer = JwtIssuerConfig::new(
@@ -293,33 +301,10 @@ async fn a_role_deny_withholds_after_a_takeover_with_unscoped_roles() {
     assert_eq!(got, ["data/open"]);
 }
 
-struct Token(String);
-
-impl mqtt5::AuthHandler for Token {
-    fn initial_response<'a>(
-        &'a self,
-        _auth_method: &'a str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = mqtt5::Result<Option<Vec<u8>>>> + Send + 'a>,
-    > {
-        Box::pin(async move { Ok(Some(self.0.clone().into_bytes())) })
-    }
-
-    fn handle_challenge<'a>(
-        &'a self,
-        _auth_method: &'a str,
-        _challenge_data: Option<&'a [u8]>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = mqtt5::Result<mqtt5::AuthResponse>> + Send + 'a>,
-    > {
-        Box::pin(async move { Ok(mqtt5::AuthResponse::Success) })
-    }
-}
-
 #[tokio::test]
-async fn a_federated_users_roles_stay_after_its_last_connection_ends() {
+async fn a_role_still_authorizes_subscribes_after_another_connection_of_the_user_closes() {
     let dir = tempfile::tempdir().unwrap();
-    let key = b"0123456789abcdef0123456789abcdef".to_vec();
+    let key = signing_key();
     let key_path = dir.path().join("key");
     std::fs::write(&key_path, &key).unwrap();
     let issuer = JwtIssuerConfig::new(
@@ -332,23 +317,33 @@ async fn a_federated_users_roles_stay_after_its_last_connection_ends() {
     )
     .with_auth_mode(FederatedAuthMode::ClaimBinding)
     .with_default_roles(vec!["reader".to_string()]);
-    let acl = Arc::new(RwLock::new(AclManager::new()));
-    let provider = FederatedJwtAuthProvider::new(vec![issuer])
-        .unwrap()
-        .with_acl_manager(Arc::clone(&acl));
-    let (addr, _router) = start(Arc::new(provider)).await;
-    let client = MqttClient::new("reauth-roles");
-    client.set_auth_handler(Token(token(&key))).await;
-    client
-        .connect_with_options(&format!("mqtt://{addr}"), options("reauth-roles", &key))
+    let acl = AclManager::new();
+    acl.add_role("reader").await;
+    acl.add_role_rule("reader", "data/#", Permission::ReadWrite)
         .await
         .unwrap();
-    let user = "idp.test:user1";
-    assert!(acl.read().await.get_federated_roles(user).await.is_some());
-    client.reauthenticate().await.unwrap();
+    let provider = FederatedJwtAuthProvider::new(vec![issuer])
+        .unwrap()
+        .with_acl_manager(Arc::new(RwLock::new(acl)));
+    let addr = start(Arc::new(provider)).await.0;
+    let url = format!("mqtt://{addr}");
+
+    let staying = MqttClient::new("device-c");
+    staying
+        .connect_with_options(&url, options("device-c", &key))
+        .await
+        .unwrap();
+    let before = staying.subscribe("data/before", |_| {}).await;
+
+    let leaving = MqttClient::new("device-d");
+    leaving
+        .connect_with_options(&url, options("device-d", &key))
+        .await
+        .unwrap();
+    leaving.disconnect().await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(acl.read().await.get_federated_roles(user).await.is_some());
-    client.disconnect().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(acl.read().await.get_federated_roles(user).await.is_some());
+
+    let after = staying.subscribe("data/after", |_| {}).await;
+    assert!(before.is_ok(), "subscribe before: {before:?}");
+    assert!(after.is_ok(), "subscribe after: {after:?}");
 }
