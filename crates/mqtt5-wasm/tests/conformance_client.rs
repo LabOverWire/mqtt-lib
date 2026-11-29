@@ -2318,3 +2318,37 @@ async fn v311_publish_internal_encoded_as_v311() {
     broker.send(&PubAckPacket::new(publish.packet_id.unwrap()));
     settle(&publishing).await.unwrap();
 }
+
+#[wasm_bindgen_test]
+async fn a_pending_qos2_resend_released_by_pubrec_is_not_sent_after_its_pubrel() {
+    let client = Rc::new(WasmMqttClient::new("released-pending-resend".to_string()));
+    let (broker, result, _) = open_session(&client, persistent_session_options(), success()).await;
+    result.unwrap();
+    let first = publish_with(&client, "a", b"1", publish_options(2));
+    let second = publish_with(&client, "b", b"2", publish_options(2));
+    let ids: [u16; 2] = published_ids(&broker).await;
+    lose_connection(&client, &broker).await;
+
+    let (broker, result, _) = open_session(
+        &client,
+        persistent_session_options(),
+        ConnAckPacket::new(true, ReasonCode::Success).with_receive_maximum(1),
+    )
+    .await;
+    result.unwrap();
+    let resent = expect_publish(&broker).await;
+    assert_eq!(resent.packet_id, Some(ids[0]));
+    broker.expect_silence(50).await;
+    broker.send(&PubRecPacket::new(ids[1]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[1]]);
+    broker.send(&PubRecPacket::new(ids[0]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[0]]);
+    broker.send(&PubCompPacket::new(ids[0]));
+    broker.expect_silence(60).await;
+    broker.send(&PubCompPacket::new(ids[1]));
+    for outcome in [first, second] {
+        settle(&outcome).await.unwrap();
+    }
+}
