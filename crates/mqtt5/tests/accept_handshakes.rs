@@ -73,3 +73,40 @@ async fn a_websocket_handshake_that_never_arrives_is_closed() {
         "the broker kept a connection that never sent its WebSocket handshake: {closed:?}"
     );
 }
+
+#[tokio::test]
+async fn a_cluster_tls_handshake_that_never_arrives_is_closed() {
+    use mqtt5::broker::config::{BrokerConfig, ClusterListenerConfig, StorageConfig};
+    use mqtt5::broker::MqttBroker;
+    use std::net::SocketAddr;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let root = common::find_workspace_root();
+    let cluster_addr: SocketAddr = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("free port");
+    let config = BrokerConfig::default()
+        .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().expect("bind address"))
+        .with_storage(StorageConfig::new().with_persistence(false))
+        .with_cluster_listener(ClusterListenerConfig::new(vec![cluster_addr]).with_tls(
+            root.join("test_certs/server.pem"),
+            root.join("test_certs/server.key"),
+        ));
+    let mut broker = MqttBroker::with_config(config)
+        .await
+        .expect("broker starts");
+    let mut ready = broker.ready_receiver();
+    let broker_task = tokio::spawn(async move { broker.run().await });
+    ready.wait_for(|&up| up).await.expect("broker ready");
+
+    let mut silent = TcpStream::connect(cluster_addr)
+        .await
+        .expect("silent socket connects");
+    let mut byte = [0u8; 1];
+    let closed = tokio::time::timeout(Duration::from_secs(15), silent.read(&mut byte)).await;
+    broker_task.abort();
+    assert!(
+        matches!(closed, Ok(Ok(0) | Err(_))),
+        "the cluster TLS listener kept a connection that never sent its TLS handshake: {closed:?}"
+    );
+}

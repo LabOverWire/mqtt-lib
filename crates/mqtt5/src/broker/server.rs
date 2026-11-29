@@ -1409,6 +1409,52 @@ impl MqttBroker {
         }
     }
 
+    async fn serve_cluster_tls(
+        acceptor: Arc<TlsAcceptor>,
+        tcp_stream: TcpStream,
+        addr: std::net::SocketAddr,
+        state: AcceptLoopState,
+    ) {
+        let connection = state.connections.clone();
+        let handshake = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            accept_tls_connection(&acceptor, tcp_stream, addr),
+        )
+        .await;
+        let tls_stream = match handshake {
+            Ok(Ok(tls_stream)) => tls_stream,
+            Ok(Err(e)) => {
+                error!("Cluster TLS handshake failed: {e}");
+                return;
+            }
+            Err(_) => {
+                warn!("Cluster TLS handshake from {addr} timed out");
+                return;
+            }
+        };
+        let handler = ClientHandler::new(
+            BrokerTransport::tls(tls_stream),
+            addr,
+            state.snapshot_config(),
+            Arc::clone(&state.router),
+            state.snapshot_auth(),
+            state.storage.clone(),
+            Arc::clone(&state.stats),
+            Arc::clone(&state.resource_monitor),
+            state.shutdown_tx.subscribe(),
+        )
+        .with_skip_bridge_forwarding(true);
+        let outcome = handler.run().await;
+        drop(connection);
+        if let Err(e) = outcome {
+            if e.is_normal_disconnect() {
+                debug!("Cluster client handler finished");
+            } else {
+                warn!("Cluster client handler error: {e}");
+            }
+        }
+    }
+
     fn spawn_cluster_accept_tasks(
         cluster_listeners: Vec<TcpListener>,
         cluster_tls_acceptor: Option<TlsAcceptor>,
@@ -1444,42 +1490,12 @@ impl MqttBroker {
                                     disable_nagle(&tcp_stream, addr);
 
                                     if let Some(ref tls_acceptor) = acceptor {
-                                        let acc_clone = Arc::clone(tls_acceptor);
-                                        let state_clone = state.clone();
-
-                                        tokio::spawn(async move {
-                                            let cfg = state_clone.snapshot_config();
-                                            let auth = state_clone.snapshot_auth();
-                                            match accept_tls_connection(&acc_clone, tcp_stream, addr).await {
-                                                Ok(tls_stream) => {
-                                                    let transport = BrokerTransport::tls(tls_stream);
-
-                                                    let handler = ClientHandler::new(
-                                                        transport,
-                                                        addr,
-                                                        cfg,
-                                                        state_clone.router,
-                                                        auth,
-                                                        state_clone.storage,
-                                                        state_clone.stats,
-                                                        state_clone.resource_monitor,
-                                                        state_clone.shutdown_tx.subscribe(),
-                                                    )
-                                                    .with_skip_bridge_forwarding(true);
-
-                                                    if let Err(e) = handler.run().await {
-                                                        if e.is_normal_disconnect() {
-                                                            debug!("Cluster client handler finished");
-                                                        } else {
-                                                            warn!("Cluster client handler error: {e}");
-                                                        }
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    error!("Cluster TLS handshake failed: {e}");
-                                                }
-                                            }
-                                        });
+                                        tokio::spawn(Self::serve_cluster_tls(
+                                            Arc::clone(tls_acceptor),
+                                            tcp_stream,
+                                            addr,
+                                            state.clone(),
+                                        ));
                                     } else {
                                         let transport = BrokerTransport::tcp(tcp_stream);
 
