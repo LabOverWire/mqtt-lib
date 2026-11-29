@@ -2483,3 +2483,82 @@ async fn a_queued_qos1_resend_waits_for_the_released_flight_ahead_of_it() {
         settle(&outcome).await.unwrap();
     }
 }
+
+async fn resume_with_receive_maximum(
+    client: &Rc<WasmMqttClient>,
+    receive_maximum: u16,
+) -> FakeBroker {
+    let (broker, result, _) = open_session(
+        client,
+        persistent_session_options(),
+        ConnAckPacket::new(true, ReasonCode::Success).with_receive_maximum(receive_maximum),
+    )
+    .await;
+    result.unwrap();
+    broker
+}
+
+#[wasm_bindgen_test]
+async fn a_failed_pubrec_on_a_queued_resend_frees_no_extra_quota() {
+    let client = Rc::new(WasmMqttClient::new(
+        "failed-pubrec-queued-quota".to_string(),
+    ));
+    let (broker, result, _) = open_session(&client, persistent_session_options(), success()).await;
+    result.unwrap();
+    let first = publish_with(&client, "a", b"1", publish_options(2));
+    let second = publish_with(&client, "b", b"2", publish_options(2));
+    let ids: [u16; 2] = published_ids(&broker).await;
+    lose_connection(&client, &broker).await;
+    let broker = resume_with_receive_maximum(&client, 1).await;
+    assert_eq!(expect_publish(&broker).await.packet_id, Some(ids[0]));
+    broker.expect_silence(50).await;
+    broker.send(&PubRecPacket::new_with_reason(
+        ids[1],
+        ReasonCode::UnspecifiedError,
+    ));
+    assert!(settle(&second).await.is_err());
+    let third = publish_with(&client, "c", b"3", publish_options(1));
+    broker.expect_silence(60).await;
+    assert!(is_pending(&third));
+    broker.send(&PubRecPacket::new(ids[0]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[0]]);
+    broker.send(&PubCompPacket::new(ids[0]));
+    let sent = expect_publish(&broker).await;
+    assert_eq!(sent.topic_name, "c");
+    broker.expect_silence(50).await;
+    broker.send(&PubAckPacket::new(sent.packet_id.unwrap()));
+    settle(&first).await.unwrap();
+    settle(&third).await.unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn an_error_puback_on_a_queued_resend_frees_no_extra_quota() {
+    let client = Rc::new(WasmMqttClient::new("error-puback-queued-quota".to_string()));
+    let (broker, result, _) = open_session(&client, persistent_session_options(), success()).await;
+    result.unwrap();
+    let first = publish_with(&client, "a", b"1", publish_options(2));
+    let second = publish_with(&client, "b", b"2", publish_options(1));
+    let ids: [u16; 2] = published_ids(&broker).await;
+    lose_connection(&client, &broker).await;
+    let broker = resume_with_receive_maximum(&client, 1).await;
+    assert_eq!(expect_publish(&broker).await.packet_id, Some(ids[0]));
+    broker.expect_silence(50).await;
+    broker.send(&PubAckPacket::new_with_reason(
+        ids[1],
+        ReasonCode::NotAuthorized,
+    ));
+    assert!(settle(&second).await.is_err());
+    let third = publish_with(&client, "c", b"3", publish_options(1));
+    broker.expect_silence(60).await;
+    assert!(is_pending(&third));
+    broker.send(&PubRecPacket::new(ids[0]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[0]]);
+    broker.send(&PubCompPacket::new(ids[0]));
+    let sent = expect_publish(&broker).await;
+    assert_eq!(sent.topic_name, "c");
+    broker.send(&PubAckPacket::new(sent.packet_id.unwrap()));
+    settle(&first).await.unwrap();
+    settle(&third).await.unwrap();
+}
