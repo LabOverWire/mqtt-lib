@@ -867,6 +867,11 @@ impl DirectClientInner {
                         "AUTH 0x18 without an Authentication Method".to_string(),
                     ));
                 };
+                if auth_method != method {
+                    return Err(MqttError::ProtocolError(format!(
+                        "AUTH Authentication Method {auth_method} differs from CONNECT's {method} [MQTT-4.12.0-5]"
+                    )));
+                }
                 let handler = self
                     .auth_handler
                     .as_ref()

@@ -140,7 +140,7 @@ fn disconnect_code_for(error: &MqttError) -> Option<ReasonCode> {
         MqttError::ReceiveMaximumExceeded => Some(ReasonCode::ReceiveMaximumExceeded),
         MqttError::TopicAliasInvalid(_) => Some(ReasonCode::TopicAliasInvalid),
         MqttError::AuthenticationFailed | MqttError::NotAuthorized => {
-            Some(ReasonCode::NotAuthorized)
+            Some(ReasonCode::ImplementationSpecificError)
         }
         _ => Some(ReasonCode::UnspecifiedError),
     }
@@ -334,6 +334,11 @@ async fn handle_auth_packet(auth: AuthPacket, ctx: &PacketReaderContext) -> Resu
                     "AUTH 0x18 without an Authentication Method".to_string(),
                 ));
             };
+            if auth_method != method {
+                return Err(MqttError::ProtocolError(format!(
+                    "AUTH Authentication Method {auth_method} differs from CONNECT's {method} [MQTT-4.12.0-5]"
+                )));
+            }
             let handler = ctx
                 .auth_handler
                 .as_ref()
@@ -364,12 +369,10 @@ async fn handle_auth_packet(auth: AuthPacket, ctx: &PacketReaderContext) -> Resu
         ReasonCode::Success => {
             tracing::info!("CLIENT: Re-authentication completed successfully");
         }
-        _ => {
-            tracing::warn!(
-                "CLIENT: Re-authentication failed with reason: {:?}",
-                auth.reason_code
-            );
-            return Err(MqttError::AuthenticationFailed);
+        other => {
+            return Err(MqttError::ProtocolError(format!(
+                "server sent AUTH with reason code {other:?}, which is not an AUTH reason code"
+            )));
         }
     }
 
