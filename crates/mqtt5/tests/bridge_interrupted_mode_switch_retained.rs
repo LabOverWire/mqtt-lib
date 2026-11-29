@@ -48,9 +48,8 @@ async fn start_broker(config: BrokerConfig) -> RunningBroker {
     }
 }
 
-fn free_port() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+fn any_port() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
 async fn subscribe_all(client: &MqttClient) -> Arc<Mutex<Vec<String>>> {
@@ -476,7 +475,7 @@ async fn covered_mapping_retained(
     bridge.first_retry_delay = Duration::from_millis(100);
     bridge.max_reconnect_delay = Duration::from_millis(300);
     bridge.retry_jitter = false;
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![bridge];
     let local = start_broker(local_config).await;
     let client = MqttClient::new("interrupted-mode-switch-local");

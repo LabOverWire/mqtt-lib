@@ -1,3 +1,5 @@
+mod bind_retry;
+
 use mqtt5::{ConnectOptions, ConnectionEvent, MqttClient, QoS};
 use mqtt5_protocol::packet::connack::ConnAckPacket;
 use mqtt5_protocol::packet::MqttPacket;
@@ -26,7 +28,7 @@ async fn server_at(
     connections: Arc<AtomicUsize>,
     received: Arc<Mutex<Vec<u8>>>,
 ) -> Server {
-    let listener = TcpListener::bind(addr).await.unwrap();
+    let listener = bind_retry::until_bound(|| TcpListener::bind(addr)).await;
     let addr = listener.local_addr().unwrap();
     let cut = Arc::new(Notify::new());
     let cutting = cut.clone();
@@ -115,7 +117,7 @@ async fn a_cancelled_connect_leaves_the_reconnection_running_with_what_it_had() 
         .await
         .unwrap();
     take_down(&first).await;
-    let (_silent, silent) = silent_address().await;
+    let (silent_listener, silent) = silent_address().await;
     let cancelled = tokio::time::timeout(
         Duration::from_millis(300),
         client.connect_with_options(&silent, options("cancelled", SECOND_PASSWORD)),
@@ -147,6 +149,7 @@ async fn a_cancelled_connect_leaves_the_reconnection_running_with_what_it_had() 
         !contains(&received, SECOND_PASSWORD),
         "the first server was sent the cancelled connect's credentials"
     );
+    drop(silent_listener);
 }
 
 #[tokio::test]
@@ -162,7 +165,7 @@ async fn cancelled_connects_use_up_no_reconnection_attempts() {
             held.push(stream);
         }
     });
-    let (_silent, cancelled_url) = silent_address().await;
+    let (silent_listener, cancelled_url) = silent_address().await;
     let delay = Duration::from_millis(500);
     let retrying = ConnectOptions::new("cancelled-attempts")
         .with_reconnect_delay(delay, delay)
@@ -205,6 +208,7 @@ async fn cancelled_connects_use_up_no_reconnection_attempts() {
         .await
         .unwrap();
     assert_eq!(dials.load(Ordering::SeqCst) - dials_before, 3);
+    drop(silent_listener);
 }
 
 #[tokio::test]
@@ -242,7 +246,7 @@ async fn a_disconnect_stays_in_force_after_a_cancelled_connect() {
         .await
         .unwrap();
     client.disconnect().await.unwrap();
-    let (_silent, silent) = silent_address().await;
+    let (silent_listener, silent) = silent_address().await;
     let cancelled = tokio::time::timeout(
         Duration::from_millis(300),
         client.connect_with_options(&silent, options("cancelled-stopped", SECOND_PASSWORD)),
@@ -255,6 +259,7 @@ async fn a_disconnect_stays_in_force_after_a_cancelled_connect() {
     assert_eq!(after, before, "the disconnected client reconnected");
     assert!(!client.is_connected().await);
     first.task.abort();
+    drop(silent_listener);
 }
 
 async fn answers_subscribe_once_then_ignores_it() -> (SocketAddr, Arc<AtomicUsize>, Arc<Notify>) {
@@ -352,7 +357,7 @@ async fn next_connect_sends_the_cancelled_connects_credentials(id: &str) -> bool
         .await
         .unwrap();
     client.disconnect().await.unwrap();
-    let (_silent, silent) = silent_address().await;
+    let (silent_listener, silent) = silent_address().await;
     let cancelled = tokio::time::timeout(
         Duration::from_millis(50),
         client.connect_with_options(&silent, options(id, SECOND_PASSWORD)),
@@ -368,6 +373,7 @@ async fn next_connect_sends_the_cancelled_connects_credentials(id: &str) -> bool
     first.task.abort();
     next.task.abort();
     let received = next.received.lock().unwrap().clone();
+    drop(silent_listener);
     contains(&received, SECOND_PASSWORD)
 }
 
@@ -399,7 +405,7 @@ async fn two_cancelled_connects_in_a_row_leave_the_reconnection_running() {
         .await
         .unwrap();
     take_down(&first).await;
-    let (_silent, silent) = silent_address().await;
+    let (silent_listener, silent) = silent_address().await;
     for _ in 0..2 {
         let cancelled = tokio::time::timeout(
             Duration::from_millis(100),
@@ -427,6 +433,7 @@ async fn two_cancelled_connects_in_a_row_leave_the_reconnection_running() {
     );
     assert!(contains(&received, FIRST_PASSWORD));
     assert!(!contains(&received, SECOND_PASSWORD));
+    drop(silent_listener);
 }
 
 #[tokio::test]

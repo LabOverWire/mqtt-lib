@@ -1,4 +1,7 @@
 #![cfg(feature = "broker")]
+
+mod bind_retry;
+
 use mqtt5::broker::bridge::{BridgeConfig, BridgeDirection, TopicMapping};
 use mqtt5::broker::{BrokerConfig, BrokerShutdownHandle, MqttBroker, StorageConfig};
 use mqtt5::client::MqttClient;
@@ -26,7 +29,7 @@ impl RunningBroker {
 }
 
 async fn start_broker(config: BrokerConfig) -> RunningBroker {
-    let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let mut broker = bind_retry::until_bound(|| MqttBroker::with_config(config.clone())).await;
     let addr = broker.local_addr().unwrap();
     let mut ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
@@ -44,11 +47,8 @@ async fn start_broker(config: BrokerConfig) -> RunningBroker {
     }
 }
 
-fn free_port() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+fn any_port() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
 fn remote_config(bind: SocketAddr, dir: &Path, ids: bool) -> BrokerConfig {
@@ -85,8 +85,8 @@ fn count(received: &Arc<Mutex<Vec<String>>>, topic: &str) -> usize {
 
 async fn copies_after_restart(first_ids: bool, second_ids: bool) -> (usize, usize) {
     let dir = tempfile::tempdir().unwrap();
-    let bind = free_port();
-    let remote = start_broker(remote_config(bind, dir.path(), first_ids)).await;
+    let remote = start_broker(remote_config(any_port(), dir.path(), first_ids)).await;
+    let bind = remote.addr;
     let publisher = MqttClient::new(format!("retained-mode-switch-pub-{first_ids}-{second_ids}"));
     publisher.connect(&format!("mqtt://{bind}")).await.unwrap();
     publisher
@@ -106,7 +106,7 @@ async fn copies_after_restart(first_ids: bool, second_ids: bool) -> (usize, usiz
     bridge.max_reconnect_delay = Duration::from_millis(500);
     bridge.retry_jitter = false;
     let mut local_config = BrokerConfig::default()
-        .with_bind_address(free_port())
+        .with_bind_address(any_port())
         .with_max_clients(100)
         .with_storage(StorageConfig::new().with_persistence(false));
     local_config.bridges = vec![bridge];

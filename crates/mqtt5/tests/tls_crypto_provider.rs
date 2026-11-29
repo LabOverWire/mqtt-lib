@@ -102,13 +102,15 @@ async fn run(mut broker: MqttBroker) -> tokio::task::JoinHandle<()> {
     handle
 }
 
-async fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+async fn wss_broker(pki: &Pki) -> (MqttBroker, u16) {
+    let config = base().with_tls(pki.broker_tls()).with_websocket_tls(
+        BrokerWebSocketConfig::new()
+            .with_bind_addresses(vec!["127.0.0.1:0".parse().unwrap()])
+            .with_path("/mqtt".to_string()),
+    );
+    let broker = MqttBroker::with_config(config).await.unwrap();
+    let port = broker.ws_tls_local_addr().unwrap().port();
+    (broker, port)
 }
 
 #[tokio::test]
@@ -135,13 +137,8 @@ async fn mutual_tls_works_without_a_process_level_provider() {
 async fn mutual_tls_websocket_works_without_a_process_level_provider() {
     assert_no_process_provider();
     let pki = Pki::generate();
-    let port = free_port().await;
-    let config = base().with_tls(pki.broker_tls()).with_websocket_tls(
-        BrokerWebSocketConfig::new()
-            .with_bind_addresses(vec![format!("127.0.0.1:{port}").parse().unwrap()])
-            .with_path("/mqtt".to_string()),
-    );
-    let handle = run(MqttBroker::with_config(config).await.unwrap()).await;
+    let (broker, port) = wss_broker(&pki).await;
+    let handle = run(broker).await;
     let client = pki.client("provider-wss").await;
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
@@ -157,13 +154,8 @@ async fn mutual_tls_websocket_works_without_a_process_level_provider() {
 async fn websocket_without_a_tls_config_returns_an_error_without_a_process_level_provider() {
     assert_no_process_provider();
     let pki = Pki::generate();
-    let port = free_port().await;
-    let config = base().with_tls(pki.broker_tls()).with_websocket_tls(
-        BrokerWebSocketConfig::new()
-            .with_bind_addresses(vec![format!("127.0.0.1:{port}").parse().unwrap()])
-            .with_path("/mqtt".to_string()),
-    );
-    let handle = run(MqttBroker::with_config(config).await.unwrap()).await;
+    let (broker, port) = wss_broker(&pki).await;
+    let handle = run(broker).await;
     let client = MqttClient::with_options(
         ConnectOptions::new("provider-wss-native").with_automatic_reconnect(false),
     );

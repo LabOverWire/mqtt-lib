@@ -1,4 +1,7 @@
 #![cfg(feature = "broker")]
+
+mod bind_retry;
+
 use mqtt5::broker::bridge::{BridgeConfig, BridgeDirection};
 use mqtt5::broker::{BrokerConfig, BrokerShutdownHandle, MqttBroker, StorageConfig};
 use mqtt5::client::MqttClient;
@@ -38,13 +41,14 @@ impl RunningBroker {
 }
 
 async fn start_broker(config: BrokerConfig) -> RunningBroker {
-    let mut broker = MqttBroker::with_config(config).await.unwrap();
+    tracing_subscriber::fmt().with_test_writer().try_init().ok();
+    let mut broker = bind_retry::until_bound(|| MqttBroker::with_config(config.clone())).await;
     let addr = broker.local_addr().unwrap();
     let ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
     let task = tokio::spawn(async move {
         if let Err(e) = broker.run().await {
-            eprintln!("broker run() error: {e}");
+            tracing::error!("broker run() error: {e}");
         }
     });
     wait_for_ready(ready).await;
@@ -55,9 +59,8 @@ async fn start_broker(config: BrokerConfig) -> RunningBroker {
     }
 }
 
-fn free_port() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+fn any_port() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
 async fn wait_until(deadline: Duration, cond: impl Fn() -> bool) -> bool {
@@ -134,8 +137,8 @@ async fn publish_until_delivered(
 }
 
 async fn shared_filter_case(ids: bool) -> bool {
-    let remote = start_broker(remote_config(free_port(), ids)).await;
-    let mut local_config = broker_config(free_port());
+    let remote = start_broker(remote_config(any_port(), ids)).await;
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![fast(
         BridgeConfig::new("shared", remote.addr.to_string()).add_topic(
             "$share/g/sensors/#",
@@ -181,9 +184,9 @@ async fn shared_filter_without_identifiers_delivers() {
 }
 
 async fn capability_change_case(first_ids: bool, second_ids: bool) -> (bool, bool) {
-    let bind = free_port();
-    let remote = start_broker(remote_config(bind, first_ids)).await;
-    let mut local_config = broker_config(free_port());
+    let remote = start_broker(remote_config(any_port(), first_ids)).await;
+    let bind = remote.addr;
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![fast(
         BridgeConfig::new("change", bind.to_string()).add_topic(
             "sensors/#",
@@ -231,16 +234,16 @@ async fn remote_gains_identifier_support_after_lost_session() {
 }
 
 async fn failover_case(backup_ids: bool) -> (bool, bool) {
-    let primary_bind = free_port();
-    let primary = start_broker(remote_config(primary_bind, true)).await;
-    let backup = start_broker(remote_config(free_port(), backup_ids)).await;
+    let primary = start_broker(remote_config(any_port(), true)).await;
+    let primary_bind = primary.addr;
+    let backup = start_broker(remote_config(any_port(), backup_ids)).await;
     let mut bridge = fast(
         BridgeConfig::new("failover", primary_bind.to_string())
             .add_topic("sensors/#", BridgeDirection::In, QoS::AtLeastOnce)
             .add_backup_broker(backup.addr.to_string()),
     );
     bridge.enable_failback = false;
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![bridge];
     let local = start_broker(local_config).await;
     let local_client = MqttClient::new(format!("local-failover-{backup_ids}"));
@@ -278,7 +281,7 @@ async fn failover_to_backup_without_identifiers() {
 }
 
 async fn qos_case(ids: bool) -> Vec<(String, u8)> {
-    let remote = start_broker(remote_config(free_port(), ids)).await;
+    let remote = start_broker(remote_config(any_port(), ids)).await;
     let mut config = fast(
         BridgeConfig::new("qos", remote.addr.to_string())
             .add_topic("sensors/#", BridgeDirection::In, QoS::AtMostOnce)
@@ -286,7 +289,7 @@ async fn qos_case(ids: bool) -> Vec<(String, u8)> {
     );
     config.topics[0].local_prefix = Some("a/".to_string());
     config.topics[1].local_prefix = Some("b/".to_string());
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![config];
     let local = start_broker(local_config).await;
     let local_client = MqttClient::new(format!("local-qos-{ids}"));

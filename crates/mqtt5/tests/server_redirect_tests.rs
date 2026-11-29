@@ -112,8 +112,8 @@ async fn test_redirect_loop_capped() {
         })
     };
 
-    let _handle_a = spawn_redirector(listener_a, target_b, 4);
-    let _handle_b = spawn_redirector(listener_b, target_a, 4);
+    let redirector_a = spawn_redirector(listener_a, target_b, 4);
+    let redirector_b = spawn_redirector(listener_b, target_a, 4);
 
     let client = MqttClient::new("redirect-loop-client");
     let result = client.connect(&format!("mqtt://{addr_a}")).await;
@@ -123,6 +123,8 @@ async fn test_redirect_loop_capped() {
         err_msg.contains("too many redirects"),
         "expected 'too many redirects' error, got: {err_msg}"
     );
+    redirector_a.abort();
+    redirector_b.abort();
 }
 
 #[tokio::test]
@@ -403,20 +405,12 @@ async fn connect_with_tls_is_redirected_only_over_tls() {
     handle.abort();
 }
 
-/// A broker taking MQTT over WebSocket over TLS, at `wss://localhost:<port>/mqtt`,
-/// that redirects every client to `backend` if there is one
 #[cfg(feature = "transport-websocket")]
 async fn wss_broker(backend: Option<String>) -> (u16, tokio::task::JoinHandle<()>) {
     use mqtt5::broker::config::{TlsConfig as BrokerTlsConfig, WebSocketConfig};
     use mqtt5::broker::MqttBroker;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let certs = common::find_workspace_root().join("test_certs");
-    let port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let config = match backend {
         Some(backend) => lb_config(vec![backend]),
         None => backend_config(),
@@ -425,13 +419,14 @@ async fn wss_broker(backend: Option<String>) -> (u16, tokio::task::JoinHandle<()
         BrokerTlsConfig::new(certs.join("server.pem"), certs.join("server.key"))
             .with_require_client_cert(false)
             .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap()),
-    )
-    .with_websocket_tls(
+    );
+    let config = config.with_websocket_tls(
         WebSocketConfig::new()
-            .with_bind_addresses(vec![format!("127.0.0.1:{port}").parse().unwrap()])
+            .with_bind_addresses(vec!["127.0.0.1:0".parse().unwrap()])
             .with_path("/mqtt".to_string()),
     );
     let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let port = broker.ws_tls_local_addr().unwrap().port();
     let handle = tokio::spawn(async move {
         let _ = broker.run().await;
     });

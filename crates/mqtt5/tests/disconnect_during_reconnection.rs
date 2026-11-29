@@ -1,5 +1,7 @@
 #![cfg(feature = "transport-websocket")]
 
+mod bind_retry;
+
 use futures_util::{SinkExt, StreamExt};
 use mqtt5::{ConnectOptions, MqttClient};
 use std::net::SocketAddr;
@@ -34,7 +36,7 @@ async fn unused_address() -> SocketAddr {
 }
 
 async fn slow_accepting_server(addr: SocketAddr) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind(addr).await.unwrap();
+    let listener = bind_retry::until_bound(|| TcpListener::bind(addr)).await;
     let accepted = Arc::new(AtomicUsize::new(0));
     let connects = Arc::new(AtomicUsize::new(0));
     let (accepting, connecting) = (Arc::clone(&accepted), Arc::clone(&connects));

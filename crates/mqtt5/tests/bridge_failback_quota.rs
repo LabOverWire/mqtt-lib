@@ -1,5 +1,7 @@
 #![cfg(feature = "broker")]
 
+mod bind_retry;
+
 use mqtt5::broker::bridge::{BridgeConfig, BridgeConnection, BridgeDirection};
 use mqtt5::broker::router::MessageRouter;
 use mqtt5::broker::{BrokerConfig, MqttBroker, StorageConfig};
@@ -115,9 +117,8 @@ async fn forwarded_across(fail_back: bool, qos: QoS) -> Vec<usize> {
     assert!(!bridge.get_stats().await.on_primary);
 
     if fail_back {
-        let listener = TcpListener::bind(("127.0.0.1", primary_port))
-            .await
-            .unwrap();
+        let listener =
+            bind_retry::until_bound(|| TcpListener::bind(("127.0.0.1", primary_port))).await;
         tokio::spawn(async move {
             while let Ok((mut client, _)) = listener.accept().await {
                 tokio::spawn(async move {

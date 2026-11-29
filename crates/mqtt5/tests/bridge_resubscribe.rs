@@ -48,9 +48,8 @@ async fn start_broker(config: BrokerConfig) -> RunningBroker {
     }
 }
 
-fn free_port() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+fn any_port() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
 async fn subscribe_all(client: &MqttClient) -> Arc<Mutex<Vec<String>>> {
@@ -494,7 +493,7 @@ async fn failback_after_interrupted_setup_resubscribes_missing_filter() {
     bridge.first_retry_delay = Duration::from_millis(100);
     bridge.max_reconnect_delay = Duration::from_millis(300);
     bridge.retry_jitter = false;
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![bridge];
     let local = start_broker(local_config).await;
     let client = MqttClient::new("local");
@@ -593,7 +592,7 @@ async fn failback_case(
     bridge.first_retry_delay = Duration::from_millis(100);
     bridge.max_reconnect_delay = Duration::from_millis(300);
     bridge.retry_jitter = false;
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![bridge];
     let local = start_broker(local_config).await;
     let client = MqttClient::new("local");
@@ -669,7 +668,7 @@ async fn local_with_bridge(remote: SocketAddr) -> RunningBroker {
     bridge.initial_reconnect_delay = Duration::from_millis(200);
     bridge.first_retry_delay = Duration::from_millis(200);
     bridge.max_reconnect_delay = Duration::from_millis(300);
-    let mut config = broker_config(free_port());
+    let mut config = broker_config(any_port());
     config.bridges = vec![bridge];
     start_broker(config).await
 }
@@ -689,7 +688,7 @@ async fn wait_for_topic(received: &Arc<Mutex<Vec<String>>>, topic: &str) -> bool
 async fn restarted_local_broker_gets_remote_retained_again() {
     let remote = start_broker(
         BrokerConfig::default()
-            .with_bind_address(free_port())
+            .with_bind_address(any_port())
             .with_max_clients(100)
             .with_storage(StorageConfig {
                 backend: mqtt5::broker::config::StorageBackend::Memory,
@@ -763,7 +762,7 @@ async fn quic_overlap_case(strategy: mqtt5::transport::StreamStrategy) -> (usize
     use mqtt5::broker::config::QuicConfig;
     use std::path::PathBuf;
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut remote_config = broker_config(free_port()).with_quic(
+    let mut remote_config = broker_config(any_port()).with_quic(
         QuicConfig::new(
             PathBuf::from("../../test_certs/server.pem"),
             PathBuf::from("../../test_certs/server.key"),
@@ -795,7 +794,7 @@ async fn quic_overlap_case(strategy: mqtt5::transport::StreamStrategy) -> (usize
     bridge.protocol = BridgeProtocol::Quic;
     bridge.insecure = Some(true);
     bridge.quic_stream_strategy = Some(strategy);
-    let mut config = broker_config(free_port());
+    let mut config = broker_config(any_port());
     config.bridges = vec![bridge];
     let local = start_broker(config).await;
     let watcher = MqttClient::new("quic-watch");
