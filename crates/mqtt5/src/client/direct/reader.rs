@@ -316,6 +316,29 @@ pub(super) async fn packet_reader_task_with_responses(
     ctx.clear_pending_if_current();
 }
 
+pub(super) fn server_auth_method(
+    auth: &AuthPacket,
+    connect_method: Option<&str>,
+) -> Result<String> {
+    let method = connect_method.ok_or_else(|| {
+        MqttError::ProtocolError(
+            "AUTH received but CONNECT carried no Authentication Method".to_string(),
+        )
+    })?;
+    let Some(auth_method) = auth.authentication_method() else {
+        return Err(MqttError::ProtocolError(format!(
+            "AUTH {:?} without an Authentication Method",
+            auth.reason_code
+        )));
+    };
+    if auth_method != method {
+        return Err(MqttError::ProtocolError(format!(
+            "AUTH Authentication Method {auth_method} differs from CONNECT's {method} [MQTT-4.12.0-5]"
+        )));
+    }
+    Ok(method.to_string())
+}
+
 async fn handle_auth_packet(auth: AuthPacket, ctx: &PacketReaderContext) -> Result<()> {
     tracing::debug!(
         "CLIENT: Received AUTH during session with reason: {:?}",
@@ -324,28 +347,14 @@ async fn handle_auth_packet(auth: AuthPacket, ctx: &PacketReaderContext) -> Resu
 
     match auth.reason_code {
         ReasonCode::ContinueAuthentication => {
-            let method = ctx.auth_method.clone().ok_or_else(|| {
-                MqttError::ProtocolError(
-                    "AUTH received but CONNECT carried no Authentication Method".to_string(),
-                )
-            })?;
-            let Some(auth_method) = auth.authentication_method() else {
-                return Err(MqttError::ProtocolError(
-                    "AUTH 0x18 without an Authentication Method".to_string(),
-                ));
-            };
-            if auth_method != method {
-                return Err(MqttError::ProtocolError(format!(
-                    "AUTH Authentication Method {auth_method} differs from CONNECT's {method} [MQTT-4.12.0-5]"
-                )));
-            }
+            let method = server_auth_method(&auth, ctx.auth_method.as_deref())?;
             let handler = ctx
                 .auth_handler
                 .as_ref()
                 .ok_or(MqttError::AuthenticationFailed)?;
             let auth_data = auth.authentication_data();
 
-            let response = handler.handle_challenge(auth_method, auth_data).await?;
+            let response = handler.handle_challenge(&method, auth_data).await?;
 
             match response {
                 AuthResponse::Continue(data) => {
@@ -367,6 +376,7 @@ async fn handle_auth_packet(auth: AuthPacket, ctx: &PacketReaderContext) -> Resu
             ));
         }
         ReasonCode::Success => {
+            server_auth_method(&auth, ctx.auth_method.as_deref())?;
             tracing::info!("CLIENT: Re-authentication completed successfully");
         }
         other => {
