@@ -931,6 +931,29 @@ impl DirectClientInner {
             .map_err(|_| MqttError::Timeout)?
     }
 
+    async fn verify_connack_authentication(
+        &self,
+        connack: &crate::packet::connack::ConnAckPacket,
+    ) -> Result<()> {
+        let (Some(method), Some(handler)) = (self.auth_method.as_ref(), self.auth_handler.as_ref())
+        else {
+            return Ok(());
+        };
+        let response = handler
+            .complete_authentication(method, connack.properties.get_authentication_data())
+            .await?;
+        match response {
+            AuthResponse::Abort(reason) => {
+                tracing::warn!("CLIENT: Authentication not completed by server: {}", reason);
+                Err(MqttError::AuthenticationFailed)
+            }
+            AuthResponse::Continue(_) => Err(MqttError::ProtocolError(
+                "auth handler asked to continue after CONNACK".to_string(),
+            )),
+            AuthResponse::Success => Ok(()),
+        }
+    }
+
     async fn wait_for_connack(
         &self,
         transport: &mut TransportType,
@@ -958,6 +981,9 @@ impl DirectClientInner {
                         "CLIENT: Got CONNACK with reason code: {:?}",
                         connack.reason_code
                     );
+                    if connack.reason_code == ReasonCode::Success {
+                        self.verify_connack_authentication(&connack).await?;
+                    }
                     return Ok(connack);
                 }
                 _ => {

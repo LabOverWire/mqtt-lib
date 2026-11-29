@@ -182,6 +182,26 @@ impl AuthHandler for ScramSha256AuthHandler {
             }
         })
     }
+
+    fn complete_authentication<'a>(
+        &'a self,
+        auth_method: &'a str,
+        final_data: Option<&'a [u8]>,
+    ) -> AuthFuture<'a, AuthResponse> {
+        Box::pin(async move {
+            let awaiting_server_final = matches!(
+                *self.state.lock().unwrap(),
+                ScramClientState::WaitingForServerFinal { .. }
+            );
+            if !awaiting_server_final || final_data.is_none() {
+                *self.state.lock().unwrap() = ScramClientState::Initial;
+                return Ok(AuthResponse::Abort(
+                    "Server did not send a SCRAM server-final message".into(),
+                ));
+            }
+            self.handle_challenge(auth_method, final_data).await
+        })
+    }
 }
 
 fn constant_time_compare(a: &[u8], b: &[u8]) -> bool {
