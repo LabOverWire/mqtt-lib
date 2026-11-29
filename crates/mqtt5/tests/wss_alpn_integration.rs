@@ -1,4 +1,4 @@
-#![cfg(feature = "broker")]
+#![cfg(all(feature = "broker", feature = "transport-websocket"))]
 mod common;
 use common::find_workspace_root;
 use mqtt5::broker::config::{
