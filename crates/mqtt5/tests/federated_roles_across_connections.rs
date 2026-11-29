@@ -306,21 +306,26 @@ struct Token(String);
 impl mqtt5::AuthHandler for Token {
     fn initial_response<'a>(
         &'a self,
-        _auth_method: &'a str,
+        auth_method: &'a str,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = mqtt5::Result<Option<Vec<u8>>>> + Send + 'a>,
     > {
-        Box::pin(async move { Ok(Some(self.0.clone().into_bytes())) })
+        Box::pin(async move { Ok((auth_method == "JWT").then(|| self.0.clone().into_bytes())) })
     }
 
     fn handle_challenge<'a>(
         &'a self,
-        _auth_method: &'a str,
-        _challenge_data: Option<&'a [u8]>,
+        auth_method: &'a str,
+        challenge_data: Option<&'a [u8]>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = mqtt5::Result<mqtt5::AuthResponse>> + Send + 'a>,
     > {
-        Box::pin(async move { Ok(mqtt5::AuthResponse::Success) })
+        Box::pin(async move {
+            Ok(mqtt5::AuthResponse::Abort(format!(
+                "unexpected {auth_method} challenge of {} bytes",
+                challenge_data.map_or(0, <[u8]>::len)
+            )))
+        })
     }
 }
 
