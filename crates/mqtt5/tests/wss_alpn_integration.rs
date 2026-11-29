@@ -1,24 +1,31 @@
 #![cfg(feature = "broker")]
 mod common;
-use common::{find_workspace_root, TestBroker};
+use common::find_workspace_root;
 use mqtt5::broker::config::{
     BrokerConfig, StorageBackend, StorageConfig, TlsConfig as BrokerTlsConfig, WebSocketConfig,
 };
+use mqtt5::broker::MqttBroker;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpStream;
 
-static WSS_PORT_COUNTER: AtomicU16 = AtomicU16::new(21100);
+struct WssBroker {
+    wss_port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
 
-async fn start_wss_broker() -> (TestBroker, u16) {
+impl Drop for WssBroker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn start_wss_broker() -> WssBroker {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let workspace_root = find_workspace_root();
-    let wss_port = WSS_PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
-
     let tls_config = BrokerTlsConfig::new(
         workspace_root.join("test_certs/server.pem"),
         workspace_root.join("test_certs/server.key"),
@@ -27,7 +34,7 @@ async fn start_wss_broker() -> (TestBroker, u16) {
     .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap());
 
     let ws_tls_config = WebSocketConfig::new()
-        .with_bind_addresses(vec![format!("127.0.0.1:{wss_port}").parse().unwrap()])
+        .with_bind_addresses(vec!["127.0.0.1:0".parse().unwrap()])
         .with_path("/mqtt".to_string());
 
     let storage_config = StorageConfig {
@@ -42,8 +49,14 @@ async fn start_wss_broker() -> (TestBroker, u16) {
         .with_tls(tls_config)
         .with_websocket_tls(ws_tls_config);
 
-    let broker = TestBroker::start_with_config(config).await;
-    (broker, wss_port)
+    let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let wss_port = broker.ws_tls_local_addr().unwrap().port();
+    let mut ready = broker.ready_receiver();
+    let task = tokio::spawn(async move {
+        let _ = broker.run().await;
+    });
+    ready.wait_for(|&up| up).await.unwrap();
+    WssBroker { wss_port, task }
 }
 
 fn build_tls_connector(alpn_protocols: Vec<Vec<u8>>) -> tokio_rustls::TlsConnector {
@@ -67,7 +80,8 @@ fn build_tls_connector(alpn_protocols: Vec<Vec<u8>>) -> tokio_rustls::TlsConnect
 
 #[tokio::test]
 async fn test_wss_accepts_http11_alpn() {
-    let (_broker, wss_port) = start_wss_broker().await;
+    let broker = start_wss_broker().await;
+    let wss_port = broker.wss_port;
 
     let connector = build_tls_connector(vec![b"http/1.1".to_vec()]);
     let tcp = TcpStream::connect(format!("127.0.0.1:{wss_port}"))
@@ -93,7 +107,8 @@ async fn test_wss_accepts_http11_alpn() {
 
 #[tokio::test]
 async fn test_wss_rejects_mqtt_only_alpn() {
-    let (_broker, wss_port) = start_wss_broker().await;
+    let broker = start_wss_broker().await;
+    let wss_port = broker.wss_port;
 
     let connector = build_tls_connector(vec![b"mqtt".to_vec()]);
     let tcp = TcpStream::connect(format!("127.0.0.1:{wss_port}"))
@@ -110,7 +125,8 @@ async fn test_wss_rejects_mqtt_only_alpn() {
 
 #[tokio::test]
 async fn test_wss_accepts_browser_alpn() {
-    let (_broker, wss_port) = start_wss_broker().await;
+    let broker = start_wss_broker().await;
+    let wss_port = broker.wss_port;
 
     let connector = build_tls_connector(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let tcp = TcpStream::connect(format!("127.0.0.1:{wss_port}"))
