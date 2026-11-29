@@ -7,15 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The broker says why before it closes a connection over an AUTH 0x18 or 0x19 without an authentication method** (#369). Omitting the Authentication Method from an AUTH is a Protocol Error (section 3.15.2.2.2), but decoding an `AuthPacket` (in mqtt5-protocol) failed on such a packet, so the broker closed the connection with nothing sent. The decoder now accepts it and the receiver checks the method: after CONNACK the broker sends DISCONNECT 0x82 (Protocol Error), and before CONNACK it sends CONNACK 0x82, since no DISCONNECT may be sent there (MQTT-3.14.0-1). The `mqtt5` client still refuses an AUTH 0x18 without a method from the server with a protocol error and does not answer it. It now also treats a server AUTH with reason code 0x19 (Re-authenticate), which only a client may send, as a protocol error: DISCONNECT 0x82 after CONNACK, and `connect` fails with `ProtocolError` before it. For one that carried a method it sent 0x87 and failed with `AuthenticationFailed`. `AuthPacket::validate` and encoding are unchanged.
+- **TLS no longer panics in a program that also enables rustls's default features** (#298). `mqtt5` enables rustls's `ring` feature, and a crate that depends on rustls with its default features adds `aws-lc-rs`, so rustls could not choose a process-level `CryptoProvider` and `connect` to an mqtts:// or wss:// address, a broker with a TLS, WebSocket TLS or mutual TLS QUIC listener, and a JWKS fetch panicked unless the program called `CryptoProvider::install_default()` first. Every rustls configuration the crate builds now names its provider. The TLS and WebSocket clients, the TLS acceptor and the JWKS fetch use the process-level `CryptoProvider` when a program has installed one, otherwise ring. The QUIC client and the QUIC acceptor use ring. No process-level provider is needed. A wss:// connection without a TLS configuration now builds its client configuration in the crate, from the platform's root certificates as tokio-tungstenite did.
+- **The periodic storage cleanup no longer loses an inflight record written into a client directory it found empty** (#362). It removed a client's inflight directory when it found it empty, and the storage writer could create its temp file in that directory just after the removal, so the write failed and a QoS 1 or 2 flow whose record was lost was not resumed after a restart. The cleanup now asks the storage writer to remove an empty directory, and the writer does it between its own writes.
+- **The `mqtt5-wasm` client resends outstanding PUBRELs in the order their PUBRECs arrived** (#304, MQTT-4.6.0-4). When a session resumed, the client resent PUBRELs in the order of the original PUBLISH packets, so PUBRECs received as 3, 1, 2 with 1 completed were resent as PUBREL 2, 3 instead of 3, 2. As in the `mqtt5` client, a PUBREL now takes its place in the resend order when its PUBREC arrives, and the outstanding PUBRELs are resent first, in PUBREC order, then the unacknowledged PUBLISH packets in their original order.
+- **The broker no longer sends MQTT 5 packets to MQTT 3.1.1 clients when it refuses a PUBLISH** (#247). A refused QoS 1 or QoS 2 PUBLISH (not authorized, QoS above `maximum_qos`, a retained message over `max_retained_message_size` or `max_retained_messages`, or over `max_message_rate_per_client`) was answered with a PUBACK or PUBREC carrying a reason code and a Reason String, which a 3.1.1 client reads as a malformed packet. MQTT 3.1.1 has no way to refuse a PUBLISH (MQTT-3.3.5-2), so the broker now closes the 3.1.1 connection without answering, and the client can send the message again once it reconnects. A positive acknowledgement was not chosen because it would tell the client a message was accepted that the broker dropped. A refused QoS 0 PUBLISH is still dropped and the connection kept. Exceeding the server Receive Maximum and being taken over by another connection now also close a 3.1.1 connection without the MQTT 5 DISCONNECT, and a PUBREL for an unknown packet identifier gets a 3.1.1 PUBCOMP without the reason code. Closing the connection publishes the client's will. A QoS 2 PUBLISH resent with the DUP flag while the broker still awaits its PUBREL now gets a PUBREC before any of these checks (MQTT-4.3.3-10), on 3.1.1 and MQTT 5. Before, it was checked again: a limit or ACL rule that applied by then refused it, or the Receive Maximum closed the connection, although the broker still held the message and delivered it on PUBREL. The resend is not checked or passed to the publish event handler again, and the broker keeps the message it first accepted; before, an accepted resend replaced it. A PUBLISH without the DUP flag that reuses such a packet identifier, as a client restarted without its session state may send, still replaces the held message and goes through every check. MQTT 5 refusals are otherwise unchanged. The wasm broker behaves the same for the checks it has: it has no retained message limits and no server Receive Maximum.
+- **The broker's own `$SYS` retained messages no longer count against `max_retained_messages`** (#240). They were stored past the limit (#227) but still counted, so the `$SYS` topics took up to 15 of the slots meant for clients, a small limit let no client retain anything, and how many a client could retain depended on how long the broker had been running. Only retained messages from clients, wills and bridges count now. A client's retained message on a `$SYS` topic still counts until the broker publishes to that topic. `$SYS/broker/retained/count` still reports every stored retained message.
+
+## [mqtt5 0.53.0] - 2026-11-28
+
+### Breaking
+
+- **`ClientSession::subscriptions` is keyed by `SubscriptionKey`** (see Fixed), a filter and an optional QUIC flow id, instead of the filter alone. `ClientSession::remove_subscription`, `ClientSession::subscription_instance` and `SessionManager::remove_subscription` take the flow id; `SessionManager::update_subscriptions` and `SessionManager::get_subscriptions` use the new key; `ClientSession::subscription` looks up one subscription and `ClientSession::remove_flow_subscriptions` removes a flow's subscriptions. `ClientSession::follow_removed_subscription` and `MessageRouter::held_flow` are removed. `MessageRouter::has_flow_subscription` checks for a subscription on one flow.
+
+### Fixed
+
+- **The `mqtt5` client subscribes again on a resumed session when its last resubscribe was cut off** (#353). After a connection without a session, the client sends its stored subscriptions again. When that connection closed before their SUBACKs, the next connection that the server answered with Session Present 1 restored only the local callbacks, so the server never held the subscriptions and nothing was delivered for them. The same happened after `connect_with_options` with another client identifier. The client now remembers that a resubscribe has not settled, and the next connection sends the stored subscriptions, deferred-ack ones included, whatever its Session Present says. A resubscribe stays unsettled while the connection cut one of its SUBSCRIBEs off, before it was sent or before its SUBACK arrived; one the server refuses, or one the client does not send because a local check refuses it, settles.
+- **A refused subscribe to a filter keeps the callback of an accepted subscription to it** (#365). A test now covers it: a second `subscribe` to a filter that the server refuses leaves the first callback in place, and it receives the filter's messages after a reconnect. The fix shipped with the change that made a failed or cancelled subscribe remove only its own callback in mqtt5 0.51.0 (see `MqttError::OutcomeUnknown` there).
+- **A subscription to one filter on two QUIC flows counts against the subscription quota and is stored for each flow** (#272). The broker keeps a subscription per filter, ShareName and flow, but the `max_subscriptions_per_client` check treated a SUBSCRIBE to a filter already subscribed on another flow as an update and granted it past the limit, and the stored session kept one subscription per filter, so a resumed session restored the filter on only one of its flows. The quota now counts a new flow's subscription and the stored session keeps one per filter and flow. Sessions stored before keep loading as they did; a flow's subscription is stored under its filter followed by a NUL character and the flow id. Versions from 0.49.0 drop such a subscription at recovery, as they do every flow-bound subscription; an older version restores it as a filter that contains a NUL, which matches no topic.
+- **A client that connects again with the same client id keeps its message rate and bandwidth limits.** The broker kept a client's limit counters in one entry per client id, and the connection that was replaced removed that entry when it closed, so the new connection was not limited; a new connection also reset the counters. The entry now stays until the last connection with that client id has closed.
+
+## [mqttv5-cli 0.29.15] - 2026-11-28
+
+### Changed
+
+- Requires mqtt5 0.53. See mqtt5 0.53.0.
+
+## [mqtt5-wasm 2.1.13] - 2026-11-28
+
+### Fixed
+
+- **The wasm broker resolves inbound Topic Aliases** (#249). It advertised a Topic Alias Maximum but routed an aliased PUBLISH as received: the alias reached subscribers, and a PUBLISH with an empty topic went out with no topic, so a subscriber read it on whichever topic it last saw for that alias. Each connection now accepts aliases up to the maximum it was given in CONNACK (MQTT-3.3.2-12), maps an alias to its topic, resolves an empty topic from the alias, checks authorization and routes on that topic, and removes the Topic Alias before delivery (MQTT-3.3.2-11), as on the native broker. Alias 0, an alias above the advertised maximum, or an unknown alias with an empty topic gets DISCONNECT with Topic Alias Invalid, and an empty topic without an alias gets DISCONNECT with Protocol Error.
+
+### Changed
+
+- Requires mqtt5 0.53. See mqtt5 0.53.0.
+
+## [mqtt5 0.52.0] - 2026-11-27
+
 ### Breaking
 
 - **`MqttClient::set_tls_config` returns `Result<()>`** (see Fixed). It returns an error when the certificate, key or CA does not load, or when only one of the certificate and key is given; handle it, or a build with `-D warnings` fails on the unused `Result`.
 
 ### Fixed
 
+- **`MqttClient::set_tls_config` reports a certificate, key or CA that does not load, or a certificate or key given without the other** (#288). It logged the error and returned, so the caller could not tell, and the client kept the configuration it had before. An error now leaves the stored configuration in place and is returned. A certificate given with a CA but no key, which was accepted with the certificate ignored, is now an error too. The CLI (`pub`, `sub` and `bench`) fails with that error, and a QUIC bridge whose `ca_file`, `client_cert_file` or `client_key_file` does not load records it in `BridgeStats::last_error`.
+
+## [mqttv5-cli 0.29.14] - 2026-11-27
+
+### Fixed
+
+- **`mqttv5 pub`, `sub` and `bench` fail when `--ca-cert`, `--cert` or `--key` does not load, and `bench --mode connections` fails before it starts its workers** (see mqtt5 0.52.0).
+
+### Changed
+
+- Requires mqtt5 0.52. See mqtt5 0.52.0.
+
+## [mqtt5-wasm 2.1.12] - 2026-11-27
+
+### Fixed
+
 - **The wasm broker answers an AUTH with another authentication method after CONNACK with DISCONNECT Protocol Error** (#358). It sent DISCONNECT with Bad Authentication Method, which is not a DISCONNECT reason code (MQTT-3.14.2-1). During the authentication that a CONNECT starts, such an AUTH still gets a CONNACK with Bad Authentication Method. On an MQTT 3.1.1 connection, which has no DISCONNECT from the server, an AUTH now closes the connection with nothing sent.
 - **A wasm broker re-authentication can be started again before it completes** (#358). An AUTH with Re-authenticate sent during an unfinished re-authentication got DISCONNECT with Protocol Error. It now starts a new exchange, since a client may start a re-authentication at any time after CONNACK (MQTT-4.12.1-1), as on the native broker.
-- **`MqttClient::set_tls_config` reports a certificate, key or CA that does not load, or a certificate or key given without the other** (#288). It logged the error and returned, so the caller could not tell, and the client kept the configuration it had before. An error now leaves the stored configuration in place and is returned. A certificate given with a CA but no key, which was accepted with the certificate ignored, is now an error too. The CLI (`pub`, `sub` and `bench`) fails with that error, and a QUIC bridge whose `ca_file`, `client_cert_file` or `client_key_file` does not load records it in `BridgeStats::last_error`.
+
+### Changed
+
+- Requires mqtt5 0.52. See mqtt5 0.52.0.
 
 ## [mqtt5 0.51.1] - 2026-11-26
 
@@ -37,6 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **An empty client identifier in the options of `connect_with_options` or `connect_with_tls_and_options` asks the server to assign one** (see Fixed, #301). Before, the options' identifier was ignored, so the client sent its own identifier (the one it was created with, or one the server had assigned), and with `with_clean_start(false)` resumed that session. The options are kept when the connect fails (a CONNACK with an error reason code, a network error or the `with_connect_packet_timeout` timeout; only a cancelled connect, for example one dropped by `tokio::time::timeout`, puts the previous identifier back), so a later `connect` or `connect_with_tls` also sends an empty identifier. Over MQTT 3.1.1 the server does not report the identifier it assigns, so `client_id()` is then empty and every later `connect`, `connect_with_tls` and automatic reconnection sends an empty identifier. `ConnectOptions::default()` has an empty identifier. To keep the identifier now, pass `client_id()` in the options, read before the first such connect.
 - **`BridgeConfig` gains the public field `outbound_queue_capacity`** (see Fixed). A struct literal that names every field no longer compiles; add the field or start from `BridgeConfig::new`. Configuration files that leave it out get the default of 1000.
 - **`RoutableMessage`, `QueuedMessage` and `InflightMessage` gain the public field `received_at_ms`** (see Fixed, #325). A struct literal that names every field no longer compiles: give it the time the broker received the message, in Unix milliseconds (`mqtt5::broker::storage::unix_millis_now()` for a message received now). `QueuedMessage::remaining_expiry_interval` and `InflightMessage::remaining_expiry_interval` return `Some(0)` once the interval has passed instead of `None`, and `QueuedMessage::to_publish_packet` then carries a Message Expiry Interval of 0 instead of none.
 - **`BridgeConnection::forward_message` is no longer `async`, and it and `BridgeManager::handle_outgoing` return nothing.** Forwarding only queues the message, never waits for the remote and cannot fail; drop the `.await` on `forward_message` and the error handling on both.
