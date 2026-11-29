@@ -1,5 +1,7 @@
 #![cfg(feature = "broker")]
 
+mod bind_retry;
+
 use mqtt5::broker::bridge::{BridgeConfig, BridgeConnection, BridgeDirection, BridgeProtocol};
 use mqtt5::broker::config::TlsConfig as BrokerTlsConfig;
 use mqtt5::broker::router::MessageRouter;
@@ -14,7 +16,7 @@ fn certs() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test_certs")
 }
 
-fn free_port() -> u16 {
+fn unused_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -22,7 +24,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-async fn tls_broker(port: u16) -> BrokerShutdownHandle {
+async fn tls_broker(port: u16) -> (BrokerShutdownHandle, SocketAddr) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let tls_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let config = BrokerConfig::default()
@@ -32,20 +34,29 @@ async fn tls_broker(port: u16) -> BrokerShutdownHandle {
             BrokerTlsConfig::new(certs().join("server.pem"), certs().join("server.key"))
                 .with_bind_address(tls_addr),
         );
-    let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let config = &config;
+    let (mut broker, addr) = bind_retry::until_bound(|| async move {
+        let broker = MqttBroker::with_config(config.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        match broker.tls_local_addr() {
+            Some(addr) if port == 0 || addr.port() == port => Ok((broker, addr)),
+            other => Err(format!("TLS port {port} not bound, got {other:?}")),
+        }
+    })
+    .await;
     let mut ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
     tokio::spawn(async move {
         let _ = broker.run().await;
     });
     ready.wait_for(|&r| r).await.unwrap();
-    shutdown
+    (shutdown, addr)
 }
 
 async fn outcome(primary_host: &str) -> (bool, u64) {
-    let primary_port = free_port();
-    let backup_port = free_port();
-    let backup = tls_broker(backup_port).await;
+    let primary_port = unused_port();
+    let (backup, backup_addr) = tls_broker(0).await;
     let mut config = BridgeConfig::new("tls-host", format!("{primary_host}:{primary_port}"))
         .add_topic("in/#", BridgeDirection::In, QoS::AtLeastOnce);
     config.protocol = BridgeProtocol::Tls;
@@ -57,7 +68,7 @@ async fn outcome(primary_host: &str) -> (bool, u64) {
     config.first_retry_delay = Duration::from_millis(100);
     config.initial_reconnect_delay = Duration::from_millis(200);
     config.max_reconnect_delay = Duration::from_millis(600);
-    config.backup_brokers = vec![format!("127.0.0.1:{backup_port}")];
+    config.backup_brokers = vec![backup_addr.to_string()];
     config.primary_health_check_interval = Duration::from_millis(300);
     let bridge = Arc::new(BridgeConnection::new(config, Arc::new(MessageRouter::new())).unwrap());
     bridge.start();
@@ -70,7 +81,7 @@ async fn outcome(primary_host: &str) -> (bool, u64) {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let primary = tls_broker(primary_port).await;
+    let (primary, _) = tls_broker(primary_port).await;
     let mut on_primary = false;
     for _ in 0..160 {
         let s = bridge.get_stats().await;

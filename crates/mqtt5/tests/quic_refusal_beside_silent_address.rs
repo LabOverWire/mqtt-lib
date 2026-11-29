@@ -25,8 +25,17 @@ fn server_config() -> quinn::ServerConfig {
     quinn::ServerConfig::with_crypto(Arc::new(quic_crypto))
 }
 
-fn serve_refusing(addr: SocketAddr, connects: Arc<AtomicUsize>) -> tokio::task::JoinHandle<()> {
-    let endpoint = quinn::Endpoint::server(server_config(), addr).unwrap();
+fn serve_refusing(
+    socket: std::net::UdpSocket,
+    connects: Arc<AtomicUsize>,
+) -> tokio::task::JoinHandle<()> {
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_config()),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap();
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let connects = connects.clone();
@@ -53,15 +62,14 @@ fn serve_refusing(addr: SocketAddr, connects: Arc<AtomicUsize>) -> tokio::task::
 #[tokio::test]
 async fn refusal_on_one_address_beside_a_silent_one_stops_reconnection() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let (v4, silent) = loop {
+    let (port, v4, silent) = loop {
         let v4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = v4.local_addr().unwrap().port();
         if let Ok(v6) = std::net::UdpSocket::bind(("::1", port)) {
-            drop(v4);
-            break (SocketAddr::from(([127, 0, 0, 1], port)), v6);
+            break (port, v4, v6);
         }
     };
-    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(("localhost", v4.port()))
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(("localhost", port))
         .await
         .unwrap()
         .collect();
@@ -79,9 +87,7 @@ async fn refusal_on_one_address_beside_a_silent_one_stops_reconnection() {
         .set_quic_connect_timeout(Duration::from_secs(1))
         .await;
     let started = Instant::now();
-    let result = client
-        .connect(&format!("quic://localhost:{}", v4.port()))
-        .await;
+    let result = client.connect(&format!("quic://localhost:{port}")).await;
     let elapsed = started.elapsed();
     tokio::time::sleep(Duration::from_secs(5)).await;
     let seen = connects.load(Ordering::SeqCst);

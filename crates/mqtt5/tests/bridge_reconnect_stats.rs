@@ -1,4 +1,6 @@
-#![cfg(feature = "broker")]
+#![cfg(all(feature = "broker", feature = "transport-quic"))]
+
+mod bind_retry;
 
 use mqtt5::broker::bridge::{BridgeConfig, BridgeConnection, BridgeDirection, BridgeProtocol};
 use mqtt5::broker::config::QuicConfig;
@@ -133,7 +135,7 @@ async fn a_bridge_cut_off_from_a_frozen_remote_does_not_report_itself_connected(
     );
 }
 
-async fn quic_broker(addr: SocketAddr) -> (BrokerShutdownHandle, JoinHandle<()>) {
+async fn quic_broker(addr: SocketAddr) -> (BrokerShutdownHandle, JoinHandle<()>, SocketAddr) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let config = BrokerConfig::default()
         .with_bind_address(([127, 0, 0, 1], 0))
@@ -142,23 +144,20 @@ async fn quic_broker(addr: SocketAddr) -> (BrokerShutdownHandle, JoinHandle<()>)
             QuicConfig::new(certs().join("server.pem"), certs().join("server.key"))
                 .with_bind_address(addr),
         );
-    let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let mut broker = bind_retry::until_bound(|| MqttBroker::with_config(config.clone())).await;
+    let bound = broker.quic_local_addr().unwrap();
     let mut ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
     let task = tokio::spawn(async move {
         let _ = broker.run().await;
     });
     ready.wait_for(|&is_ready| is_ready).await.unwrap();
-    (shutdown, task)
+    (shutdown, task, bound)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_quic_bridge_reconnects_after_its_remote_restarts() {
-    let addr = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let (shutdown, broker_task) = quic_broker(addr).await;
+    let (shutdown, broker_task, addr) = quic_broker("127.0.0.1:0".parse().unwrap()).await;
     let mut config = BridgeConfig::new("quic-restart", addr.to_string()).add_topic(
         "in/#",
         BridgeDirection::In,
@@ -182,7 +181,7 @@ async fn a_quic_bridge_reconnects_after_its_remote_restarts() {
     shutdown.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(5), broker_task).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let (shutdown, _broker_task) = quic_broker(addr).await;
+    let (shutdown, _, _) = quic_broker(addr).await;
 
     let mut reconnected = false;
     for _ in 0..1200 {

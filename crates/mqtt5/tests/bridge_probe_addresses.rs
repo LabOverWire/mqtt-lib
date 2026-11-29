@@ -1,4 +1,6 @@
-#![cfg(feature = "broker")]
+#![cfg(all(feature = "broker", feature = "transport-quic"))]
+
+mod bind_retry;
 
 use mqtt5::broker::bridge::{BridgeConfig, BridgeConnection, BridgeDirection, BridgeProtocol};
 use mqtt5::broker::config::QuicConfig;
@@ -14,7 +16,7 @@ fn certs() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test_certs")
 }
 
-fn free_tcp_port() -> u16 {
+fn unused_tcp_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -22,7 +24,7 @@ fn free_tcp_port() -> u16 {
         .port()
 }
 
-fn free_udp_port() -> u16 {
+fn unused_udp_port() -> u16 {
     std::net::UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -30,27 +32,32 @@ fn free_udp_port() -> u16 {
         .port()
 }
 
-async fn run_broker(config: BrokerConfig) -> BrokerShutdownHandle {
-    let mut broker = MqttBroker::with_config(config).await.unwrap();
+async fn run_broker(
+    config: BrokerConfig,
+    bound: fn(&MqttBroker) -> Option<SocketAddr>,
+) -> (BrokerShutdownHandle, u16) {
+    let mut broker = bind_retry::until_bound(|| MqttBroker::with_config(config.clone())).await;
+    let port = bound(&broker).unwrap().port();
     let mut ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
     tokio::spawn(async move {
         let _ = broker.run().await;
     });
     ready.wait_for(|&is_ready| is_ready).await.unwrap();
-    shutdown
+    (shutdown, port)
 }
 
-async fn tcp_broker(port: u16) -> BrokerShutdownHandle {
+async fn tcp_broker(port: u16) -> (BrokerShutdownHandle, u16) {
     run_broker(
         BrokerConfig::default()
             .with_bind_address(([127, 0, 0, 1], port))
             .with_storage(StorageConfig::new().with_persistence(false)),
+        MqttBroker::local_addr,
     )
     .await
 }
 
-async fn quic_broker(port: u16, require_client_cert: bool) -> BrokerShutdownHandle {
+async fn quic_broker(port: u16, require_client_cert: bool) -> (BrokerShutdownHandle, u16) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let mut quic = QuicConfig::new(certs().join("server.pem"), certs().join("server.key"))
@@ -64,6 +71,7 @@ async fn quic_broker(port: u16, require_client_cert: bool) -> BrokerShutdownHand
             .with_bind_address(([127, 0, 0, 1], 0))
             .with_storage(StorageConfig::new().with_persistence(false))
             .with_quic(quic),
+        MqttBroker::quic_local_addr,
     )
     .await
 }
@@ -83,7 +91,7 @@ fn base_config(name: &str, primary: String, backup: String) -> BridgeConfig {
 
 async fn fails_back(
     config: BridgeConfig,
-    start_primary: impl std::future::Future<Output = BrokerShutdownHandle>,
+    start_primary: impl std::future::Future<Output = (BrokerShutdownHandle, u16)>,
 ) -> bool {
     let bridge = Arc::new(BridgeConnection::new(config, Arc::new(MessageRouter::new())).unwrap());
     bridge.start();
@@ -99,7 +107,7 @@ async fn fails_back(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(on_backup, "reached the backup");
-    let primary = start_primary.await;
+    let (primary, _) = start_primary.await;
     let mut on_primary = false;
     for _ in 0..600 {
         let stats = bridge.get_stats().await;
@@ -117,9 +125,8 @@ async fn fails_back(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn control_tcp_ip_primary_fails_back() {
-    let primary_port = free_tcp_port();
-    let backup_port = free_tcp_port();
-    let backup = tcp_broker(backup_port).await;
+    let primary_port = unused_tcp_port();
+    let (backup, backup_port) = tcp_broker(0).await;
     let config = base_config(
         "probe-tcp-ip",
         format!("127.0.0.1:{primary_port}"),
@@ -132,9 +139,8 @@ async fn control_tcp_ip_primary_fails_back() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_hostname_primary_fails_back() {
-    let primary_port = free_tcp_port();
-    let backup_port = free_tcp_port();
-    let backup = tcp_broker(backup_port).await;
+    let primary_port = unused_tcp_port();
+    let (backup, backup_port) = tcp_broker(0).await;
     let config = base_config(
         "probe-tcp-host",
         format!("localhost:{primary_port}"),
@@ -154,9 +160,8 @@ fn quic_config(name: &str, primary: String, backup: String) -> BridgeConfig {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn control_quic_ip_primary_fails_back() {
-    let primary_port = free_udp_port();
-    let backup_port = free_udp_port();
-    let backup = quic_broker(backup_port, false).await;
+    let primary_port = unused_udp_port();
+    let (backup, backup_port) = quic_broker(0, false).await;
     let config = quic_config(
         "probe-quic-ip",
         format!("127.0.0.1:{primary_port}"),
@@ -169,9 +174,8 @@ async fn control_quic_ip_primary_fails_back() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quic_hostname_primary_fails_back() {
-    let primary_port = free_udp_port();
-    let backup_port = free_udp_port();
-    let backup = quic_broker(backup_port, false).await;
+    let primary_port = unused_udp_port();
+    let (backup, backup_port) = quic_broker(0, false).await;
     let config = quic_config(
         "probe-quic-host",
         format!("localhost:{primary_port}"),
@@ -184,9 +188,8 @@ async fn quic_hostname_primary_fails_back() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quic_mtls_primary_fails_back() {
-    let primary_port = free_udp_port();
-    let backup_port = free_udp_port();
-    let backup = quic_broker(backup_port, true).await;
+    let primary_port = unused_udp_port();
+    let (backup, backup_port) = quic_broker(0, true).await;
     let mut config = quic_config(
         "probe-quic-mtls",
         format!("127.0.0.1:{primary_port}"),

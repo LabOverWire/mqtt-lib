@@ -401,7 +401,11 @@ impl MqttClient {
     /// Once the client has started closing the connection, dropping the returned future
     /// does not stop it: the disconnect finishes in the background and still fires
     /// [`ConnectionEvent::Disconnected`]. Dropped before that,
-    /// it leaves the client connected.
+    /// it leaves a connected client connected. A connect that is waiting for its CONNACK
+    /// stops and returns an error once it sees the request, even if the returned future
+    /// is dropped afterwards; a future dropped before that leaves the connect waiting.
+    /// An automatic reconnection stopped this way is tried again unless the disconnect
+    /// completes.
     ///
     /// # Errors
     ///
@@ -1154,7 +1158,7 @@ impl MqttClient {
     ///
     /// Returns an error if the operation fails
     pub async fn disconnect_abnormally(&self) -> Result<()> {
-        let request = self.disconnect_requests.begin();
+        let request = self.disconnect_requests.begin_abnormal();
         let mut inner = self.inner.write().await;
         drop(request);
         inner.disconnect_with_packet(false).await

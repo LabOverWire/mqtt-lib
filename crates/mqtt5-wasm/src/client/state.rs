@@ -255,6 +255,17 @@ impl ClientState {
         );
     }
 
+    pub fn claim_queued_resend(&mut self, packet_id: u16) {
+        if let Some(position) = self
+            .pending_resends
+            .iter()
+            .position(|queued| *queued == packet_id)
+        {
+            self.pending_resends.remove(position);
+            self.quota_debt = self.quota_debt.saturating_add(1);
+        }
+    }
+
     pub fn release_flight(&mut self, packet_id: u16) {
         let sequence = self.next_flight_sequence;
         if let Some(flight) = self

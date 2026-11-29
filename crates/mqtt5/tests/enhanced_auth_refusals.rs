@@ -771,3 +771,87 @@ async fn connect_without_an_auth_handler_fails_with_protocol_error_on_continue_w
         "connect returned {result:?}"
     );
 }
+
+const CONTINUE_AUTH_OTHER_METHOD: [u8; 12] = [
+    0xF0, 0x0A, 0x18, 0x08, 0x15, 0x00, 0x05, b'O', b'T', b'H', b'E', b'R',
+];
+const CONTINUE_AUTH_WITH_METHOD: [u8; 20] = [
+    0xF0, 0x12, 0x18, 0x10, 0x15, 0x00, 0x0D, b'S', b'C', b'R', b'A', b'M', b'-', b'S', b'H', b'A',
+    b'-', b'2', b'5', b'6',
+];
+const AUTH_NOT_AUTHORIZED: [u8; 4] = [0xF0, 0x02, 0x87, 0x00];
+
+fn assert_disconnect_reason(answer: Option<Packet>, expected: ReasonCode) {
+    match answer {
+        Some(Packet::Disconnect(disconnect)) => {
+            assert_eq!(disconnect.reason_code, expected, "DISCONNECT reason code");
+        }
+        other => panic!("expected DISCONNECT, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_client_answers_a_server_auth_with_another_method_with_protocol_error() {
+    let answer =
+        client_answer_to_server_auth_after_connack(&CONTINUE_AUTH_OTHER_METHOD, Handler::Counting)
+            .await;
+    assert_disconnect_reason(answer, ReasonCode::ProtocolError);
+}
+
+#[tokio::test]
+async fn connect_fails_with_protocol_error_on_a_server_auth_with_another_method() {
+    let result =
+        connect_after_server_auth_before_connack(&CONTINUE_AUTH_OTHER_METHOD, Handler::Counting)
+            .await;
+    assert!(
+        matches!(result, Err(MqttError::ProtocolError(_))),
+        "[MQTT-4.12.0-5]: connect returned {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_client_without_an_auth_handler_answers_a_challenge_with_implementation_specific_error() {
+    let answer =
+        client_answer_to_server_auth_after_connack(&CONTINUE_AUTH_WITH_METHOD, Handler::Missing)
+            .await;
+    assert_disconnect_reason(answer, ReasonCode::ImplementationSpecificError);
+}
+
+#[tokio::test]
+async fn the_client_answers_a_server_auth_with_a_non_auth_reason_code_with_protocol_error() {
+    let answer =
+        client_answer_to_server_auth_after_connack(&AUTH_NOT_AUTHORIZED, Handler::Counting).await;
+    assert_disconnect_reason(answer, ReasonCode::ProtocolError);
+}
+
+const SUCCESS_AUTH_OTHER_METHOD: [u8; 12] = [
+    0xF0, 0x0A, 0x00, 0x08, 0x15, 0x00, 0x05, b'O', b'T', b'H', b'E', b'R',
+];
+const SUCCESS_AUTH_WITHOUT_METHOD: [u8; 4] = [0xF0, 0x02, 0x00, 0x00];
+
+#[tokio::test]
+async fn the_client_answers_a_server_success_auth_with_another_method_with_protocol_error() {
+    let answer =
+        client_answer_to_server_auth_after_connack(&SUCCESS_AUTH_OTHER_METHOD, Handler::Counting)
+            .await;
+    assert_disconnect_reason(answer, ReasonCode::ProtocolError);
+}
+
+#[tokio::test]
+async fn the_client_answers_a_server_success_auth_without_a_method_with_protocol_error() {
+    let answer =
+        client_answer_to_server_auth_after_connack(&SUCCESS_AUTH_WITHOUT_METHOD, Handler::Counting)
+            .await;
+    assert_disconnect_reason(answer, ReasonCode::ProtocolError);
+}
+
+#[tokio::test]
+async fn connect_fails_with_protocol_error_on_a_server_success_auth_with_another_method() {
+    let result =
+        connect_after_server_auth_before_connack(&SUCCESS_AUTH_OTHER_METHOD, Handler::Counting)
+            .await;
+    assert!(
+        matches!(result, Err(MqttError::ProtocolError(_))),
+        "[MQTT-4.12.0-5]: connect returned {result:?}"
+    );
+}

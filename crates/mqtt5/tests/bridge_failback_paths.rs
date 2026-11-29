@@ -1,5 +1,7 @@
 #![cfg(feature = "broker")]
 
+mod bind_retry;
+
 use mqtt5::broker::bridge::{BridgeConfig, BridgeConnection, BridgeDirection};
 use mqtt5::broker::router::MessageRouter;
 use mqtt5::broker::{BrokerConfig, MqttBroker, StorageConfig};
@@ -91,7 +93,7 @@ impl Proxy {
     }
 
     async fn come_back(&self) {
-        self.listen(TcpListener::bind(("127.0.0.1", self.port)).await.unwrap());
+        self.listen(bind_retry::until_bound(|| TcpListener::bind(("127.0.0.1", self.port))).await);
     }
 }
 

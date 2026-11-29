@@ -23,6 +23,8 @@ struct Pending {
     cleared_inflight: Vec<String>,
     #[cfg(not(target_arch = "wasm32"))]
     emptied_inflight: HashSet<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    expired_inflight: HashSet<InflightKey>,
 }
 
 impl Pending {
@@ -42,6 +44,7 @@ impl Pending {
 pub(crate) struct WriteBatch {
     pub(crate) cleared_inflight: Vec<String>,
     pub(crate) emptied_inflight: HashSet<String>,
+    pub(crate) expired_inflight: HashSet<InflightKey>,
     pub(crate) queue: HashMap<QueueKey, Option<Arc<QueuedMessage>>>,
     pub(crate) inflight: HashMap<InflightKey, Option<Box<InflightMessage>>>,
 }
@@ -132,11 +135,16 @@ impl WriteBehind {
             .insert(client_id.to_string());
     }
 
+    pub(crate) fn expire_inflight(&self, key: InflightKey) {
+        self.pending.lock().expired_inflight.insert(key);
+    }
+
     pub(crate) fn take_batch(&self) -> WriteBatch {
         let mut pending = self.pending.lock();
         let batch = WriteBatch {
             cleared_inflight: std::mem::take(&mut pending.cleared_inflight),
             emptied_inflight: std::mem::take(&mut pending.emptied_inflight),
+            expired_inflight: std::mem::take(&mut pending.expired_inflight),
             queue: std::mem::take(&mut pending.queue),
             inflight: std::mem::take(&mut pending.inflight),
         };
