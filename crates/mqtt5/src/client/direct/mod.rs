@@ -201,7 +201,7 @@ enum RegisteredCallback {
 struct SubscribeUndo {
     callback: RegisteredCallback,
     callback_id: CallbackId,
-    pending: Option<(SharedSubacks, u16)>,
+    pending: Option<(SharedSubacks, u16, oneshot::Receiver<SubAckPacket>)>,
     stored: Option<(StoredSubscriptions, Vec<String>)>,
     armed: bool,
 }
@@ -248,8 +248,15 @@ impl Drop for SubscribeUndo {
             RegisteredCallback::Plain(callbacks) => callbacks.unregister_callback(self.callback_id),
             RegisteredCallback::Ack(callbacks) => callbacks.unregister_callback(self.callback_id),
         }
-        if let Some((pending, packet_id)) = &self.pending {
-            pending.lock().remove(packet_id);
+        if let Some((pending, packet_id, suback)) = &mut self.pending {
+            suback.close();
+            let mut pending = pending.lock();
+            if pending
+                .get(packet_id)
+                .is_some_and(oneshot::Sender::is_closed)
+            {
+                pending.remove(packet_id);
+            }
         }
         if let Some((stored, filters)) = &self.stored {
             stored.lock().retain(|(topic, _, _, callback_id)| {
@@ -263,7 +270,6 @@ type SharedSubacks = Arc<Mutex<HashMap<u16, oneshot::Sender<SubAckPacket>>>>;
 
 pub(crate) struct SubscribeSent {
     written: PendingFlush,
-    suback: oneshot::Receiver<SubAckPacket>,
     packet: SubscribePacket,
     undo: SubscribeUndo,
     session: Arc<tokio::sync::RwLock<SessionState>>,
@@ -277,12 +283,18 @@ impl SubscribeSent {
     pub(crate) async fn acknowledged(self) -> Result<Vec<(u16, QoS)>> {
         let Self {
             written,
-            suback,
             packet,
-            undo,
+            mut undo,
             session,
         } = self;
-        let suback = acknowledgement(written, suback).await?;
+        let suback = match undo.pending.as_mut() {
+            Some((_, _, suback)) => acknowledgement(written, suback).await?,
+            None => {
+                return Err(MqttError::InvalidState(
+                    "SUBSCRIBE sent without a SUBACK wait".to_string(),
+                ))
+            }
+        };
         if suback.reason_codes.is_empty() {
             return Err(MqttError::ProtocolError(
                 "No results returned for subscription".to_string(),
@@ -330,7 +342,8 @@ pub(crate) struct UnsubscribeSent {
 impl UnsubscribeSent {
     pub(crate) async fn acknowledged(self) -> Result<()> {
         let packet_id = self.packet.packet_id;
-        let acknowledged = acknowledgement(self.written, self.unsuback).await;
+        let mut unsuback = self.unsuback;
+        let acknowledged = acknowledgement(self.written, &mut unsuback).await;
         if acknowledged.is_err() {
             self.pending_unsubacks.lock().remove(&packet_id);
         }
@@ -354,7 +367,7 @@ impl UnsubscribeSent {
     }
 }
 
-async fn acknowledgement<T>(written: PendingFlush, ack: oneshot::Receiver<T>) -> Result<T> {
+async fn acknowledgement<T>(written: PendingFlush, ack: &mut oneshot::Receiver<T>) -> Result<T> {
     if written.await.is_err() {
         return Err(MqttError::OutcomeUnknown);
     }
@@ -2176,9 +2189,12 @@ impl DirectClientInner {
             &self.stored_subscriptions
         };
         let mut registered = None;
+        let mut suback = Some(rx);
         let committed = target.commit_then(&Packet::Subscribe(packet.clone()), || {
             let mut undo = SubscribeUndo::register(callback, &topic_filter);
-            undo.pending = Some((Arc::clone(&self.pending_subacks), packet.packet_id));
+            undo.pending = suback
+                .take()
+                .map(|rx| (Arc::clone(&self.pending_subacks), packet.packet_id, rx));
             maybe_store_subscriptions(
                 stored_subscriptions,
                 &packet.filters,
@@ -2214,7 +2230,6 @@ impl DirectClientInner {
 
         Ok(SubscribeSent {
             written,
-            suback: rx,
             packet,
             undo,
             session: Arc::clone(&self.session),
@@ -4043,6 +4058,52 @@ pub mod tests {
                 .ok()
                 .map(|r| r.packet_id()),
             Some(1)
+        );
+    }
+}
+
+#[cfg(test)]
+mod subscribe_undo_tests {
+    use super::*;
+
+    fn undo_for(
+        pending: &SharedSubacks,
+        packet_id: u16,
+        suback: oneshot::Receiver<SubAckPacket>,
+    ) -> SubscribeUndo {
+        let mut undo = SubscribeUndo::register(SubscriptionCallback::Restored(7), "undo/a");
+        undo.pending = Some((Arc::clone(pending), packet_id, suback));
+        undo
+    }
+
+    #[test]
+    fn an_ended_subscribe_keeps_the_entry_of_a_reused_packet_id() {
+        let pending: SharedSubacks = Arc::new(Mutex::new(HashMap::new()));
+        let (first_sender, first_receiver) = oneshot::channel();
+        pending.lock().insert(1, first_sender);
+        let undo = undo_for(&pending, 1, first_receiver);
+        let answered = pending.lock().remove(&1);
+        drop(answered);
+        let (second_sender, second_receiver) = oneshot::channel::<SubAckPacket>();
+        pending.lock().insert(1, second_sender);
+        drop(undo);
+        assert!(
+            pending.lock().contains_key(&1),
+            "the ended subscribe removed the entry another subscribe registered for packet id 1"
+        );
+        drop(second_receiver);
+    }
+
+    #[test]
+    fn an_unanswered_subscribe_removes_its_own_entry() {
+        let pending: SharedSubacks = Arc::new(Mutex::new(HashMap::new()));
+        let (sender, receiver) = oneshot::channel::<SubAckPacket>();
+        pending.lock().insert(1, sender);
+        let undo = undo_for(&pending, 1, receiver);
+        drop(undo);
+        assert!(
+            !pending.lock().contains_key(&1),
+            "the subscribe left its own entry"
         );
     }
 }
