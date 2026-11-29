@@ -38,6 +38,7 @@ impl RunningBroker {
 }
 
 async fn start_broker(config: BrokerConfig) -> RunningBroker {
+    tracing_subscriber::fmt().with_test_writer().try_init().ok();
     let mut broker = MqttBroker::with_config(config).await.unwrap();
     let addr = broker.local_addr().unwrap();
     let ready = broker.ready_receiver();

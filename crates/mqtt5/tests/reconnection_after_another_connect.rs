@@ -1,6 +1,3 @@
-//! A reconnection left running from an earlier connection stops once the
-//! client is connected again some other way: it never connects to its old
-//! address with the options given since, credentials included.
 #![cfg(feature = "broker")]
 
 mod bind_retry;
@@ -16,7 +13,6 @@ use tokio::net::TcpListener;
 
 const PASSWORD: &[u8] = b"given-to-connect-with-tls";
 
-/// An address nothing listens on, for now
 async fn unused_address() -> SocketAddr {
     TcpListener::bind("127.0.0.1:0")
         .await
@@ -51,9 +47,6 @@ fn options() -> ConnectOptions {
         .with_reconnect_delay(Duration::from_millis(300), Duration::from_millis(300))
 }
 
-/// Connects to `plain` in the clear, which fails and leaves a reconnection
-/// trying it again, then with TLS to an address that refuses, with a password;
-/// `plain` then listens
 async fn plain_then_tls(disconnect_between: bool) -> Arc<Mutex<Vec<u8>>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let plain = unused_address().await;
@@ -62,9 +55,6 @@ async fn plain_then_tls(disconnect_between: bool) -> Arc<Mutex<Vec<u8>>> {
         .connect(&format!("mqtt://{plain}"))
         .await
         .expect_err("nothing listens there yet");
-    // The reconnection takes the address once it has seen the connection
-    // down, which it checks for every second, and then tries it again and
-    // again.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     if disconnect_between {
         let _ = client.disconnect().await;
@@ -78,8 +68,6 @@ async fn plain_then_tls(disconnect_between: bool) -> Arc<Mutex<Vec<u8>>> {
         .expect_err("nothing listens there");
     let received = record(plain).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    // Not disconnected: had the client sent a CONNECT to `plain`, which never
-    // answers, it would wait for the CONNACK first.
     received
 }
 

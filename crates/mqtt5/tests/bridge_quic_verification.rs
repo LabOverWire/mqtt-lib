@@ -1,4 +1,4 @@
-#![cfg(feature = "broker")]
+#![cfg(all(feature = "broker", feature = "transport-quic"))]
 
 use mqtt5::broker::bridge::{BridgeConfig, BridgeConnection, BridgeDirection, BridgeProtocol};
 use mqtt5::broker::config::QuicConfig;

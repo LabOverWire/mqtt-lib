@@ -1,4 +1,4 @@
-#![cfg(feature = "broker")]
+#![cfg(all(feature = "broker", feature = "transport-quic"))]
 
 mod bind_retry;
 
