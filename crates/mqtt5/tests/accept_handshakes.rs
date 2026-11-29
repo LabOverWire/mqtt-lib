@@ -176,3 +176,65 @@ async fn websocket_handshakes_pending_at_shutdown_do_not_open_sessions() {
         asked.elapsed()
     );
 }
+
+async fn upgrades_when_accepted_alongside_shutdown() -> bool {
+    use mqtt5::broker::config::{BrokerConfig, StorageConfig, WebSocketConfig};
+    use mqtt5::broker::MqttBroker;
+    use std::net::SocketAddr;
+    use tokio::io::AsyncWriteExt;
+
+    let config = BrokerConfig::default()
+        .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().expect("bind address"))
+        .with_storage(StorageConfig::new().with_persistence(false))
+        .with_websocket(
+            WebSocketConfig::new()
+                .with_bind_addresses(vec!["127.0.0.1:0".parse().expect("bind address")])
+                .with_path("/mqtt".to_string()),
+        );
+    let mut broker = MqttBroker::with_config(config)
+        .await
+        .expect("broker starts");
+    let ws = broker.ws_local_addr().expect("WebSocket listener bound");
+    let shutdown = broker.shutdown_handle();
+    let mut ready = broker.ready_receiver();
+    let broker_task = tokio::spawn(async move { broker.run().await });
+    ready.wait_for(|&up| up).await.expect("broker ready");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let blocking = std::net::TcpStream::connect(ws).expect("connects");
+    tokio::task::yield_now().await;
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    blocking.set_nonblocking(true).expect("nonblocking");
+    let mut stream = TcpStream::from_std(blocking).expect("tokio stream");
+    let request = "GET /mqtt HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n";
+    let mut upgraded = false;
+    if stream.write_all(request.as_bytes()).await.is_ok() {
+        let mut reply = [0u8; 512];
+        if let Ok(Ok(read)) =
+            tokio::time::timeout(Duration::from_secs(1), stream.read(&mut reply)).await
+        {
+            upgraded = reply[..read].starts_with(b"HTTP/1.1 101");
+        }
+    }
+    drop(stream);
+    let stopped = tokio::time::timeout(Duration::from_secs(10), broker_task).await;
+    assert!(stopped.is_ok(), "run() did not return after shutdown");
+    upgraded
+}
+
+#[tokio::test]
+async fn a_connection_accepted_alongside_shutdown_does_not_open_a_session() {
+    let trials = 20;
+    let mut upgraded = 0;
+    for _ in 0..trials {
+        if upgrades_when_accepted_alongside_shutdown().await {
+            upgraded += 1;
+        }
+    }
+    assert_eq!(
+        upgraded, 0,
+        "{upgraded}/{trials} connections accepted alongside shutdown completed the WebSocket upgrade"
+    );
+}

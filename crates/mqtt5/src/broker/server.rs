@@ -1073,7 +1073,14 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
+                        biased;
+                        _ = shutdown_rx_ws.recv() => {
+                            debug!("WebSocket accept task shutting down");
+                            break;
+                        }
+
                         accept_result = ws_listener.accept() => {
                             match accept_result {
                                 Ok((tcp_stream, addr)) => {
@@ -1089,7 +1096,7 @@ impl MqttBroker {
                                     let ws_cfg = ws_cfg.clone();
                                     let state = state.clone();
                                     let connection = state.connections.clone();
-                                    let mut shutdown_rx = state.shutdown_tx.subscribe();
+                                    let mut shutdown_rx = next_shutdown_rx;
                                     tokio::spawn(async move {
                                         let handshake = tokio::select! {
                                             biased;
@@ -1138,11 +1145,6 @@ impl MqttBroker {
                                 }
                             }
                         }
-
-                        _ = shutdown_rx_ws.recv() => {
-                            debug!("WebSocket accept task shutting down");
-                            break;
-                        }
                     }
                 }
             }));
@@ -1169,7 +1171,14 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
+                        biased;
+                        _ = shutdown_rx_wss.recv() => {
+                            debug!("WebSocket TLS accept task shutting down");
+                            break;
+                        }
+
                         accept_result = ws_tls_listener.accept() => {
                             match accept_result {
                                 Ok((tcp_stream, addr)) => {
@@ -1186,11 +1195,9 @@ impl MqttBroker {
                                     let cfg_clone = ws_cfg.clone();
                                     let state_clone = state.clone();
                                     let connection = state.connections.clone();
-                                    let mut shutdown_rx = state.shutdown_tx.subscribe();
+                                    let mut shutdown_rx = next_shutdown_rx;
 
                                     tokio::spawn(async move {
-                                        let cfg = state_clone.snapshot_config();
-                                        let auth = state_clone.snapshot_auth();
                                         let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
                                             let tls_stream = accept_tls_connection(&acc_clone, tcp_stream, addr)
                                                 .await
@@ -1206,6 +1213,8 @@ impl MqttBroker {
                                         };
                                         match handshake {
                                             Ok(Ok(ws_stream)) => {
+                                                let cfg = state_clone.snapshot_config();
+                                                let auth = state_clone.snapshot_auth();
                                                 let handler = ClientHandler::new(
                                                     BrokerTransport::websocket(ws_stream),
                                                     addr,
@@ -1238,11 +1247,6 @@ impl MqttBroker {
                                 }
                             }
                         }
-
-                        _ = shutdown_rx_wss.recv() => {
-                            debug!("WebSocket TLS accept task shutting down");
-                            break;
-                        }
                     }
                 }
             }));
@@ -1266,7 +1270,14 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
+                        biased;
+                        _ = shutdown_rx_tls.recv() => {
+                            debug!("TLS accept task shutting down");
+                            break;
+                        }
+
                         accept_result = tls_listener.accept() => {
                             match accept_result {
                                 Ok((tcp_stream, addr)) => {
@@ -1282,7 +1293,7 @@ impl MqttBroker {
                                     let acceptor = Arc::clone(&acceptor);
                                     let state = state.clone();
                                     let connection = state.connections.clone();
-                                    let mut shutdown_rx = state.shutdown_tx.subscribe();
+                                    let mut shutdown_rx = next_shutdown_rx;
                                     tokio::spawn(async move {
                                         let handshake = tokio::select! {
                                             biased;
@@ -1330,11 +1341,6 @@ impl MqttBroker {
                                     tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                                 }
                             }
-                        }
-
-                        _ = shutdown_rx_tls.recv() => {
-                            debug!("TLS accept task shutting down");
-                            break;
                         }
                     }
                 }
@@ -1493,7 +1499,14 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
+                        biased;
+                        _ = shutdown_rx_cluster.recv() => {
+                            debug!("Cluster accept task shutting down");
+                            break;
+                        }
+
                         accept_result = cluster_listener.accept() => {
                             match accept_result {
                                 Ok((tcp_stream, addr)) => {
@@ -1512,7 +1525,7 @@ impl MqttBroker {
                                             tcp_stream,
                                             addr,
                                             state.clone(),
-                                            state.shutdown_tx.subscribe(),
+                                            next_shutdown_rx,
                                         ));
                                     } else {
                                         let transport = BrokerTransport::tcp(tcp_stream);
@@ -1526,7 +1539,7 @@ impl MqttBroker {
                                             state.storage.clone(),
                                             Arc::clone(&state.stats),
                                             Arc::clone(&state.resource_monitor),
-                                            state.shutdown_tx.subscribe(),
+                                            next_shutdown_rx,
                                         )
                                         .with_skip_bridge_forwarding(true);
 
@@ -1549,11 +1562,6 @@ impl MqttBroker {
                                     tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                                 }
                             }
-                        }
-
-                        _ = shutdown_rx_cluster.recv() => {
-                            debug!("Cluster accept task shutting down");
-                            break;
                         }
                     }
                 }
