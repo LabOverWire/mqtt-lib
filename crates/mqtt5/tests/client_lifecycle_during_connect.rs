@@ -1,5 +1,7 @@
 #![cfg(feature = "broker")]
 
+mod bind_retry;
+
 use mqtt5::broker::config::{
     BrokerConfig, StorageBackend, StorageConfig, TlsConfig as BrokerTlsConfig,
 };
@@ -82,7 +84,7 @@ async fn delaying_proxy(
     upstream: SocketAddr,
     delay: Duration,
 ) -> Arc<AtomicUsize> {
-    let listener = TcpListener::bind(addr).await.unwrap();
+    let listener = bind_retry::until_bound(|| TcpListener::bind(addr)).await;
     let accepted = Arc::new(AtomicUsize::new(0));
     let counting = Arc::clone(&accepted);
     tokio::spawn(async move {
@@ -138,7 +140,7 @@ async fn control_a_refused_first_tls_connect_starts_reconnection() {
             TlsConfig::new(addr, "localhost").with_connect_timeout(Duration::from_secs(1)),
         )
         .await;
-    let listener = TcpListener::bind(addr).await.unwrap();
+    let listener = bind_retry::until_bound(|| TcpListener::bind(addr)).await;
     let retried = tokio::time::timeout(Duration::from_secs(3), listener.accept())
         .await
         .is_ok();
@@ -249,7 +251,7 @@ async fn disconnect_stops_a_reconnection_waiting_for_connack() {
         )
         .await
         .expect_err("nothing listens there yet");
-    let listener = TcpListener::bind(addr).await.unwrap();
+    let listener = bind_retry::until_bound(|| TcpListener::bind(addr)).await;
     let accepted = Arc::new(AtomicUsize::new(0));
     let counting = Arc::clone(&accepted);
     let server = tokio::spawn(async move {

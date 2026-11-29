@@ -3,6 +3,8 @@
 //! address with the options given since, credentials included.
 #![cfg(feature = "broker")]
 
+mod bind_retry;
+
 use mqtt5::time::Duration;
 use mqtt5::transport::tls::TlsConfig;
 use mqtt5::{ConnectOptions, MqttClient};
@@ -23,9 +25,8 @@ async fn unused_address() -> SocketAddr {
         .unwrap()
 }
 
-/// Listens on `addr` and keeps all it is sent
 async fn record(addr: SocketAddr) -> Arc<Mutex<Vec<u8>>> {
-    let listener = TcpListener::bind(addr).await.unwrap();
+    let listener = bind_retry::until_bound(|| TcpListener::bind(addr)).await;
     let received = Arc::new(Mutex::new(Vec::new()));
     let kept = received.clone();
     tokio::spawn(async move {

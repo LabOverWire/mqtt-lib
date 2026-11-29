@@ -1,5 +1,7 @@
 #![cfg(feature = "broker")]
 
+mod bind_retry;
+
 use mqtt5::broker::bridge::{BridgeConfig, BridgeConnection, BridgeDirection, BridgeProtocol};
 use mqtt5::broker::config::{QuicConfig, TlsConfig as BrokerTlsConfig};
 use mqtt5::broker::router::MessageRouter;
@@ -74,15 +76,15 @@ async fn a_long_initial_reconnect_delay_does_not_panic() {
 
 async fn tls_broker() -> (SocketAddr, BrokerShutdownHandle) {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let tls_addr: SocketAddr = format!("127.0.0.1:{}", closed_port()).parse().unwrap();
     let config = BrokerConfig::default()
         .with_bind_address(([127, 0, 0, 1], 0))
         .with_storage(StorageConfig::new().with_persistence(false))
         .with_tls(
             BrokerTlsConfig::new(certs().join("server.pem"), certs().join("server.key"))
-                .with_bind_address(tls_addr),
+                .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap()),
         );
     let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let tls_addr = broker.tls_local_addr().unwrap();
     let mut ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
     tokio::spawn(async move {
@@ -143,7 +145,7 @@ async fn tls_bridge_with_an_unresolvable_primary_reaches_its_backup() {
     assert!(reached, "the TLS bridge never tried its backup");
 }
 
-async fn quic_broker(addr: SocketAddr) -> BrokerShutdownHandle {
+async fn quic_broker(addr: SocketAddr) -> (BrokerShutdownHandle, SocketAddr) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let config = BrokerConfig::default()
         .with_bind_address(([127, 0, 0, 1], 0))
@@ -152,17 +154,18 @@ async fn quic_broker(addr: SocketAddr) -> BrokerShutdownHandle {
             QuicConfig::new(certs().join("server.pem"), certs().join("server.key"))
                 .with_bind_address(addr),
         );
-    let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let mut broker = bind_retry::until_bound(|| MqttBroker::with_config(config.clone())).await;
+    let bound = broker.quic_local_addr().unwrap();
     let mut ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
     tokio::spawn(async move {
         let _ = broker.run().await;
     });
     ready.wait_for(|&is_ready| is_ready).await.unwrap();
-    shutdown
+    (shutdown, bound)
 }
 
-fn free_udp_addr() -> SocketAddr {
+fn unused_udp_addr() -> SocketAddr {
     std::net::UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -170,9 +173,8 @@ fn free_udp_addr() -> SocketAddr {
 }
 
 async fn quic_fails_back() -> bool {
-    let primary_addr = free_udp_addr();
-    let backup_addr = free_udp_addr();
-    let backup = quic_broker(backup_addr).await;
+    let primary_addr = unused_udp_addr();
+    let (backup, backup_addr) = quic_broker("127.0.0.1:0".parse().unwrap()).await;
     let mut config = BridgeConfig::new("quic-failback", primary_addr.to_string()).add_topic(
         "in/#",
         BridgeDirection::In,
@@ -201,7 +203,7 @@ async fn quic_fails_back() -> bool {
     }
     assert!(on_backup, "reached the QUIC backup");
 
-    let primary = quic_broker(primary_addr).await;
+    let (primary, _) = quic_broker(primary_addr).await;
     let mut on_primary = false;
     for _ in 0..400 {
         let stats = bridge.get_stats().await;

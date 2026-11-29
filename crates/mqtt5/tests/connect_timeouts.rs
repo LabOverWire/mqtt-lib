@@ -16,8 +16,8 @@ struct LargeResponses {
 impl AuthHandler for LargeResponses {
     fn handle_challenge<'a>(
         &'a self,
-        _method: &'a str,
-        _data: Option<&'a [u8]>,
+        _: &'a str,
+        _: Option<&'a [u8]>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = mqtt5::Result<AuthResponse>> + Send + 'a>>
     {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -492,8 +492,8 @@ struct SlowHandler(Duration);
 impl AuthHandler for SlowHandler {
     fn handle_challenge<'a>(
         &'a self,
-        _method: &'a str,
-        _data: Option<&'a [u8]>,
+        _: &'a str,
+        _: Option<&'a [u8]>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = mqtt5::Result<AuthResponse>> + Send + 'a>>
     {
         let wait = self.0;
@@ -552,27 +552,27 @@ async fn the_limit_applies_to_each_packet_and_not_to_the_whole_connect() {
     assert!(started.elapsed() > limit);
 }
 
-async fn localhost_addresses() -> Option<(u16, std::net::SocketAddr, std::net::SocketAddr)> {
+async fn localhost_listeners() -> Option<(u16, TcpListener, TcpListener)> {
     for _ in 0..50 {
         let v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = v4.local_addr().unwrap().port();
-        if TcpListener::bind(("::1", port)).await.is_err() {
+        let Ok(v6) = TcpListener::bind(("::1", port)).await else {
             continue;
-        }
+        };
         let addresses: Vec<_> = tokio::net::lookup_host(("localhost", port))
             .await
             .unwrap()
             .collect();
         return match addresses[..] {
-            [first, second] => Some((port, first, second)),
+            [first, second] if first.is_ipv4() && second.is_ipv6() => Some((port, v4, v6)),
+            [first, second] if first.is_ipv6() && second.is_ipv4() => Some((port, v6, v4)),
             _ => None,
         };
     }
     None
 }
 
-async fn hold_silently(address: std::net::SocketAddr) -> Arc<AtomicUsize> {
-    let listener = TcpListener::bind(address).await.unwrap();
+fn hold_silently(listener: TcpListener) -> Arc<AtomicUsize> {
     let accepted = Arc::new(AtomicUsize::new(0));
     let counted = accepted.clone();
     tokio::spawn(async move {
@@ -599,11 +599,10 @@ async fn connect_to_localhost(client_id: &str, port: u16) -> mqtt5::Result<mqtt5
 
 #[tokio::test]
 async fn a_timed_out_address_is_followed_by_the_next() {
-    let Some((port, first, second)) = localhost_addresses().await else {
+    let Some((port, first, listener)) = localhost_listeners().await else {
         return;
     };
-    let accepted = hold_silently(first).await;
-    let listener = TcpListener::bind(second).await.unwrap();
+    let accepted = hold_silently(first);
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         read_some(&mut stream).await;
@@ -616,10 +615,10 @@ async fn a_timed_out_address_is_followed_by_the_next() {
 
 #[tokio::test]
 async fn the_last_address_error_is_returned_when_a_timeout_comes_first() {
-    let Some((port, first, _)) = localhost_addresses().await else {
+    let Some((port, first, _)) = localhost_listeners().await else {
         return;
     };
-    hold_silently(first).await;
+    hold_silently(first);
     let outcome = connect_to_localhost("last-refused", port).await;
     assert!(
         matches!(outcome, Err(MqttError::ConnectionError(_))),
@@ -629,10 +628,10 @@ async fn the_last_address_error_is_returned_when_a_timeout_comes_first() {
 
 #[tokio::test]
 async fn the_last_address_error_is_returned_when_a_refusal_comes_first() {
-    let Some((port, _, second)) = localhost_addresses().await else {
+    let Some((port, _, second)) = localhost_listeners().await else {
         return;
     };
-    hold_silently(second).await;
+    hold_silently(second);
     let outcome = connect_to_localhost("last-silent", port).await;
     assert!(matches!(outcome, Err(MqttError::Timeout)), "{outcome:?}");
 }

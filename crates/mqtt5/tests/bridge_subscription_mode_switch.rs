@@ -1,4 +1,7 @@
 #![cfg(feature = "broker")]
+
+mod bind_retry;
+
 use mqtt5::broker::bridge::{BridgeConfig, BridgeDirection};
 use mqtt5::broker::{BrokerConfig, BrokerShutdownHandle, MqttBroker, StorageConfig};
 use mqtt5::client::MqttClient;
@@ -38,13 +41,13 @@ impl RunningBroker {
 }
 
 async fn start_broker(config: BrokerConfig) -> RunningBroker {
-    let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let mut broker = bind_retry::until_bound(|| MqttBroker::with_config(config.clone())).await;
     let addr = broker.local_addr().unwrap();
     let ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
     let task = tokio::spawn(async move {
         if let Err(e) = broker.run().await {
-            eprintln!("broker run() error: {e}");
+            tracing::error!("broker run() error: {e}");
         }
     });
     wait_for_ready(ready).await;
@@ -55,9 +58,8 @@ async fn start_broker(config: BrokerConfig) -> RunningBroker {
     }
 }
 
-fn free_port() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+fn any_port() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
 async fn wait_until(deadline: Duration, cond: impl Fn() -> bool) -> bool {
@@ -115,9 +117,9 @@ fn count(received: &Arc<Mutex<Vec<(String, u8)>>>, topic: &str) -> usize {
 }
 
 async fn retained_copies_after_change(first_ids: bool, second_ids: bool) -> usize {
-    let bind = free_port();
-    let remote = start_broker(remote_config(bind, first_ids)).await;
-    let mut local_config = broker_config(free_port());
+    let remote = start_broker(remote_config(any_port(), first_ids)).await;
+    let bind = remote.addr;
+    let mut local_config = broker_config(any_port());
     let mut bridge = BridgeConfig::new("retained", bind.to_string()).add_topic(
         "sensors/#",
         BridgeDirection::In,
@@ -305,7 +307,7 @@ async fn publish_during_mode_switch_with_session_present_is_routed() {
         Arc::clone(&log),
     ));
 
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![fast(
         BridgeConfig::new("switch", remote.to_string()).add_topic(
             "sensors/#",
@@ -342,7 +344,7 @@ async fn publish_during_mode_switch_with_session_present_is_routed() {
 }
 
 async fn shared_group_case(ids: bool) -> (usize, usize, usize) {
-    let remote = start_broker(remote_config(free_port(), ids)).await;
+    let remote = start_broker(remote_config(any_port(), ids)).await;
     let other = MqttClient::new(format!("other-{ids}"));
     other
         .connect(&format!("mqtt://{}", remote.addr))
@@ -357,7 +359,7 @@ async fn shared_group_case(ids: bool) -> (usize, usize, usize) {
     );
     config.topics[0].local_prefix = Some("group/".to_string());
     config.topics[1].local_prefix = Some("all/".to_string());
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![config];
     let local = start_broker(local_config).await;
     let local_client = MqttClient::new(format!("local-group-{ids}"));
@@ -454,7 +456,7 @@ async fn connection_lost_during_mode_switch_reconnects() {
     let remote = listener.local_addr().unwrap();
     let connections = Arc::new(Mutex::new(0u32));
     let server = tokio::spawn(dropping_remote(listener, Arc::clone(&connections), 2));
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![fast(
         BridgeConfig::new("drop", remote.to_string()).add_topic(
             "sensors/#",
@@ -482,7 +484,7 @@ async fn connection_lost_during_first_subscribe_reconnects() {
     let remote = listener.local_addr().unwrap();
     let connections = Arc::new(Mutex::new(0u32));
     let server = tokio::spawn(dropping_remote(listener, Arc::clone(&connections), 1));
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![fast(
         BridgeConfig::new("drop-first", remote.to_string()).add_topic(
             "sensors/#",

@@ -44,7 +44,7 @@ async fn start_broker(config: BrokerConfig) -> RunningBroker {
     let shutdown = broker.shutdown_handle();
     let task = tokio::spawn(async move {
         if let Err(e) = broker.run().await {
-            eprintln!("broker run() error: {e}");
+            tracing::error!("broker run() error: {e}");
         }
     });
     wait_for_ready(ready).await;
@@ -55,9 +55,8 @@ async fn start_broker(config: BrokerConfig) -> RunningBroker {
     }
 }
 
-fn free_port() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+fn any_port() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
 async fn wait_until(deadline: Duration, cond: impl Fn() -> bool) -> bool {
@@ -121,9 +120,9 @@ async fn publish_retained(remote: SocketAddr, topic: &str, tag: &str) {
 }
 
 async fn backup_retained_copies_after_failover(primary_ids: bool, backup_ids: bool) -> usize {
-    let primary_bind = free_port();
-    let primary = start_broker(remote_config(primary_bind, primary_ids)).await;
-    let backup = start_broker(remote_config(free_port(), backup_ids)).await;
+    let primary = start_broker(remote_config(any_port(), primary_ids)).await;
+    let primary_bind = primary.addr;
+    let backup = start_broker(remote_config(any_port(), backup_ids)).await;
     publish_retained(
         backup.addr,
         "sensors/backup",
@@ -138,7 +137,7 @@ async fn backup_retained_copies_after_failover(primary_ids: bool, backup_ids: bo
     bridge.initial_reconnect_delay = Duration::from_millis(200);
     bridge.max_reconnect_delay = Duration::from_millis(500);
     bridge.retry_jitter = false;
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![bridge];
     let local = start_broker(local_config).await;
     let local_client = MqttClient::new(format!("local-{primary_ids}-{backup_ids}"));

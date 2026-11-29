@@ -14,24 +14,7 @@ fn certs() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test_certs")
 }
 
-fn free_tcp_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-async fn run_broker(config: BrokerConfig) -> BrokerShutdownHandle {
-    let mut broker = MqttBroker::with_config(config).await.unwrap();
+async fn run_broker(mut broker: MqttBroker) -> BrokerShutdownHandle {
     let mut ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
     tokio::spawn(async move {
@@ -41,27 +24,33 @@ async fn run_broker(config: BrokerConfig) -> BrokerShutdownHandle {
     shutdown
 }
 
-async fn tcp_broker(port: u16) -> BrokerShutdownHandle {
-    run_broker(
+async fn tcp_broker() -> (BrokerShutdownHandle, u16) {
+    let broker = MqttBroker::with_config(
         BrokerConfig::default()
-            .with_bind_address(([127, 0, 0, 1], port))
+            .with_bind_address(([127, 0, 0, 1], 0))
             .with_storage(StorageConfig::new().with_persistence(false)),
     )
     .await
+    .unwrap();
+    let port = broker.local_addr().unwrap().port();
+    (run_broker(broker).await, port)
 }
 
-async fn quic_only_broker(udp_port: u16) -> BrokerShutdownHandle {
+async fn quic_only_broker() -> (BrokerShutdownHandle, u16) {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let addr: SocketAddr = format!("127.0.0.1:{udp_port}").parse().unwrap();
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let quic = QuicConfig::new(certs().join("server.pem"), certs().join("server.key"))
         .with_bind_address(addr);
-    run_broker(
+    let broker = MqttBroker::with_config(
         BrokerConfig::default()
-            .with_bind_address(([127, 0, 0, 1], free_tcp_port()))
+            .with_bind_address(([127, 0, 0, 1], 0))
             .with_storage(StorageConfig::new().with_persistence(false))
             .with_quic(quic),
     )
     .await
+    .unwrap();
+    let udp_port = broker.quic_local_addr().unwrap().port();
+    (run_broker(broker).await, udp_port)
 }
 
 async fn observe(
@@ -69,17 +58,11 @@ async fn observe(
     fallbacks: Vec<BridgeProtocol>,
     quic_primary: bool,
 ) -> (u64, bool) {
-    let primary_port = if quic_primary {
-        free_udp_port()
+    let (backup, backup_port) = tcp_broker().await;
+    let (primary, primary_port) = if quic_primary {
+        quic_only_broker().await
     } else {
-        free_tcp_port()
-    };
-    let backup_port = free_tcp_port();
-    let backup = tcp_broker(backup_port).await;
-    let primary = if quic_primary {
-        quic_only_broker(primary_port).await
-    } else {
-        tcp_broker(primary_port).await
+        tcp_broker().await
     };
     let mut config = BridgeConfig::new("storm", format!("127.0.0.1:{primary_port}")).add_topic(
         "in/#",

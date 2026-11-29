@@ -14,30 +14,24 @@ fn certs() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test_certs")
 }
 
-async fn quic_broker(addr: SocketAddr) -> BrokerShutdownHandle {
+async fn quic_broker() -> (BrokerShutdownHandle, SocketAddr) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let config = BrokerConfig::default()
         .with_bind_address(([127, 0, 0, 1], 0))
         .with_storage(StorageConfig::new().with_persistence(false))
         .with_quic(
             QuicConfig::new(certs().join("server.pem"), certs().join("server.key"))
-                .with_bind_address(addr),
+                .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap()),
         );
     let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let addr = broker.quic_local_addr().unwrap();
     let mut ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
     tokio::spawn(async move {
         let _ = broker.run().await;
     });
     ready.wait_for(|&is_ready| is_ready).await.unwrap();
-    shutdown
-}
-
-fn free_udp_addr() -> SocketAddr {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    (shutdown, addr)
 }
 
 fn spawn_run(
@@ -48,8 +42,7 @@ fn spawn_run(
 }
 
 async fn quic_bridge_connects(protocol: BridgeProtocol, insecure: Option<bool>) -> bool {
-    let addr = free_udp_addr();
-    let broker = quic_broker(addr).await;
+    let (broker, addr) = quic_broker().await;
     let mut config = BridgeConfig::new("quic-verify", addr.to_string()).add_topic(
         "in/#",
         BridgeDirection::In,

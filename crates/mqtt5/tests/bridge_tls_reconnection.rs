@@ -1,4 +1,7 @@
 #![cfg(feature = "broker")]
+
+mod bind_retry;
+
 use mqtt5::broker::bridge::{BridgeConfig, BridgeConnection, BridgeDirection, ConnectedBroker};
 use mqtt5::broker::config::TlsConfig as BrokerTlsConfig;
 use mqtt5::broker::router::MessageRouter;
@@ -18,6 +21,7 @@ fn certs() -> PathBuf {
 }
 
 struct Remote {
+    port: u16,
     plain: SocketAddr,
     task: JoinHandle<()>,
     shutdown: BrokerShutdownHandle,
@@ -47,7 +51,22 @@ async fn start_remote(port: u16, tls: bool) -> Remote {
             .with_bind_addresses(vec![tested, "127.0.0.1:0".parse().unwrap()])
             .with_storage(storage)
     };
-    let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let config = &config;
+    let (mut broker, tested) = bind_retry::until_bound(|| async move {
+        let broker = MqttBroker::with_config(config.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let bound = if tls {
+            broker.tls_local_addr()
+        } else {
+            broker.local_addr()
+        };
+        match bound {
+            Some(addr) if port == 0 || addr.port() == port => Ok((broker, addr)),
+            other => Err(format!("{tested} not bound, got {other:?}")),
+        }
+    })
+    .await;
     let plain = if tls {
         broker.local_addr().unwrap()
     } else {
@@ -62,13 +81,14 @@ async fn start_remote(port: u16, tls: bool) -> Remote {
         ready.changed().await.unwrap();
     }
     Remote {
+        port: tested.port(),
         plain,
         task,
         shutdown,
     }
 }
 
-fn free_port() -> u16 {
+fn unused_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -97,7 +117,7 @@ fn run_bridge(config: BridgeConfig) -> (Arc<BridgeConnection>, JoinHandle<()>) {
     let running = Arc::clone(&bridge);
     let task = tokio::spawn(async move {
         let result = running.run().await;
-        eprintln!("bridge run() returned {result:?}");
+        tracing::info!("bridge run() returned {result:?}");
     });
     (bridge, task)
 }
@@ -129,7 +149,7 @@ async fn collect(client: &MqttClient, filter: &str) -> Arc<Mutex<Vec<String>>> {
 async fn report(label: &str, bridge: &BridgeConnection) -> mqtt5::broker::bridge::BridgeStats {
     let stats = bridge.get_stats().await;
     let broker = *bridge.current_broker().read().await;
-    eprintln!(
+    tracing::info!(
         "{label}: connected={} current_broker_stat={:?} recorded={broker:?} received={} sent={} attempts={} last_error={:?}",
         stats.connected,
         stats.current_broker,
@@ -142,7 +162,7 @@ async fn report(label: &str, bridge: &BridgeConnection) -> mqtt5::broker::bridge
 }
 
 async fn starts_while_remote_is_down(name: &str, tls: bool) {
-    let port = free_port();
+    let port = unused_port();
     let (bridge, task) = run_bridge(bridge_config(name, port, tls));
     tokio::time::sleep(Duration::from_millis(5500)).await;
     let remote = start_remote(port, tls).await;
@@ -176,7 +196,7 @@ async fn start_with_remote_down_plain() {
 }
 
 async fn run_out_of_attempts(name: &str, tls: bool) {
-    let port = free_port();
+    let port = unused_port();
     let mut config = bridge_config(name, port, tls);
     config.connection_retries = 1;
     config.first_retry_delay = Duration::from_millis(200);
@@ -205,8 +225,8 @@ async fn max_attempts_tls() {
 }
 
 async fn outage_with_a_message_pending(name: &str, tls: bool) {
-    let port = free_port();
-    let remote = start_remote(port, tls).await;
+    let remote = start_remote(0, tls).await;
+    let port = remote.port;
     let (bridge, task) = run_bridge(bridge_config(name, port, tls));
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(bridge.get_stats().await.connected, "first connect");
@@ -231,7 +251,7 @@ async fn outage_with_a_message_pending(name: &str, tls: bool) {
     let stats = report(name, &bridge).await;
     let recorded = *bridge.current_broker().read().await;
     let delivered = seen.lock().unwrap().clone();
-    eprintln!("{name}: delivered to remote {delivered:?}");
+    tracing::info!("{name}: delivered to remote {delivered:?}");
     let _ = bridge.stop().await;
     task.abort();
     remote.stop().await;
@@ -251,11 +271,10 @@ async fn outage_pending_tls() {
 }
 
 async fn failover_to_backup(name: &str, tls: bool) {
-    let primary_port = free_port();
-    let backup_port = free_port();
-    let primary = start_remote(primary_port, tls).await;
-    let backup = start_remote(backup_port, tls).await;
-    let mut config = bridge_config(name, primary_port, tls);
+    let primary = start_remote(0, tls).await;
+    let backup = start_remote(0, tls).await;
+    let backup_port = backup.port;
+    let mut config = bridge_config(name, primary.port, tls);
     config.enable_failback = false;
     config.backup_brokers = vec![format!("127.0.0.1:{backup_port}")];
     let (bridge, task) = run_bridge(config);
@@ -315,9 +334,8 @@ async fn counting_proxy(to: u16) -> (u16, Arc<AtomicUsize>, Arc<tokio::sync::Not
 }
 
 async fn short_cut(name: &str, tls: bool) {
-    let port = free_port();
-    let remote = start_remote(port, tls).await;
-    let (proxy, count, cut) = counting_proxy(port).await;
+    let remote = start_remote(0, tls).await;
+    let (proxy, count, cut) = counting_proxy(remote.port).await;
     let publisher = plain_client(remote.plain, &format!("{name}-pub")).await;
     let (bridge, task) = run_bridge(bridge_config(name, proxy, tls));
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -334,7 +352,7 @@ async fn short_cut(name: &str, tls: bool) {
     let stats = report(name, &bridge).await;
     let recorded = *bridge.current_broker().read().await;
     let connections = count.load(Ordering::SeqCst);
-    eprintln!("{name}: connections through proxy {connections}");
+    tracing::info!("{name}: connections through proxy {connections}");
     let _ = bridge.stop().await;
     task.abort();
     remote.stop().await;
@@ -350,13 +368,12 @@ async fn short_cut_tls() {
 }
 
 async fn stop_while_remote_is_down(name: &str, tls: bool) {
-    let port = free_port();
+    let port = unused_port();
     let (bridge, task) = run_bridge(bridge_config(name, port, tls));
     tokio::time::sleep(Duration::from_millis(5500)).await;
     bridge.stop().await.unwrap();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .unwrap();
+    let listener =
+        bind_retry::until_bound(|| tokio::net::TcpListener::bind(("127.0.0.1", port))).await;
     let accepted = tokio::time::timeout(Duration::from_secs(8), listener.accept()).await;
     task.abort();
     assert!(accepted.is_err(), "the stopped bridge's client came back");
@@ -368,8 +385,8 @@ async fn stop_while_down_tls() {
 }
 
 async fn both_down_then_both_up(name: &str, tls: bool) {
-    let primary_port = free_port();
-    let backup_port = free_port();
+    let primary_port = unused_port();
+    let backup_port = unused_port();
     let mut config = bridge_config(name, primary_port, tls);
     config.backup_brokers = vec![format!("127.0.0.1:{backup_port}")];
     let (bridge, task) = run_bridge(config);
@@ -404,9 +421,8 @@ async fn silent_server(port: u16, tls: bool) -> Arc<AtomicUsize> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use tokio::io::AsyncReadExt;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .unwrap();
+    let listener =
+        bind_retry::until_bound(|| tokio::net::TcpListener::bind(("127.0.0.1", port))).await;
     let acceptor = tls.then(|| {
         let chain: Vec<CertificateDer<'static>> =
             CertificateDer::pem_file_iter(certs().join("server.pem"))
@@ -448,7 +464,7 @@ async fn silent_server(port: u16, tls: bool) -> Arc<AtomicUsize> {
 }
 
 async fn stop_while_a_connect_waits_for_connack(name: &str, tls: bool) {
-    let port = free_port();
+    let port = unused_port();
     let (bridge, task) = run_bridge(bridge_config(name, port, tls));
     tokio::time::sleep(Duration::from_millis(5500)).await;
     let connects = silent_server(port, tls).await;
@@ -460,7 +476,7 @@ async fn stop_while_a_connect_waits_for_connack(name: &str, tls: bool) {
     let started = std::time::Instant::now();
     bridge.stop().await.unwrap();
     let took = started.elapsed();
-    eprintln!(
+    tracing::info!(
         "{name}: CONNECT reached the server after {reached_after:?} ({} times), stop took {took:?}",
         connects.load(Ordering::SeqCst)
     );

@@ -4,6 +4,8 @@
     feature = "transport-quic"
 ))]
 
+mod bind_retry;
+
 use mqtt5::broker::auth_mechanisms::{JwksCache, JwksEndpointConfig};
 use mqtt5::broker::config::{
     BrokerConfig, QuicConfig, StorageBackend, StorageConfig, TlsConfig as BrokerTlsConfig,
@@ -102,13 +104,28 @@ async fn run(mut broker: MqttBroker) -> tokio::task::JoinHandle<()> {
     handle
 }
 
-async fn free_port() -> u16 {
+async fn unused_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap()
         .local_addr()
         .unwrap()
         .port()
+}
+
+async fn wss_broker(pki: &Pki) -> (MqttBroker, u16) {
+    bind_retry::until_bound(|| async move {
+        let port = unused_port().await;
+        let config = base().with_tls(pki.broker_tls()).with_websocket_tls(
+            BrokerWebSocketConfig::new()
+                .with_bind_addresses(vec![format!("127.0.0.1:{port}").parse().unwrap()])
+                .with_path("/mqtt".to_string()),
+        );
+        MqttBroker::with_config(config)
+            .await
+            .map(|broker| (broker, port))
+    })
+    .await
 }
 
 #[tokio::test]
@@ -135,13 +152,8 @@ async fn mutual_tls_works_without_a_process_level_provider() {
 async fn mutual_tls_websocket_works_without_a_process_level_provider() {
     assert_no_process_provider();
     let pki = Pki::generate();
-    let port = free_port().await;
-    let config = base().with_tls(pki.broker_tls()).with_websocket_tls(
-        BrokerWebSocketConfig::new()
-            .with_bind_addresses(vec![format!("127.0.0.1:{port}").parse().unwrap()])
-            .with_path("/mqtt".to_string()),
-    );
-    let handle = run(MqttBroker::with_config(config).await.unwrap()).await;
+    let (broker, port) = wss_broker(&pki).await;
+    let handle = run(broker).await;
     let client = pki.client("provider-wss").await;
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
@@ -157,13 +169,8 @@ async fn mutual_tls_websocket_works_without_a_process_level_provider() {
 async fn websocket_without_a_tls_config_returns_an_error_without_a_process_level_provider() {
     assert_no_process_provider();
     let pki = Pki::generate();
-    let port = free_port().await;
-    let config = base().with_tls(pki.broker_tls()).with_websocket_tls(
-        BrokerWebSocketConfig::new()
-            .with_bind_addresses(vec![format!("127.0.0.1:{port}").parse().unwrap()])
-            .with_path("/mqtt".to_string()),
-    );
-    let handle = run(MqttBroker::with_config(config).await.unwrap()).await;
+    let (broker, port) = wss_broker(&pki).await;
+    let handle = run(broker).await;
     let client = MqttClient::with_options(
         ConnectOptions::new("provider-wss-native").with_automatic_reconnect(false),
     );
