@@ -1089,12 +1089,16 @@ impl MqttBroker {
                                     let ws_cfg = ws_cfg.clone();
                                     let state = state.clone();
                                     let connection = state.connections.clone();
+                                    let mut shutdown_rx = state.shutdown_tx.subscribe();
                                     tokio::spawn(async move {
-                                        let handshake = tokio::time::timeout(
-                                            HANDSHAKE_TIMEOUT,
-                                            accept_websocket_connection(tcp_stream, &ws_cfg, addr),
-                                        )
-                                        .await;
+                                        let handshake = tokio::select! {
+                                            biased;
+                                            _ = shutdown_rx.recv() => return,
+                                            handshake = tokio::time::timeout(
+                                                HANDSHAKE_TIMEOUT,
+                                                accept_websocket_connection(tcp_stream, &ws_cfg, addr),
+                                            ) => handshake,
+                                        };
                                         let ws_stream = match handshake {
                                             Ok(Ok(ws_stream)) => ws_stream,
                                             Ok(Err(e)) => {
@@ -1115,7 +1119,7 @@ impl MqttBroker {
                                             state.storage.clone(),
                                             Arc::clone(&state.stats),
                                             Arc::clone(&state.resource_monitor),
-                                            state.shutdown_tx.subscribe(),
+                                            shutdown_rx,
                                         );
                                         let outcome = handler.run().await;
                                         drop(connection);
@@ -1182,6 +1186,7 @@ impl MqttBroker {
                                     let cfg_clone = ws_cfg.clone();
                                     let state_clone = state.clone();
                                     let connection = state.connections.clone();
+                                    let mut shutdown_rx = state.shutdown_tx.subscribe();
 
                                     tokio::spawn(async move {
                                         let cfg = state_clone.snapshot_config();
@@ -1193,8 +1198,12 @@ impl MqttBroker {
                                             accept_websocket_connection(tls_stream, &cfg_clone, addr)
                                                 .await
                                                 .map_err(|e| format!("WebSocket TLS handshake failed: {e}"))
-                                        })
-                                        .await;
+                                        });
+                                        let handshake = tokio::select! {
+                                            biased;
+                                            _ = shutdown_rx.recv() => return,
+                                            handshake = handshake => handshake,
+                                        };
                                         match handshake {
                                             Ok(Ok(ws_stream)) => {
                                                 let handler = ClientHandler::new(
@@ -1206,7 +1215,7 @@ impl MqttBroker {
                                                     state_clone.storage,
                                                     state_clone.stats,
                                                     state_clone.resource_monitor,
-                                                    state_clone.shutdown_tx.subscribe(),
+                                                    shutdown_rx,
                                                 );
                                                 let outcome = handler.run().await;
                                                 drop(connection);
@@ -1273,12 +1282,16 @@ impl MqttBroker {
                                     let acceptor = Arc::clone(&acceptor);
                                     let state = state.clone();
                                     let connection = state.connections.clone();
+                                    let mut shutdown_rx = state.shutdown_tx.subscribe();
                                     tokio::spawn(async move {
-                                        let handshake = tokio::time::timeout(
-                                            HANDSHAKE_TIMEOUT,
-                                            accept_tls_connection(&acceptor, tcp_stream, addr),
-                                        )
-                                        .await;
+                                        let handshake = tokio::select! {
+                                            biased;
+                                            _ = shutdown_rx.recv() => return,
+                                            handshake = tokio::time::timeout(
+                                                HANDSHAKE_TIMEOUT,
+                                                accept_tls_connection(&acceptor, tcp_stream, addr),
+                                            ) => handshake,
+                                        };
                                         let tls_stream = match handshake {
                                             Ok(Ok(tls_stream)) => tls_stream,
                                             Ok(Err(e)) => {
@@ -1299,7 +1312,7 @@ impl MqttBroker {
                                             state.storage.clone(),
                                             Arc::clone(&state.stats),
                                             Arc::clone(&state.resource_monitor),
-                                            state.shutdown_tx.subscribe(),
+                                            shutdown_rx,
                                         );
                                         let outcome = handler.run().await;
                                         drop(connection);
@@ -1414,13 +1427,17 @@ impl MqttBroker {
         tcp_stream: TcpStream,
         addr: std::net::SocketAddr,
         state: AcceptLoopState,
+        mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     ) {
         let connection = state.connections.clone();
-        let handshake = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            accept_tls_connection(&acceptor, tcp_stream, addr),
-        )
-        .await;
+        let handshake = tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => return,
+            handshake = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                accept_tls_connection(&acceptor, tcp_stream, addr),
+            ) => handshake,
+        };
         let tls_stream = match handshake {
             Ok(Ok(tls_stream)) => tls_stream,
             Ok(Err(e)) => {
@@ -1441,7 +1458,7 @@ impl MqttBroker {
             state.storage.clone(),
             Arc::clone(&state.stats),
             Arc::clone(&state.resource_monitor),
-            state.shutdown_tx.subscribe(),
+            shutdown_rx,
         )
         .with_skip_bridge_forwarding(true);
         let outcome = handler.run().await;
@@ -1495,6 +1512,7 @@ impl MqttBroker {
                                             tcp_stream,
                                             addr,
                                             state.clone(),
+                                            state.shutdown_tx.subscribe(),
                                         ));
                                     } else {
                                         let transport = BrokerTransport::tcp(tcp_stream);

@@ -110,3 +110,69 @@ async fn a_cluster_tls_handshake_that_never_arrives_is_closed() {
         "the cluster TLS listener kept a connection that never sent its TLS handshake: {closed:?}"
     );
 }
+
+#[tokio::test]
+async fn websocket_handshakes_pending_at_shutdown_do_not_open_sessions() {
+    use mqtt5::broker::config::{BrokerConfig, StorageConfig, WebSocketConfig};
+    use mqtt5::broker::MqttBroker;
+    use std::net::SocketAddr;
+    use tokio::io::AsyncWriteExt;
+
+    let config = BrokerConfig::default()
+        .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().expect("bind address"))
+        .with_storage(StorageConfig::new().with_persistence(false))
+        .with_websocket(
+            WebSocketConfig::new()
+                .with_bind_addresses(vec!["127.0.0.1:0".parse().expect("bind address")])
+                .with_path("/mqtt".to_string()),
+        );
+    let mut broker = MqttBroker::with_config(config)
+        .await
+        .expect("broker starts");
+    let ws = broker.ws_local_addr().expect("WebSocket listener bound");
+    let shutdown = broker.shutdown_handle();
+    let mut ready = broker.ready_receiver();
+    let broker_task = tokio::spawn(async move { broker.run().await });
+    ready.wait_for(|&up| up).await.expect("broker ready");
+
+    let mut pending = [
+        TcpStream::connect(ws).await.expect("first connects"),
+        TcpStream::connect(ws).await.expect("second connects"),
+    ];
+    for stream in &mut pending {
+        stream
+            .write_all(b"GET /mqtt HTTP/1.1\r\n")
+            .await
+            .expect("half a request line");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let asked = std::time::Instant::now();
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let headers = "Host: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n";
+    let mut upgraded = 0;
+    for stream in &mut pending {
+        if stream.write_all(headers.as_bytes()).await.is_err() {
+            continue;
+        }
+        let mut reply = [0u8; 512];
+        if let Ok(Ok(read)) =
+            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut reply)).await
+        {
+            if reply[..read].starts_with(b"HTTP/1.1 101") {
+                upgraded += 1;
+            }
+        }
+    }
+    let stopped = tokio::time::timeout(Duration::from_secs(10), broker_task).await;
+    assert_eq!(
+        upgraded, 0,
+        "{upgraded} WebSocket upgrades completed after shutdown"
+    );
+    assert!(stopped.is_ok(), "run() did not return after shutdown");
+    assert!(
+        asked.elapsed() < Duration::from_secs(4),
+        "run() waited {:?} for handshakes pending at shutdown",
+        asked.elapsed()
+    );
+}
