@@ -377,6 +377,25 @@ async fn handle_auth_packet(auth: AuthPacket, ctx: &PacketReaderContext) -> Resu
         }
         ReasonCode::Success => {
             server_auth_method(&auth, ctx.auth_method.as_deref())?;
+            if let (Some(method), Some(handler)) =
+                (ctx.auth_method.as_deref(), ctx.auth_handler.as_ref())
+            {
+                match handler
+                    .complete_authentication(method, auth.authentication_data())
+                    .await?
+                {
+                    AuthResponse::Abort(reason) => {
+                        tracing::warn!("CLIENT: Re-auth not completed by server: {}", reason);
+                        return Err(MqttError::AuthenticationFailed);
+                    }
+                    AuthResponse::Continue(_) => {
+                        return Err(MqttError::ProtocolError(
+                            "auth handler asked to continue after AUTH success".to_string(),
+                        ));
+                    }
+                    AuthResponse::Success => {}
+                }
+            }
             tracing::info!("CLIENT: Re-authentication completed successfully");
         }
         other => {
