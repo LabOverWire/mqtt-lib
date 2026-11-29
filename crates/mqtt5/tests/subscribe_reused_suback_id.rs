@@ -32,9 +32,12 @@ async fn serve(
                 Some(Packet::Connect(_)) => Some(Packet::ConnAck(ConnAckPacket::new(false, ReasonCode::Success))),
                 Some(Packet::Publish(publish)) => publish.packet_id.map(|id| Packet::PubAck(PubAckPacket::new(id))),
                 Some(Packet::Subscribe(subscribe)) => {
-                    let _ = subscribes.send((subscribe.packet_id, subscribe.filters[0].filter.clone()));
+                    if subscribes.send((subscribe.packet_id, subscribe.filters[0].filter.clone())).is_err() {
+                        return;
+                    }
                     None
                 }
+                Some(Packet::PingReq) => Some(Packet::PingResp),
                 Some(_) => None,
                 None => return,
             },
