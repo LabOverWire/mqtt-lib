@@ -26,23 +26,30 @@ pub fn find_workspace_root() -> PathBuf {
 
 #[allow(dead_code)]
 pub fn get_cli_binary_path() -> PathBuf {
-    let binary = format!("mqttv5{}", std::env::consts::EXE_SUFFIX);
-    std::env::current_exe()
-        .ok()
-        .and_then(|test_binary| {
-            test_binary
-                .ancestors()
-                .skip(3)
-                .take(2)
-                .map(|target_dir| target_dir.join("release").join(&binary))
-                .find(|candidate| candidate.exists())
-        })
-        .unwrap_or_else(|| {
-            find_workspace_root()
-                .join("target")
-                .join("release")
-                .join(&binary)
-        })
+    static BUILT: std::sync::Once = std::sync::Once::new();
+    let target_dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .parent()
+        .expect("CARGO_TARGET_TMPDIR is inside the target dir")
+        .to_path_buf();
+    let binary = target_dir
+        .join("release")
+        .join(format!("mqttv5{}", std::env::consts::EXE_SUFFIX));
+    BUILT.call_once(|| {
+        if !binary.exists() {
+            let output = std::process::Command::new("cargo")
+                .current_dir(find_workspace_root())
+                .args(["build", "--release", "-p", "mqttv5-cli", "--target-dir"])
+                .arg(&target_dir)
+                .output()
+                .expect("run cargo build for the CLI");
+            assert!(
+                output.status.success(),
+                "Failed to build CLI: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    });
+    binary
 }
 
 #[allow(dead_code)]

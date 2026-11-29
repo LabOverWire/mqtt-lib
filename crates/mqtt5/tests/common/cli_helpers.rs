@@ -5,7 +5,7 @@ use std::io::Write;
 use std::process::{Command, Output, Stdio};
 use tokio::time::timeout;
 
-use super::{find_workspace_root, get_cli_binary_path};
+use super::get_cli_binary_path;
 
 #[derive(Debug, Clone)]
 pub struct CliResult {
@@ -39,20 +39,6 @@ impl CliResult {
 pub fn ensure_cli_built() {
     static READY: std::sync::Once = std::sync::Once::new();
     READY.call_once(|| {
-        if !get_cli_binary_path().exists() {
-            let workspace_root = find_workspace_root();
-            let output = Command::new("cargo")
-                .current_dir(&workspace_root)
-                .args(["build", "--release", "-p", "mqttv5-cli"])
-                .output()
-                .expect("Failed to build CLI");
-
-            assert!(
-                output.status.success(),
-                "Failed to build CLI: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
         let warm_up = Command::new(get_cli_binary_path())
             .arg("--version")
             .output()
