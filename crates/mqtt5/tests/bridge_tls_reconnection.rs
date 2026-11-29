@@ -109,8 +109,13 @@ fn bridge_config(name: &str, port: u16, tls: bool) -> BridgeConfig {
     config
 }
 
+fn show_test_logs() {
+    tracing_subscriber::fmt().with_test_writer().try_init().ok();
+}
+
 fn run_bridge(config: BridgeConfig) -> (Arc<BridgeConnection>, JoinHandle<()>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    show_test_logs();
     let bridge =
         Arc::new(BridgeConnection::new(config, Arc::new(MessageRouter::new())).expect("config"));
     bridge.start();

@@ -1,6 +1,4 @@
 #![cfg(feature = "broker")]
-#[cfg(feature = "transport-websocket")]
-mod bind_retry;
 mod common;
 
 use common::{MessageCollector, TestBroker};
@@ -422,24 +420,13 @@ async fn wss_broker(backend: Option<String>) -> (u16, tokio::task::JoinHandle<()
             .with_require_client_cert(false)
             .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap()),
     );
-    let config = &config;
-    let (mut broker, port) = bind_retry::until_bound(|| async move {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let config = config.clone().with_websocket_tls(
-            WebSocketConfig::new()
-                .with_bind_addresses(vec![format!("127.0.0.1:{port}").parse().unwrap()])
-                .with_path("/mqtt".to_string()),
-        );
-        MqttBroker::with_config(config)
-            .await
-            .map(|broker| (broker, port))
-    })
-    .await;
+    let config = config.with_websocket_tls(
+        WebSocketConfig::new()
+            .with_bind_addresses(vec!["127.0.0.1:0".parse().unwrap()])
+            .with_path("/mqtt".to_string()),
+    );
+    let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let port = broker.ws_tls_local_addr().unwrap().port();
     let handle = tokio::spawn(async move {
         let _ = broker.run().await;
     });

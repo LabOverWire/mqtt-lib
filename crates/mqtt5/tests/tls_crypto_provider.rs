@@ -4,8 +4,6 @@
     feature = "transport-quic"
 ))]
 
-mod bind_retry;
-
 use mqtt5::broker::auth_mechanisms::{JwksCache, JwksEndpointConfig};
 use mqtt5::broker::config::{
     BrokerConfig, QuicConfig, StorageBackend, StorageConfig, TlsConfig as BrokerTlsConfig,
@@ -104,28 +102,15 @@ async fn run(mut broker: MqttBroker) -> tokio::task::JoinHandle<()> {
     handle
 }
 
-async fn unused_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 async fn wss_broker(pki: &Pki) -> (MqttBroker, u16) {
-    bind_retry::until_bound(|| async move {
-        let port = unused_port().await;
-        let config = base().with_tls(pki.broker_tls()).with_websocket_tls(
-            BrokerWebSocketConfig::new()
-                .with_bind_addresses(vec![format!("127.0.0.1:{port}").parse().unwrap()])
-                .with_path("/mqtt".to_string()),
-        );
-        MqttBroker::with_config(config)
-            .await
-            .map(|broker| (broker, port))
-    })
-    .await
+    let config = base().with_tls(pki.broker_tls()).with_websocket_tls(
+        BrokerWebSocketConfig::new()
+            .with_bind_addresses(vec!["127.0.0.1:0".parse().unwrap()])
+            .with_path("/mqtt".to_string()),
+    );
+    let broker = MqttBroker::with_config(config).await.unwrap();
+    let port = broker.ws_tls_local_addr().unwrap().port();
+    (broker, port)
 }
 
 #[tokio::test]

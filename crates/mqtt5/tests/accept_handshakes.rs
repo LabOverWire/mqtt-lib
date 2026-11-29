@@ -1,6 +1,5 @@
 #![cfg(all(feature = "broker", feature = "transport-websocket"))]
 
-mod bind_retry;
 mod common;
 
 use common::TestBroker;
@@ -83,23 +82,18 @@ async fn a_cluster_tls_handshake_that_never_arrives_is_closed() {
 
     let _ = rustls::crypto::ring::default_provider().install_default();
     let root = common::find_workspace_root();
-    let root = &root;
-    let (mut broker, cluster_addr) = bind_retry::until_bound(|| async move {
-        let cluster_addr: SocketAddr = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("free port");
-        let config = BrokerConfig::default()
-            .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().expect("bind address"))
-            .with_storage(StorageConfig::new().with_persistence(false))
-            .with_cluster_listener(ClusterListenerConfig::new(vec![cluster_addr]).with_tls(
-                root.join("test_certs/server.pem"),
-                root.join("test_certs/server.key"),
-            ));
-        MqttBroker::with_config(config)
-            .await
-            .map(|broker| (broker, cluster_addr))
-    })
-    .await;
+    let any_port: SocketAddr = "127.0.0.1:0".parse().expect("bind address");
+    let config = BrokerConfig::default()
+        .with_bind_address(any_port)
+        .with_storage(StorageConfig::new().with_persistence(false))
+        .with_cluster_listener(ClusterListenerConfig::new(vec![any_port]).with_tls(
+            root.join("test_certs/server.pem"),
+            root.join("test_certs/server.key"),
+        ));
+    let mut broker = MqttBroker::with_config(config)
+        .await
+        .expect("broker starts");
+    let cluster_addr = broker.cluster_local_addr().expect("cluster listener bound");
     let mut ready = broker.ready_receiver();
     let broker_task = tokio::spawn(async move { broker.run().await });
     ready.wait_for(|&up| up).await.expect("broker ready");

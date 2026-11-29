@@ -34,8 +34,17 @@ async fn tls_broker(port: u16) -> (BrokerShutdownHandle, SocketAddr) {
             BrokerTlsConfig::new(certs().join("server.pem"), certs().join("server.key"))
                 .with_bind_address(tls_addr),
         );
-    let mut broker = bind_retry::until_bound(|| MqttBroker::with_config(config.clone())).await;
-    let addr = broker.tls_local_addr().unwrap();
+    let config = &config;
+    let (mut broker, addr) = bind_retry::until_bound(|| async move {
+        let broker = MqttBroker::with_config(config.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        match broker.tls_local_addr() {
+            Some(addr) if port == 0 || addr.port() == port => Ok((broker, addr)),
+            other => Err(format!("TLS port {port} not bound, got {other:?}")),
+        }
+    })
+    .await;
     let mut ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
     tokio::spawn(async move {

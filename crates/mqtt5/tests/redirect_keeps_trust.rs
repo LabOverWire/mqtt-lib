@@ -1,7 +1,5 @@
 #![cfg(all(feature = "broker", feature = "transport-websocket"))]
 
-mod bind_retry;
-
 use mqtt5::broker::config::{
     BrokerConfig, LoadBalancerConfig, StorageBackend, StorageConfig, TlsConfig as BrokerTlsConfig,
     WebSocketConfig as BrokerWebSocketConfig,
@@ -13,7 +11,6 @@ use mqtt5::{ConnectOptions, MqttClient};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::net::TcpListener;
 
 fn certs() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_certs")
@@ -85,15 +82,6 @@ fn signed_by_another_ca(names: &[&str]) -> OtherCa {
     }
 }
 
-async fn unused_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 async fn wss_broker(
     tls: BrokerTlsConfig,
     balances_to: Option<String>,
@@ -102,19 +90,13 @@ async fn wss_broker(
     if let Some(reference) = balances_to {
         config = config.with_load_balancer(LoadBalancerConfig::new(vec![reference]));
     }
-    let config = &config;
-    let (broker, port) = bind_retry::until_bound(|| async move {
-        let port = unused_port().await;
-        let config = config.clone().with_websocket_tls(
-            BrokerWebSocketConfig::new()
-                .with_bind_addresses(vec![format!("127.0.0.1:{port}").parse().unwrap()])
-                .with_path("/mqtt".to_string()),
-        );
-        MqttBroker::with_config(config)
-            .await
-            .map(|broker| (broker, port))
-    })
-    .await;
+    let config = config.with_websocket_tls(
+        BrokerWebSocketConfig::new()
+            .with_bind_addresses(vec!["127.0.0.1:0".parse().unwrap()])
+            .with_path("/mqtt".to_string()),
+    );
+    let broker = MqttBroker::with_config(config).await.unwrap();
+    let port = broker.ws_tls_local_addr().unwrap().port();
     (port, run(broker).await)
 }
 

@@ -2074,6 +2074,17 @@ impl MqttBroker {
         self.ws_listeners.first()?.local_addr().ok()
     }
 
+    #[cfg(feature = "transport-websocket")]
+    #[must_use]
+    pub fn ws_tls_local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.ws_tls_listeners.first()?.local_addr().ok()
+    }
+
+    #[must_use]
+    pub fn cluster_local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.cluster_listeners.first()?.local_addr().ok()
+    }
+
     /// Returns the address the first QUIC endpoint is bound to, if any.
     ///
     /// Useful when the endpoint was bound to port 0 and the assigned port must be discovered.
