@@ -857,23 +857,14 @@ impl DirectClientInner {
 
         match auth.reason_code {
             ReasonCode::ContinueAuthentication => {
-                let method = self.auth_method.clone().ok_or_else(|| {
-                    MqttError::ProtocolError(
-                        "AUTH received but CONNECT carried no Authentication Method".to_string(),
-                    )
-                })?;
-                let Some(auth_method) = auth.authentication_method() else {
-                    return Err(MqttError::ProtocolError(
-                        "AUTH 0x18 without an Authentication Method".to_string(),
-                    ));
-                };
+                let method = reader::server_auth_method(&auth, self.auth_method.as_deref())?;
                 let handler = self
                     .auth_handler
                     .as_ref()
                     .ok_or(MqttError::AuthenticationFailed)?;
                 let auth_data = auth.authentication_data();
 
-                let response = handler.handle_challenge(auth_method, auth_data).await?;
+                let response = handler.handle_challenge(&method, auth_data).await?;
 
                 match response {
                     AuthResponse::Continue(data) => {
@@ -900,6 +891,7 @@ impl DirectClientInner {
                 ));
             }
             ReasonCode::Success => {
+                reader::server_auth_method(&auth, self.auth_method.as_deref())?;
                 tracing::debug!("CLIENT: AUTH success, waiting for CONNACK");
             }
             _ => {
