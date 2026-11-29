@@ -30,7 +30,7 @@ async fn silent_socket(address: &str) -> TcpStream {
 
 async fn connects_within(client: &MqttClient, address: &str) -> bool {
     let connected = tokio::time::timeout(Duration::from_secs(5), client.connect(address)).await;
-    let ok = matches!(connected, Ok(Ok(_)));
+    let ok = matches!(connected, Ok(Ok(())));
     if ok {
         client.disconnect().await.expect("client disconnects");
     }
