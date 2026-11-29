@@ -1,6 +1,8 @@
 #![cfg(feature = "broker")]
 
-use mqtt5::broker::auth::{AuthProvider, AuthRateLimiter, AuthResult, RateLimitedAuthProvider};
+use mqtt5::broker::auth::{
+    AuthProvider, AuthRateLimiter, AuthResult, Identity, RateLimitedAuthProvider,
+};
 use mqtt5::error::{MqttError, Result};
 use mqtt5::packet::connect::ConnectPacket;
 use mqtt5::protocol::v5::reason_codes::ReasonCode;
@@ -62,8 +64,7 @@ impl AuthProvider for SlowProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
@@ -71,8 +72,7 @@ impl AuthProvider for SlowProvider {
 
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })

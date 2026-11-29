@@ -51,7 +51,7 @@ impl WasmClientHandler {
 
             let authorized = self
                 .auth_provider
-                .authorize_subscribe(&client_id, self.user_id.as_deref(), &filter.filter)
+                .authorize_subscribe(self.identity(&client_id), &filter.filter)
                 .await;
 
             if !authorized {

@@ -1,3 +1,4 @@
+use crate::broker::auth::Identity;
 use crate::error::Result;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -242,30 +243,18 @@ impl AuthProvider for RateLimitedAuthProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let client_id = client_id.to_string();
-        Box::pin(async move {
-            self.inner
-                .authorize_publish(&client_id, user_id, topic)
-                .await
-        })
+        Box::pin(async move { self.inner.authorize_publish(identity, topic).await })
     }
 
     fn authorize_subscribe<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let client_id = client_id.to_string();
-        Box::pin(async move {
-            self.inner
-                .authorize_subscribe(&client_id, user_id, topic_filter)
-                .await
-        })
+        Box::pin(async move { self.inner.authorize_subscribe(identity, topic_filter).await })
     }
 
     fn checks_delivery(&self) -> bool {
@@ -274,11 +263,10 @@ impl AuthProvider for RateLimitedAuthProvider {
 
     fn authorize_delivery<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        self.inner.authorize_delivery(client_id, user_id, topic)
+        self.inner.authorize_delivery(identity, topic)
     }
 
     fn supports_enhanced_auth(&self) -> bool {

@@ -1,3 +1,4 @@
+use crate::broker::auth::Identity;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -40,32 +41,24 @@ impl CompositeAuthProvider {
     }
 
     /// Whether `provider` withholds a message on `topic` from the client.
-    async fn withholds(
-        provider: &dyn AuthProvider,
-        client_id: &str,
-        user_id: Option<&str>,
-        topic: &str,
-    ) -> bool {
-        provider.checks_delivery() && !provider.authorize_delivery(client_id, user_id, topic).await
+    async fn withholds(provider: &dyn AuthProvider, identity: Identity<'_>, topic: &str) -> bool {
+        provider.checks_delivery() && !provider.authorize_delivery(identity, topic).await
     }
 
     /// `Or` mode's delivery: a message no provider withholds is delivered; one that a provider
     /// withholds is delivered only if a provider that doesn't withhold it grants reading its
     /// topic, as it would a subscription to it, so that a provider with no rule for the topic
     /// doesn't outvote the other's deny.
-    async fn either_delivers(&self, client_id: &str, user_id: Option<&str>, topic: &str) -> bool {
+    async fn either_delivers(&self, identity: Identity<'_>, topic: &str) -> bool {
         let primary = self.primary.as_ref();
         let fallback = self.fallback.as_ref();
-        let primary_withholds = Self::withholds(primary, client_id, user_id, topic).await;
-        let fallback_withholds = Self::withholds(fallback, client_id, user_id, topic).await;
+        let primary_withholds = Self::withholds(primary, identity, topic).await;
+        let fallback_withholds = Self::withholds(fallback, identity, topic).await;
         if !primary_withholds && !fallback_withholds {
             return true;
         }
-        (!primary_withholds && primary.authorize_subscribe(client_id, user_id, topic).await)
-            || (!fallback_withholds
-                && fallback
-                    .authorize_subscribe(client_id, user_id, topic)
-                    .await)
+        (!primary_withholds && primary.authorize_subscribe(identity, topic).await)
+            || (!fallback_withholds && fallback.authorize_subscribe(identity, topic).await)
     }
 }
 
@@ -89,32 +82,19 @@ impl AuthProvider for CompositeAuthProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let client_id = client_id.to_string();
         let mode = self.authorization_mode;
         Box::pin(async move {
-            let primary = self
-                .primary
-                .authorize_publish(&client_id, user_id, topic)
-                .await;
+            let primary = self.primary.authorize_publish(identity, topic).await;
             match mode {
                 AuthorizationMode::PrimaryOnly => primary,
                 AuthorizationMode::Or => {
-                    primary
-                        || self
-                            .fallback
-                            .authorize_publish(&client_id, user_id, topic)
-                            .await
+                    primary || self.fallback.authorize_publish(identity, topic).await
                 }
                 AuthorizationMode::And => {
-                    primary
-                        && self
-                            .fallback
-                            .authorize_publish(&client_id, user_id, topic)
-                            .await
+                    primary && self.fallback.authorize_publish(identity, topic).await
                 }
             }
         })
@@ -122,16 +102,14 @@ impl AuthProvider for CompositeAuthProvider {
 
     fn authorize_subscribe<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let client_id = client_id.to_string();
         let mode = self.authorization_mode;
         Box::pin(async move {
             let primary = self
                 .primary
-                .authorize_subscribe(&client_id, user_id, topic_filter)
+                .authorize_subscribe(identity, topic_filter)
                 .await;
             match mode {
                 AuthorizationMode::PrimaryOnly => primary,
@@ -139,14 +117,14 @@ impl AuthProvider for CompositeAuthProvider {
                     primary
                         || self
                             .fallback
-                            .authorize_subscribe(&client_id, user_id, topic_filter)
+                            .authorize_subscribe(identity, topic_filter)
                             .await
                 }
                 AuthorizationMode::And => {
                     primary
                         && self
                             .fallback
-                            .authorize_subscribe(&client_id, user_id, topic_filter)
+                            .authorize_subscribe(identity, topic_filter)
                             .await
                 }
             }
@@ -164,24 +142,19 @@ impl AuthProvider for CompositeAuthProvider {
 
     fn authorize_delivery<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let client_id = client_id.to_string();
         let mode = self.authorization_mode;
         Box::pin(async move {
             match mode {
                 AuthorizationMode::PrimaryOnly => {
-                    self.primary
-                        .authorize_delivery(&client_id, user_id, topic)
-                        .await
+                    self.primary.authorize_delivery(identity, topic).await
                 }
-                AuthorizationMode::Or => self.either_delivers(&client_id, user_id, topic).await,
+                AuthorizationMode::Or => self.either_delivers(identity, topic).await,
                 AuthorizationMode::And => {
-                    !Self::withholds(self.primary.as_ref(), &client_id, user_id, topic).await
-                        && !Self::withholds(self.fallback.as_ref(), &client_id, user_id, topic)
-                            .await
+                    !Self::withholds(self.primary.as_ref(), identity, topic).await
+                        && !Self::withholds(self.fallback.as_ref(), identity, topic).await
                 }
             }
         })
@@ -241,8 +214,7 @@ mod tests {
 
         fn authorize_publish<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
+            _identity: Identity<'a>,
             _topic: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async { false })
@@ -250,8 +222,7 @@ mod tests {
 
         fn authorize_subscribe<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
+            _identity: Identity<'a>,
             _topic_filter: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async { false })
@@ -271,8 +242,7 @@ mod tests {
 
         fn authorize_publish<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
+            _identity: Identity<'a>,
             _topic: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async { false })
@@ -280,8 +250,7 @@ mod tests {
 
         fn authorize_subscribe<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
+            _identity: Identity<'a>,
             _topic_filter: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async { false })
@@ -337,7 +306,7 @@ mod tests {
         .with_authorization_mode(AuthorizationMode::Or);
 
         let result = composite
-            .authorize_publish("client", Some("user"), "topic")
+            .authorize_publish(Identity::new("client", Some("user")), "topic")
             .await;
         assert!(result);
     }
@@ -351,7 +320,7 @@ mod tests {
         .with_authorization_mode(AuthorizationMode::Or);
 
         let result = composite
-            .authorize_subscribe("client", Some("user"), "topic/#")
+            .authorize_subscribe(Identity::new("client", Some("user")), "topic/#")
             .await;
         assert!(result);
     }
@@ -364,7 +333,7 @@ mod tests {
         );
 
         let result = composite
-            .authorize_publish("client", Some("user"), "topic")
+            .authorize_publish(Identity::new("client", Some("user")), "topic")
             .await;
         assert!(!result);
     }
@@ -377,7 +346,7 @@ mod tests {
         );
 
         let result = composite
-            .authorize_subscribe("client", Some("user"), "topic/#")
+            .authorize_subscribe(Identity::new("client", Some("user")), "topic/#")
             .await;
         assert!(!result);
     }
@@ -391,7 +360,7 @@ mod tests {
         .with_authorization_mode(AuthorizationMode::And);
         assert!(
             both_allow
-                .authorize_publish("client", Some("user"), "topic")
+                .authorize_publish(Identity::new("client", Some("user")), "topic")
                 .await
         );
 
@@ -402,7 +371,7 @@ mod tests {
         .with_authorization_mode(AuthorizationMode::And);
         assert!(
             !primary_rejects
-                .authorize_publish("client", Some("user"), "topic")
+                .authorize_publish(Identity::new("client", Some("user")), "topic")
                 .await
         );
     }
@@ -416,7 +385,7 @@ mod tests {
         .with_authorization_mode(AuthorizationMode::And);
         assert!(
             both_allow
-                .authorize_subscribe("client", Some("user"), "topic/#")
+                .authorize_subscribe(Identity::new("client", Some("user")), "topic/#")
                 .await
         );
 
@@ -427,7 +396,7 @@ mod tests {
         .with_authorization_mode(AuthorizationMode::And);
         assert!(
             !fallback_rejects
-                .authorize_subscribe("client", Some("user"), "topic/#")
+                .authorize_subscribe(Identity::new("client", Some("user")), "topic/#")
                 .await
         );
     }
