@@ -1,6 +1,7 @@
 use super::jwks::{JwkKey, JwksCache, JwksEndpointConfig};
 use super::jwt::{JwtClaims, JwtHeader, JwtVerifier, JwtVerifierKey};
-use crate::broker::acl::{AclManager, FederatedRoleEntry};
+use crate::broker::acl::AclManager;
+use crate::broker::auth::Identity;
 use crate::broker::auth::{AuthProvider, AuthResult, EnhancedAuthResult};
 use crate::broker::config::{
     ClaimPattern, FederatedAuthMode, JwtIssuerConfig, JwtKeySource, JwtRoleMapping,
@@ -376,8 +377,7 @@ impl AuthProvider for FederatedJwtAuthProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        _client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
@@ -385,14 +385,15 @@ impl AuthProvider for FederatedJwtAuthProvider {
                 return true;
             };
             let acl_guard = acl.read().await;
-            acl_guard.check_publish(user_id, topic).await
+            acl_guard
+                .check_publish(identity.user_id, identity.roles, topic)
+                .await
         })
     }
 
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
@@ -400,7 +401,9 @@ impl AuthProvider for FederatedJwtAuthProvider {
                 return true;
             };
             let acl_guard = acl.read().await;
-            acl_guard.check_subscribe(user_id, topic_filter).await
+            acl_guard
+                .check_subscribe(identity.user_id, identity.roles, topic_filter)
+                .await
         })
     }
 
@@ -410,8 +413,7 @@ impl AuthProvider for FederatedJwtAuthProvider {
 
     fn authorize_delivery<'a>(
         &'a self,
-        _client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
@@ -419,7 +421,9 @@ impl AuthProvider for FederatedJwtAuthProvider {
                 return true;
             };
             let acl_guard = acl.read().await;
-            acl_guard.check_delivery(user_id, topic).await
+            acl_guard
+                .check_delivery(identity.user_id, identity.roles, topic)
+                .await
         })
     }
 
@@ -457,7 +461,6 @@ impl AuthProvider for FederatedJwtAuthProvider {
                 Ok((claims, issuer)) => {
                     let config = self.get_issuer_config(&issuer);
                     let issuer_prefix = config.and_then(|c| c.issuer_prefix.as_deref());
-                    let session_scoped = config.is_none_or(|c| c.session_scoped_roles);
                     let auth_mode = config.map_or(FederatedAuthMode::default(), |c| c.auth_mode);
 
                     let user_id =
@@ -475,17 +478,6 @@ impl AuthProvider for FederatedJwtAuthProvider {
 
                     let roles = self.extract_roles_for_mode(&claims, &issuer);
 
-                    if let Some(ref acl) = self.acl_manager {
-                        let acl_guard = acl.read().await;
-                        let entry = FederatedRoleEntry {
-                            roles: roles.clone(),
-                            issuer: issuer.clone(),
-                            mode: auth_mode,
-                            session_bound: session_scoped,
-                        };
-                        acl_guard.set_federated_roles(&user_id, entry).await;
-                    }
-
                     debug!(
                         user_id = %user_id,
                         issuer = %issuer,
@@ -493,7 +485,9 @@ impl AuthProvider for FederatedJwtAuthProvider {
                         roles = ?roles,
                         "JWT authentication successful"
                     );
-                    Ok(EnhancedAuthResult::success_with_user(method, user_id))
+                    let mut result = EnhancedAuthResult::success_with_user(method, user_id);
+                    result.roles = Some(roles);
+                    Ok(result)
                 }
                 Err(e) => {
                     warn!(error = %e, "JWT authentication failed");

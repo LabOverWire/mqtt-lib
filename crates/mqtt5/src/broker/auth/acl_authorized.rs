@@ -1,4 +1,4 @@
-use super::{AuthProvider, AuthResult, EnhancedAuthResult};
+use super::{AuthProvider, AuthResult, EnhancedAuthResult, Identity};
 use crate::broker::acl::AclManager;
 use crate::error::Result;
 use crate::packet::connect::ConnectPacket;
@@ -34,22 +34,24 @@ impl AuthProvider for AclAuthorizedProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        _client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        Box::pin(async move { self.acl_manager.check_publish(user_id, topic).await })
+        Box::pin(async move {
+            self.acl_manager
+                .check_publish(identity.user_id, identity.roles, topic)
+                .await
+        })
     }
 
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             self.acl_manager
-                .check_subscribe(user_id, topic_filter)
+                .check_subscribe(identity.user_id, identity.roles, topic_filter)
                 .await
         })
     }
@@ -60,11 +62,14 @@ impl AuthProvider for AclAuthorizedProvider {
 
     fn authorize_delivery<'a>(
         &'a self,
-        _client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        Box::pin(async move { self.acl_manager.check_delivery(user_id, topic).await })
+        Box::pin(async move {
+            self.acl_manager
+                .check_delivery(identity.user_id, identity.roles, topic)
+                .await
+        })
     }
 
     fn supports_enhanced_auth(&self) -> bool {

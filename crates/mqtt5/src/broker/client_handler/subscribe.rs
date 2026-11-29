@@ -1,3 +1,4 @@
+use crate::broker::auth::Identity;
 use crate::broker::events::{
     ClientSubscribeEvent, ClientUnsubscribeEvent, SubAckReasonCode, SubscriptionInfo,
 };
@@ -231,7 +232,10 @@ impl ClientHandler {
 
         let authorized = self
             .auth_provider
-            .authorize_subscribe(client_id, self.user_id.as_deref(), &filter.filter)
+            .authorize_subscribe(
+                Identity::new(client_id, self.user_id.as_deref()).with_roles(&self.roles),
+                &filter.filter,
+            )
             .await;
 
         if !authorized {

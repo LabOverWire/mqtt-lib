@@ -3,7 +3,6 @@
 use crate::error::{MqttError, Result};
 use crate::validation::topic_matches_filter;
 use std::borrow::Cow;
-use std::collections::HashSet;
 
 /// Whether `name` can't stand for a topic level: it holds a wildcard or a level separator, or
 /// it starts with `$`, which would make a pattern starting with `%u` name `$SYS` and the other
@@ -184,31 +183,5 @@ impl Role {
         let len_before = self.rules.len();
         self.rules.retain(|r| r.topic_pattern != topic_pattern);
         self.rules.len() < len_before
-    }
-}
-
-/// Entry for federated (JWT-derived) roles with metadata
-#[derive(Debug, Clone)]
-pub struct FederatedRoleEntry {
-    pub roles: HashSet<String>,
-    pub issuer: String,
-    pub mode: crate::broker::config::FederatedAuthMode,
-    pub session_bound: bool,
-}
-
-impl FederatedRoleEntry {
-    #[must_use]
-    pub fn new(
-        roles: HashSet<String>,
-        issuer: String,
-        mode: crate::broker::config::FederatedAuthMode,
-        session_bound: bool,
-    ) -> Self {
-        Self {
-            roles,
-            issuer,
-            mode,
-            session_bound,
-        }
     }
 }

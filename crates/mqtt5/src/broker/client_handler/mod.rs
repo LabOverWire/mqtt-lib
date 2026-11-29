@@ -124,6 +124,8 @@ pub struct ClientHandler {
     pub(super) shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     pub(super) client_id: Option<String>,
     pub(super) user_id: Option<String>,
+    /// The roles this connection's credentials gave it.
+    pub(super) roles: Vec<String>,
     pub(super) keep_alive: Duration,
     pub(super) last_packet_time: Instant,
     pub(super) qos1_rx: mpsc::Receiver<RoutableMessage>,
@@ -244,6 +246,7 @@ impl ClientHandler {
             shutdown_rx,
             client_id: None,
             user_id: None,
+            roles: Vec::new(),
             keep_alive: Duration::from_secs(60),
             last_packet_time: Instant::now(),
             qos1_rx,

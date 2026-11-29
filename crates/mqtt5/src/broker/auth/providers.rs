@@ -1,6 +1,7 @@
 //! Built-in authentication provider implementations
 
 use crate::broker::acl::AclManager;
+use crate::broker::auth::Identity;
 use crate::error::{MqttError, Result};
 use crate::packet::connect::ConnectPacket;
 use crate::protocol::v5::reason_codes::ReasonCode;
@@ -37,8 +38,7 @@ impl AuthProvider for AllowAllAuthProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move { true })
@@ -46,8 +46,7 @@ impl AuthProvider for AllowAllAuthProvider {
 
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move { true })
@@ -305,8 +304,7 @@ impl AuthProvider for PasswordAuthProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move { true })
@@ -314,8 +312,7 @@ impl AuthProvider for PasswordAuthProvider {
 
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move { true })
@@ -430,17 +427,18 @@ impl AuthProvider for ComprehensiveAuthProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let client_id = client_id.to_string();
         Box::pin(async move {
             debug!(
                 "Checking publish authorization for client={}, user={:?}, topic={}",
-                client_id, user_id, topic
+                identity.client_id, identity.user_id, topic
             );
-            let allowed = self.acl_manager.check_publish(user_id, topic).await;
+            let allowed = self
+                .acl_manager
+                .check_publish(identity.user_id, identity.roles, topic)
+                .await;
             debug!("Authorization result: {}", allowed);
             allowed
         })
@@ -448,13 +446,12 @@ impl AuthProvider for ComprehensiveAuthProvider {
 
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             self.acl_manager
-                .check_subscribe(user_id, topic_filter)
+                .check_subscribe(identity.user_id, identity.roles, topic_filter)
                 .await
         })
     }
@@ -465,11 +462,14 @@ impl AuthProvider for ComprehensiveAuthProvider {
 
     fn authorize_delivery<'a>(
         &'a self,
-        _client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        Box::pin(async move { self.acl_manager.check_delivery(user_id, topic).await })
+        Box::pin(async move {
+            self.acl_manager
+                .check_delivery(identity.user_id, identity.roles, topic)
+                .await
+        })
     }
 }
 
@@ -663,8 +663,7 @@ impl AuthProvider for CertificateAuthProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move { true })
@@ -672,8 +671,7 @@ impl AuthProvider for CertificateAuthProvider {
 
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move { true })

@@ -166,7 +166,7 @@ mqttv5 0.29.0 stores sessions in a new format (storage version 2). On its first 
 | `--jwt-role-merge-mode <MODE>` | Role merge mode: `merge` or `replace` (deprecated, use `--jwt-auth-mode`) | `merge` |
 | `--jwt-auth-mode <MODE>` | Federated auth mode: `identity-only`, `claim-binding`, `trusted-roles` | None |
 | `--jwt-trusted-role-claim <PATH>` | Trusted role claim paths, can be specified multiple times | None |
-| `--jwt-session-scoped-roles` | Has no effect: JWT roles are kept until the user's next authentication replaces them | None |
+| `--jwt-session-scoped-roles` | Has no effect: each connection has the JWT roles of its own token | None |
 | `--jwt-issuer-prefix <PREFIX>` | Custom issuer prefix for user ID namespacing | None |
 | `--jwt-config-file <FILE>` | Federated JWT config file (JSON) for multi-issuer setup | None |
 

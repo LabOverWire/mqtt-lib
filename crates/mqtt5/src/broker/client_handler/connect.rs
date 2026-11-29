@@ -1,4 +1,5 @@
 use crate::broker::auth::EnhancedAuthStatus;
+use crate::broker::auth::Identity;
 use crate::broker::router::DeliveryLanes;
 use crate::broker::storage::{ClientSession, DynamicStorage, StorageBackend};
 use crate::error::{MqttError, Result};
@@ -296,6 +297,7 @@ impl ClientHandler {
                     EnhancedAuthStatus::Success => {
                         self.auth_state = AuthState::Completed;
                         self.user_id = result.user_id;
+                        self.roles = result.roles.map(Vec::from_iter).unwrap_or_default();
                         self.connack_auth_data = result.auth_data;
                     }
                     EnhancedAuthStatus::Continue => {
@@ -359,6 +361,7 @@ impl ClientHandler {
             }
 
             self.user_id = auth_result.user_id;
+            self.roles = Vec::new();
         }
 
         Ok(AuthOutcome::Authenticated(Box::new(connect)))
@@ -650,8 +653,8 @@ impl ClientHandler {
             let authorized = self
                 .auth_provider
                 .authorize_subscribe(
-                    &session.client_id,
-                    self.user_id.as_deref(),
+                    Identity::new(&session.client_id, self.user_id.as_deref())
+                        .with_roles(&self.roles),
                     &key.topic_filter,
                 )
                 .await;

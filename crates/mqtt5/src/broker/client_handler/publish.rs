@@ -1,3 +1,4 @@
+use crate::broker::auth::Identity;
 use crate::broker::events::{ClientPublishEvent, MessageDeliveredEvent, PublishAction};
 use crate::broker::storage::{
     InflightDirection, InflightMessage, InflightPhase, QueueHandle, StorageBackend,
@@ -76,7 +77,10 @@ impl ClientHandler {
 
         let authorized = self
             .auth_provider
-            .authorize_publish(&client_id, self.user_id.as_deref(), &publish.topic_name)
+            .authorize_publish(
+                Identity::new(&client_id, self.user_id.as_deref()).with_roles(&self.roles),
+                &publish.topic_name,
+            )
             .await;
 
         if !authorized {
@@ -608,8 +612,11 @@ impl ClientHandler {
         }
         self.auth_provider
             .authorize_delivery(
-                self.client_id.as_deref().unwrap_or_default(),
-                self.user_id.as_deref(),
+                Identity::new(
+                    self.client_id.as_deref().unwrap_or_default(),
+                    self.user_id.as_deref(),
+                )
+                .with_roles(&self.roles),
                 &publish.topic_name,
             )
             .await
