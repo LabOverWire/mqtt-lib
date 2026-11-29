@@ -25,6 +25,35 @@ use std::pin::Pin;
 
 use super::config::RoleMergeMode;
 
+/// The connection an authorization check is about.
+///
+/// `roles` are the roles its credentials gave it, such as those of a federated JWT. They
+/// belong to this connection alone: another connection of the same user has its own.
+#[derive(Debug, Clone, Copy)]
+pub struct Identity<'a> {
+    pub client_id: &'a str,
+    pub user_id: Option<&'a str>,
+    pub roles: &'a [String],
+}
+
+impl<'a> Identity<'a> {
+    /// A connection whose credentials gave it no roles.
+    #[must_use]
+    pub fn new(client_id: &'a str, user_id: Option<&'a str>) -> Self {
+        Self {
+            client_id,
+            user_id,
+            roles: &[],
+        }
+    }
+
+    #[must_use]
+    pub fn with_roles(mut self, roles: &'a [String]) -> Self {
+        self.roles = roles;
+        self
+    }
+}
+
 /// Authentication result from an auth provider
 #[derive(Debug, Clone)]
 pub struct AuthResult {
@@ -226,15 +255,13 @@ pub trait AuthProvider: Send + Sync {
 
     fn authorize_publish<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 
     fn authorize_subscribe<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 
@@ -249,8 +276,7 @@ pub trait AuthProvider: Send + Sync {
     /// A provider that wraps another must forward this and `checks_delivery`.
     fn authorize_delivery<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
@@ -314,10 +340,14 @@ mod tests {
         assert!(result.authenticated);
         assert_eq!(result.reason_code, ReasonCode::Success);
 
-        let can_publish = provider.authorize_publish("test", None, "test/topic").await;
+        let can_publish = provider
+            .authorize_publish(Identity::new("test", None), "test/topic")
+            .await;
         assert!(can_publish);
 
-        let can_subscribe = provider.authorize_subscribe("test", None, "test/+").await;
+        let can_subscribe = provider
+            .authorize_subscribe(Identity::new("test", None), "test/+")
+            .await;
         assert!(can_subscribe);
     }
 
@@ -519,16 +549,19 @@ mod tests {
 
         assert!(
             !auth
-                .authorize_publish("alice-client", Some("alice"), "sensors/temp")
+                .authorize_publish(Identity::new("alice-client", Some("alice")), "sensors/temp")
                 .await
         );
         assert!(
-            auth.authorize_subscribe("alice-client", Some("alice"), "sensors/temp")
+            auth.authorize_subscribe(Identity::new("alice-client", Some("alice")), "sensors/temp")
                 .await
         );
         assert!(
-            auth.authorize_publish("alice-client", Some("alice"), "public/announcements")
-                .await
+            auth.authorize_publish(
+                Identity::new("alice-client", Some("alice")),
+                "public/announcements"
+            )
+            .await
         );
 
         connect.username = Some("bob".to_string());
@@ -539,16 +572,16 @@ mod tests {
         assert_eq!(result.user_id, Some("bob".to_string()));
 
         assert!(
-            auth.authorize_publish("bob-client", Some("bob"), "actuators/fan")
+            auth.authorize_publish(Identity::new("bob-client", Some("bob")), "actuators/fan")
                 .await
         );
         assert!(
             !auth
-                .authorize_subscribe("bob-client", Some("bob"), "actuators/fan")
+                .authorize_subscribe(Identity::new("bob-client", Some("bob")), "actuators/fan")
                 .await
         );
         assert!(
-            auth.authorize_publish("bob-client", Some("bob"), "public/messages")
+            auth.authorize_publish(Identity::new("bob-client", Some("bob")), "public/messages")
                 .await
         );
 
@@ -586,11 +619,11 @@ mod tests {
         assert!(result.authenticated);
 
         assert!(
-            auth.authorize_publish("alice-client", Some("alice"), "any/topic")
+            auth.authorize_publish(Identity::new("alice-client", Some("alice")), "any/topic")
                 .await
         );
         assert!(
-            auth.authorize_subscribe("alice-client", Some("alice"), "any/topic")
+            auth.authorize_subscribe(Identity::new("alice-client", Some("alice")), "any/topic")
                 .await
         );
 
@@ -840,8 +873,7 @@ mod tests {
 
         fn authorize_publish<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
+            _identity: Identity<'a>,
             _topic: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async move { true })
@@ -849,8 +881,7 @@ mod tests {
 
         fn authorize_subscribe<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
+            _identity: Identity<'a>,
             _topic_filter: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async move { true })

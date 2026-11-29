@@ -99,7 +99,7 @@ async fn run(server_final: ServerFinal) -> mqtt5::Result<()> {
     client
         .set_auth_handler(ScramSha256AuthHandler::new("alice", "secret"))
         .await;
-    let result = client.connect(&format!("mqtt://{addr}")).await.map(|_| ());
+    let result = client.connect(&format!("mqtt://{addr}")).await;
     server.abort();
     result
 }

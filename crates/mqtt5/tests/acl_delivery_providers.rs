@@ -2,6 +2,7 @@
 
 use base64::prelude::*;
 use mqtt5::broker::acl::{AclManager, AclRule, Permission};
+use mqtt5::broker::auth::Identity;
 use mqtt5::broker::auth::{
     AuthProvider, AuthResult, AuthorizationMode, CompositeAuthProvider, ComprehensiveAuthProvider,
     EnhancedAuthResult, PasswordAuthProvider,
@@ -350,16 +351,14 @@ impl AuthProvider for NarrowCustom {
     }
     fn authorize_publish<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { false })
     }
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { false })
@@ -376,7 +375,7 @@ async fn composite_or_applies_the_primary_deny_when_the_fallback_refuses_the_top
             .with_authorization_mode(AuthorizationMode::Or),
     );
     let refused_directly = !composite
-        .authorize_subscribe("c", None, "data/secret/x")
+        .authorize_subscribe(Identity::new("c", None), "data/secret/x")
         .await;
     assert!(refused_directly, "control");
     let (addr, router) = start(composite).await;
@@ -414,16 +413,14 @@ impl AuthProvider for Renaming {
     }
     fn authorize_publish<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
     }
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })

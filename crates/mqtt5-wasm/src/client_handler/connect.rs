@@ -121,6 +121,7 @@ impl WasmClientHandler {
 
         self.client_id = Some(connect.client_id.clone());
         self.user_id = auth_result.user_id;
+        self.set_roles(Vec::new());
         self.keep_alive = mqtt5::time::Duration::from_secs(u64::from(connect.keep_alive));
         self.auth_state = AuthState::Completed;
 
@@ -318,11 +319,7 @@ impl WasmClientHandler {
         for key in session.subscriptions.keys() {
             let authorized = self
                 .auth_provider
-                .authorize_subscribe(
-                    &session.client_id,
-                    self.user_id.as_deref(),
-                    &key.topic_filter,
-                )
+                .authorize_subscribe(self.identity(&session.client_id), &key.topic_filter)
                 .await;
             if !authorized {
                 unauthorized.push(key.clone());
@@ -346,6 +343,7 @@ impl WasmClientHandler {
             EnhancedAuthStatus::Success => {
                 self.auth_state = AuthState::Completed;
                 self.user_id.clone_from(&result.user_id);
+                self.set_roles(result.roles.clone().map(Vec::from_iter).unwrap_or_default());
 
                 if let Some(pending) = self.pending_connect.take() {
                     self.validate_will_capabilities(&pending.connect, writer)?;

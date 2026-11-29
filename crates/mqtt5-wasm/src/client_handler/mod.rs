@@ -12,6 +12,7 @@ use bytes::BytesMut;
 use events::{fire_event, set_prop};
 use forwarder::Forwarder;
 use mqtt5::broker::auth::AuthProvider;
+use mqtt5::broker::auth::Identity;
 use mqtt5::broker::config::BrokerConfig;
 use mqtt5::broker::resource_monitor::ResourceMonitor;
 use mqtt5::broker::router::MessageRouter;
@@ -67,6 +68,9 @@ pub struct WasmClientHandler {
     handler_id: u32,
     pub(super) client_id: Option<String>,
     pub(super) user_id: Option<String>,
+    /// The roles this connection's credentials gave it.
+    pub(super) roles: Vec<String>,
+    delivery_roles: Rc<RefCell<Vec<String>>>,
     pub(super) protocol_version: u8,
     pub(super) config: Arc<RwLock<BrokerConfig>>,
     pub(super) router: Arc<MessageRouter>,
@@ -110,6 +114,7 @@ static HANDLER_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 pub(super) struct DeliveryCheck {
     auth_provider: Arc<dyn AuthProvider>,
     client_id: String,
+    roles: Rc<RefCell<Vec<String>>>,
     session: Rc<RefCell<Option<ClientSession>>>,
 }
 
@@ -175,8 +180,12 @@ impl DeliveryCheck {
             .borrow()
             .as_ref()
             .and_then(|session| session.user_id.clone());
+        let roles = self.roles.borrow().clone();
         self.auth_provider
-            .authorize_delivery(&self.client_id, user_id.as_deref(), &publish.topic_name)
+            .authorize_delivery(
+                Identity::new(&self.client_id, user_id.as_deref()).with_roles(&roles),
+                &publish.topic_name,
+            )
             .await
     }
 }
@@ -243,6 +252,8 @@ impl WasmClientHandler {
             handler_id,
             client_id: None,
             user_id: None,
+            roles: Vec::new(),
+            delivery_roles: Rc::new(RefCell::new(Vec::new())),
             protocol_version: 5,
             config,
             router,
@@ -358,10 +369,21 @@ impl WasmClientHandler {
         });
     }
 
+    /// The connection's identity for `client_id`, with its user and roles.
+    pub(super) fn identity<'a>(&'a self, client_id: &'a str) -> Identity<'a> {
+        Identity::new(client_id, self.user_id.as_deref()).with_roles(&self.roles)
+    }
+
+    pub(super) fn set_roles(&mut self, roles: Vec<String>) {
+        self.delivery_roles.borrow_mut().clone_from(&roles);
+        self.roles = roles;
+    }
+
     pub(super) fn delivery_check(&self) -> DeliveryCheck {
         DeliveryCheck {
             auth_provider: Arc::clone(&self.auth_provider),
             client_id: self.client_id.clone().unwrap_or_default(),
+            roles: Rc::clone(&self.delivery_roles),
             session: Rc::clone(&self.session),
         }
     }
