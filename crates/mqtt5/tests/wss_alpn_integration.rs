@@ -116,10 +116,13 @@ async fn test_wss_rejects_mqtt_only_alpn() {
         .unwrap();
     let server_name = ServerName::try_from("localhost").unwrap();
 
-    let result = connector.connect(server_name, tcp).await;
+    let refusal = connector
+        .connect(server_name, tcp)
+        .await
+        .expect_err("WSS port should reject mqtt-only ALPN (no overlap with http/1.1)");
     assert!(
-        result.is_err(),
-        "WSS port should reject mqtt-only ALPN (no overlap with http/1.1)"
+        refusal.to_string().contains("NoApplicationProtocol"),
+        "WSS port should refuse mqtt-only ALPN for having no protocol in common, not for another reason: {refusal}"
     );
 }
 
