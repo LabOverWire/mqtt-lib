@@ -37,7 +37,9 @@ async fn start(auth: Arc<dyn AuthProvider>) -> (SocketAddr, Arc<MessageRouter>) 
     let addr = broker.local_addr().unwrap();
     let router = broker.router();
     tokio::spawn(async move {
-        let _ = broker.run().await;
+        if let Err(e) = broker.run().await {
+            tracing::warn!(error = %e, "test broker stopped");
+        }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     (addr, router)
@@ -342,7 +344,7 @@ async fn a_federated_users_roles_stay_after_its_last_connection_ends() {
     let provider = FederatedJwtAuthProvider::new(vec![issuer])
         .unwrap()
         .with_acl_manager(Arc::clone(&acl));
-    let (addr, _router) = start(Arc::new(provider)).await;
+    let addr = start(Arc::new(provider)).await.0;
     let client = MqttClient::new("reauth-roles");
     client.set_auth_handler(Token(token(&key))).await;
     client
@@ -383,7 +385,7 @@ async fn a_role_still_authorizes_subscribes_after_another_connection_of_the_user
     let provider = FederatedJwtAuthProvider::new(vec![issuer])
         .unwrap()
         .with_acl_manager(Arc::new(RwLock::new(acl)));
-    let (addr, _router) = start(Arc::new(provider)).await;
+    let addr = start(Arc::new(provider)).await.0;
     let url = format!("mqtt://{addr}");
 
     let staying = MqttClient::new("device-c");
