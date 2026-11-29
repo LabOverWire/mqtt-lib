@@ -866,6 +866,7 @@ mod tests {
     use super::{WasmBroker, WasmBrokerConfig};
     use crate::client_handler::WasmClientHandler;
     use bytes::BytesMut;
+    use mqtt5::broker::auth::Identity;
     use mqtt5::broker::auth::{AuthProvider, AuthResult, EnhancedAuthResult};
     use mqtt5::broker::storage::StorageBackend;
     use mqtt5_protocol::error::Result;
@@ -1689,8 +1690,7 @@ mod tests {
 
         fn authorize_publish<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
+            _identity: Identity<'a>,
             _topic: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async move { true })
@@ -1698,8 +1698,7 @@ mod tests {
 
         fn authorize_subscribe<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
+            _identity: Identity<'a>,
             _topic_filter: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async move { true })
@@ -1872,6 +1871,113 @@ mod tests {
         assert_eq!(retained_on_a_second_subscribe(0x00).await, 1);
     }
 
+    fn retained_publish_bytes(topic: &str, qos: u8) -> Vec<u8> {
+        let topic_len = u8::try_from(topic.len()).unwrap();
+        let mut bytes = vec![0x31 | (qos << 1), 0x00, 0x00, topic_len];
+        bytes.extend_from_slice(topic.as_bytes());
+        bytes.extend_from_slice(&[0x00, 0x01, 0x00]);
+        bytes.extend_from_slice(b"kept");
+        bytes[1] = u8::try_from(bytes.len() - 2).unwrap();
+        bytes
+    }
+
+    async fn retained_by_a_client(broker: &WasmBroker, topic: &str, qos: u8) {
+        let publisher = connected(broker, connect_options("retainer", true, 0)).await;
+        publisher.send_raw(&retained_publish_bytes(topic, qos));
+        let ack = publisher.wait_for(4).await;
+        if qos == 2 {
+            assert_eq!(ack.first(), Some(&0x50), "expected PUBREC");
+            publisher.clear();
+            publisher.send_raw(&[0x62, 0x02, 0x00, 0x01]);
+            assert_eq!(
+                publisher.wait_for(4).await.first(),
+                Some(&0x70),
+                "expected PUBCOMP"
+            );
+        } else {
+            assert_eq!(ack.first(), Some(&0x40), "expected PUBACK");
+        }
+        for _ in 0..100 {
+            if !broker.router.get_retained_messages(topic).await.is_empty() {
+                return;
+            }
+            sleep(10).await;
+        }
+        panic!("the retained message was not stored");
+    }
+
+    async fn first_frames_after_subscribing(
+        client: &Client,
+        topic: &str,
+        qos: u8,
+    ) -> Vec<(u8, Vec<u8>)> {
+        client.send_raw(&subscribe_bytes_at(topic, qos));
+        for _ in 0..300 {
+            if frames(&client.received()).len() >= 2 {
+                break;
+            }
+            sleep(10).await;
+        }
+        frames(&client.received())
+    }
+
+    async fn retained_delivery_after_the_suback(qos: u8) {
+        let topic = format!("kept/suback/{qos}");
+        let broker = broker();
+        retained_by_a_client(&broker, &topic, qos).await;
+        let client = connected(&broker, connect_options("retained-suback", true, 0)).await;
+        let frames = first_frames_after_subscribing(&client, &topic, qos).await;
+        let first_bytes: Vec<u8> = frames.iter().map(|(first_byte, _)| *first_byte).collect();
+        assert_eq!(first_bytes, [0x90, 0x31 | (qos << 1)]);
+        assert_eq!(frames[0].1, [0x00, 0x01, 0x00, qos]);
+        assert_ne!(publish_packet_id(&frames[1].1), [0, 0]);
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_subscribe_matching_a_retained_qos_1_message_gets_its_suback() {
+        retained_delivery_after_the_suback(1).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_subscribe_matching_a_retained_qos_2_message_gets_its_suback() {
+        retained_delivery_after_the_suback(2).await;
+    }
+
+    async fn live_deliveries_after_a_retained_qos_1(acknowledge: bool) -> usize {
+        let broker = broker();
+        retained_by_a_client(&broker, "kept/ack", 1).await;
+        let client = connected(
+            &broker,
+            connect_options("retained-ack", true, 0).with_receive_maximum(1),
+        )
+        .await;
+        let frames = first_frames_after_subscribing(&client, "kept/ack", 1).await;
+        let first_bytes: Vec<u8> = frames.iter().map(|(first_byte, _)| *first_byte).collect();
+        assert_eq!(first_bytes, [0x90, 0x33]);
+        client.clear();
+        if acknowledge {
+            client.send_raw(&puback(&publish_packet_id(&frames[1].1)));
+        }
+        route(&broker, "kept/ack", b"live", QoS::AtLeastOnce).await;
+        for _ in 0..100 {
+            if !publish_frames(&client.received()).is_empty() {
+                break;
+            }
+            sleep(10).await;
+        }
+        publish_frames(&client.received()).len()
+    }
+
+    #[wasm_bindgen_test]
+    async fn an_acknowledged_retained_qos_1_delivery_frees_the_receive_window() {
+        assert_eq!(live_deliveries_after_a_retained_qos_1(true).await, 1);
+    }
+
+    #[wasm_bindgen_test]
+    async fn control_an_unacknowledged_retained_qos_1_delivery_holds_the_receive_window() {
+        assert_eq!(live_deliveries_after_a_retained_qos_1(false).await, 0);
+    }
+
     async fn delivered_at_qos_1_then_resumed(acknowledge: bool) -> Vec<(u8, Vec<u8>)> {
         let broker = broker();
         let first = connected(&broker, connect_options("resend-1", true, 3600)).await;
@@ -1972,8 +2078,7 @@ mod tests {
 
         fn authorize_publish<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
+            _identity: Identity<'a>,
             _topic: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async move { true })
@@ -1981,13 +2086,12 @@ mod tests {
 
         fn authorize_subscribe<'a>(
             &'a self,
-            _client_id: &str,
-            user_id: Option<&'a str>,
+            identity: Identity<'a>,
             topic_filter: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-            Box::pin(
-                async move { user_id == Some("alice") || !topic_filter.starts_with("secret/") },
-            )
+            Box::pin(async move {
+                identity.user_id == Some("alice") || !topic_filter.starts_with("secret/")
+            })
         }
 
         fn checks_delivery(&self) -> bool {
@@ -1996,11 +2100,12 @@ mod tests {
 
         fn authorize_delivery<'a>(
             &'a self,
-            _client_id: &str,
-            user_id: Option<&'a str>,
+            identity: Identity<'a>,
             topic: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-            Box::pin(async move { user_id == Some("alice") || !topic.starts_with("open/private") })
+            Box::pin(async move {
+                identity.user_id == Some("alice") || !topic.starts_with("open/private")
+            })
         }
 
         fn supports_enhanced_auth(&self) -> bool {
@@ -2227,16 +2332,14 @@ mod tests {
         }
         fn authorize_publish<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
+            _identity: Identity<'a>,
             _topic: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async move { true })
         }
         fn authorize_subscribe<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
+            _identity: Identity<'a>,
             _topic_filter: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async move { true })
@@ -2246,8 +2349,7 @@ mod tests {
         }
         fn authorize_delivery<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
+            _identity: Identity<'a>,
             _topic: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             let gate = Arc::clone(&self.0);
@@ -3333,6 +3435,127 @@ mod tests {
             resumed_after_message_expiry("expiry3", QoS::AtLeastOnce, 60).await,
             vec![('x', true, vec![0, 1]), ('n', false, vec![0, 2])]
         );
+    }
+
+    const V311_PINGREQ: [u8; 2] = [0xC0, 0x00];
+    const V311_PINGRESP: [u8; 2] = [0xD0, 0x00];
+
+    fn refusal_publish(qos: u8, topic: &str, v5: bool) -> Vec<u8> {
+        let topic = topic.as_bytes();
+        let mut bytes = vec![0x30 | (qos << 1), 0, 0, u8::try_from(topic.len()).unwrap()];
+        bytes.extend_from_slice(topic);
+        if qos > 0 {
+            bytes.extend_from_slice(&[0, 7]);
+        }
+        if v5 {
+            bytes.push(0);
+        }
+        bytes.push(b'm');
+        bytes[1] = u8::try_from(bytes.len() - 2).unwrap();
+        bytes
+    }
+
+    async fn v311_connected(broker: &WasmBroker, client_id: &str) -> Client {
+        let client = Client::open(broker.create_client_port().unwrap());
+        client.send_raw(&v4_connect(client_id));
+        assert_eq!(client.wait_for(4).await.first(), Some(&0x20));
+        client.clear();
+        client
+    }
+
+    async fn v311_answer_then_ping(client: &Client, publish: &[u8]) -> Vec<u8> {
+        client.send_raw(publish);
+        sleep(100).await;
+        client.send_raw(&V311_PINGREQ);
+        sleep(100).await;
+        let received = client.received();
+        client.clear();
+        received
+    }
+
+    #[wasm_bindgen_test]
+    async fn an_unauthorized_qos_1_publish_ends_a_v311_connection_without_puback() {
+        let broker = broker();
+        broker
+            .add_acl_rule("*".to_string(), "no/#".to_string(), "deny".to_string())
+            .await
+            .unwrap();
+        let client = v311_connected(&broker, "v4-denied").await;
+        let accepted = v311_answer_then_ping(&client, &refusal_publish(1, "ok/x", false)).await;
+        assert_eq!(
+            accepted,
+            [0x40, 0x02, 0, 7, 0xD0, 0x00],
+            "PUBACK, then PINGRESP"
+        );
+        let received = v311_answer_then_ping(&client, &refusal_publish(1, "no/x", false)).await;
+        assert!(received.is_empty(), "v3.1.1 got {received:02x?}");
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_qos_2_publish_over_the_maximum_ends_a_v311_connection_without_pubrec() {
+        let mut config = WasmBrokerConfig::new();
+        config.set_allow_anonymous(true);
+        config.set_maximum_qos(1);
+        let broker = WasmBroker::with_config(config).unwrap();
+        let client = v311_connected(&broker, "v4-qos2").await;
+        let received = v311_answer_then_ping(&client, &refusal_publish(2, "ok/x", false)).await;
+        assert!(received.is_empty(), "v3.1.1 got {received:02x?}");
+    }
+
+    #[wasm_bindgen_test]
+    async fn an_unauthorized_qos_0_publish_keeps_a_v311_connection() {
+        let broker = broker();
+        broker
+            .add_acl_rule("*".to_string(), "no/#".to_string(), "deny".to_string())
+            .await
+            .unwrap();
+        let client = v311_connected(&broker, "v4-denied-0").await;
+        let received = v311_answer_then_ping(&client, &refusal_publish(0, "no/x", false)).await;
+        assert_eq!(received, V311_PINGRESP);
+    }
+
+    #[wasm_bindgen_test]
+    async fn an_unknown_pubrel_gets_a_v311_pubcomp() {
+        let broker = broker();
+        let client = v311_connected(&broker, "v4-pubrel").await;
+        client.send_raw(&[0x62, 0x02, 0, 7]);
+        assert_eq!(client.wait_for(4).await, [0x70, 0x02, 0, 7]);
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_v311_qos_2_resend_awaiting_pubrel_gets_pubrec_after_a_deny_rule() {
+        let broker = broker();
+        let client = v311_connected(&broker, "v4-resend").await;
+        let accepted = v311_answer_then_ping(&client, &refusal_publish(2, "ok/x", false)).await;
+        assert_eq!(
+            accepted,
+            [0x50, 0x02, 0, 7, 0xD0, 0x00],
+            "PUBREC, then PINGRESP"
+        );
+        broker
+            .add_acl_rule("*".to_string(), "ok/#".to_string(), "deny".to_string())
+            .await
+            .unwrap();
+        let mut duplicate = refusal_publish(2, "ok/x", false);
+        duplicate[0] |= 0x08;
+        let resent = v311_answer_then_ping(&client, &duplicate).await;
+        assert_eq!(
+            resent,
+            [0x50, 0x02, 0, 7, 0xD0, 0x00],
+            "PUBREC for a PUBLISH whose PUBREL is still awaited [MQTT-4.3.3-10]"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn an_unauthorized_qos_1_publish_gets_a_reason_code_on_v5() {
+        let broker = broker();
+        broker
+            .add_acl_rule("*".to_string(), "no/#".to_string(), "deny".to_string())
+            .await
+            .unwrap();
+        let client = connected(&broker, connect_options("v5-denied", true, 0)).await;
+        client.send_raw(&refusal_publish(1, "no/x", true));
+        assert_eq!(client.wait_for(6).await, [0x40, 0x04, 0, 7, 0x87, 0x00]);
     }
 
     fn decoded_publishes(bytes: &[u8]) -> Vec<mqtt5_protocol::packet::publish::PublishPacket> {

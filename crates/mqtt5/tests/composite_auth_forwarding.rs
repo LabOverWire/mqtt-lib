@@ -2,7 +2,7 @@
 
 use mqtt5::broker::auth::{
     AuthProvider, AuthRateLimiter, AuthResult, CompositeAuthProvider, EnhancedAuthResult,
-    EnhancedAuthStatus, RateLimitedAuthProvider,
+    EnhancedAuthStatus, Identity, RateLimitedAuthProvider,
 };
 use mqtt5::error::Result;
 use mqtt5::packet::connect::ConnectPacket;
@@ -24,16 +24,14 @@ impl AuthProvider for AlwaysFails {
     }
     fn authorize_publish<'a>(
         &'a self,
-        _: &str,
-        _: Option<&'a str>,
+        _: Identity<'a>,
         _: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
     }
     fn authorize_subscribe<'a>(
         &'a self,
-        _: &str,
-        _: Option<&'a str>,
+        _: Identity<'a>,
         _: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })

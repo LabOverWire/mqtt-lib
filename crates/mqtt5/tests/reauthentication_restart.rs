@@ -1,5 +1,6 @@
 #![cfg(feature = "broker")]
 
+use mqtt5::broker::auth::Identity;
 use mqtt5::broker::auth::{AuthProvider, AuthResult, EnhancedAuthResult, EnhancedAuthStatus};
 use mqtt5::broker::config::BrokerConfig;
 use mqtt5::broker::MqttBroker;
@@ -28,16 +29,14 @@ impl AuthProvider for TwoStepReauth {
     }
     fn authorize_publish<'a>(
         &'a self,
-        _c: &str,
-        _u: Option<&'a str>,
+        _identity: Identity<'a>,
         _t: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
     }
     fn authorize_subscribe<'a>(
         &'a self,
-        _c: &str,
-        _u: Option<&'a str>,
+        _identity: Identity<'a>,
         _t: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })

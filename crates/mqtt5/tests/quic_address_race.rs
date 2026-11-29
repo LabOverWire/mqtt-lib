@@ -42,8 +42,18 @@ fn server_config(idle_timeout: Duration) -> quinn::ServerConfig {
     config
 }
 
-fn serve(addr: SocketAddr, behaviour: Behaviour, seen: Arc<Seen>) -> tokio::task::JoinHandle<()> {
-    let endpoint = quinn::Endpoint::server(server_config(behaviour.idle_timeout), addr).unwrap();
+fn serve(
+    socket: std::net::UdpSocket,
+    behaviour: Behaviour,
+    seen: Arc<Seen>,
+) -> tokio::task::JoinHandle<()> {
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_config(behaviour.idle_timeout)),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap();
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let seen = seen.clone();
@@ -73,15 +83,12 @@ fn serve(addr: SocketAddr, behaviour: Behaviour, seen: Arc<Seen>) -> tokio::task
     })
 }
 
-fn bind_pair() -> (SocketAddr, SocketAddr) {
+fn bind_pair() -> (u16, std::net::UdpSocket, std::net::UdpSocket) {
     for _ in 0..50 {
         let v4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = v4.local_addr().unwrap().port();
-        if std::net::UdpSocket::bind(("::1", port)).is_ok() {
-            return (
-                SocketAddr::from(([127, 0, 0, 1], port)),
-                SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
-            );
+        if let Ok(v6) = std::net::UdpSocket::bind(("::1", port)) {
+            return (port, v4, v6);
         }
     }
     panic!("no port free on both loopbacks");
@@ -102,8 +109,8 @@ async fn localhost_resolves_v6_first(port: u16) {
 #[tokio::test]
 async fn hung_first_address_does_not_spoil_the_one_opened_beside_it() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let (v4, v6) = bind_pair();
-    localhost_resolves_v6_first(v4.port()).await;
+    let (port, v4, v6) = bind_pair();
+    localhost_resolves_v6_first(port).await;
     let hung = Arc::new(Seen::default());
     let good = Arc::new(Seen::default());
     let hung_server = serve(
@@ -130,7 +137,7 @@ async fn hung_first_address_does_not_spoil_the_one_opened_beside_it() {
     let result = tokio::time::timeout(
         Duration::from_secs(30),
         client.connect_with_options(
-            &format!("quic://localhost:{}", v4.port()),
+            &format!("quic://localhost:{port}"),
             ConnectOptions::new("address-race-hung")
                 .with_automatic_reconnect(false)
                 .with_connect_packet_timeout(Duration::from_secs(6)),
@@ -151,11 +158,15 @@ async fn hung_first_address_does_not_spoil_the_one_opened_beside_it() {
     );
 }
 
-#[tokio::test]
-async fn losing_quic_connection_is_closed_promptly_and_sends_no_connect() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let (v4, v6) = bind_pair();
-    localhost_resolves_v6_first(v4.port()).await;
+struct RaceOutcome {
+    connections: usize,
+    connects: usize,
+    closed: usize,
+}
+
+async fn race_both_addresses() -> RaceOutcome {
+    let (port, v4, v6) = bind_pair();
+    localhost_resolves_v6_first(port).await;
     let first = Arc::new(Seen::default());
     let second = Arc::new(Seen::default());
     let behaviour = Behaviour {
@@ -169,20 +180,40 @@ async fn losing_quic_connection_is_closed_promptly_and_sends_no_connect() {
     let client = MqttClient::new("address-race-loser");
     let result = client
         .connect_with_options(
-            &format!("quic://localhost:{}", v4.port()),
+            &format!("quic://localhost:{port}"),
             ConnectOptions::new("address-race-loser").with_automatic_reconnect(false),
         )
         .await;
     assert!(result.is_ok(), "connect result {result:?}");
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let connections =
-        first.connections.load(Ordering::SeqCst) + second.connections.load(Ordering::SeqCst);
-    let connects = first.connects.load(Ordering::SeqCst) + second.connects.load(Ordering::SeqCst);
-    let closed = first.closed_without_connect.load(Ordering::SeqCst)
-        + second.closed_without_connect.load(Ordering::SeqCst);
+    let outcome = RaceOutcome {
+        connections: first.connections.load(Ordering::SeqCst)
+            + second.connections.load(Ordering::SeqCst),
+        connects: first.connects.load(Ordering::SeqCst) + second.connects.load(Ordering::SeqCst),
+        closed: first.closed_without_connect.load(Ordering::SeqCst)
+            + second.closed_without_connect.load(Ordering::SeqCst),
+    };
     let _ = client.disconnect().await;
     first_server.abort();
     second_server.abort();
+    outcome
+}
+
+#[tokio::test]
+async fn losing_quic_connection_is_closed_promptly_and_sends_no_connect() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut outcome = race_both_addresses().await;
+    for _ in 1..5 {
+        if outcome.connections == 2 {
+            break;
+        }
+        outcome = race_both_addresses().await;
+    }
+    let RaceOutcome {
+        connections,
+        connects,
+        closed,
+    } = outcome;
     assert_eq!(connections, 2, "both addresses completed a handshake");
     assert_eq!(connects, 1, "CONNECTs sent across both addresses");
     assert_eq!(

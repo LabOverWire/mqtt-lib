@@ -22,21 +22,18 @@ fn options(id: &str) -> ConnectOptions {
 
 async fn tls_broker(bind: &str, redirect_to: Option<String>) -> SocketAddr {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let tls = std::net::TcpListener::bind(bind)
-        .unwrap()
-        .local_addr()
-        .unwrap();
     let mut config = BrokerConfig::default()
         .with_bind_address(([127, 0, 0, 1], 0))
         .with_storage(StorageConfig::new().with_persistence(false))
         .with_tls(
             BrokerTlsConfig::new(certs().join("server.pem"), certs().join("server.key"))
-                .with_bind_address(tls),
+                .with_bind_address(bind.parse::<SocketAddr>().unwrap()),
         );
     if let Some(reference) = redirect_to {
         config = config.with_load_balancer(LoadBalancerConfig::new(vec![reference]));
     }
     let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let tls = broker.tls_local_addr().unwrap();
     let mut ready = broker.ready_receiver();
     tokio::spawn(async move {
         let _ = broker.run().await;

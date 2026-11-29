@@ -336,9 +336,11 @@ async fn handle_check(
     let acl_manager = AclManager::from_file(file_path).await?;
 
     let allowed = if action == "read" {
-        acl_manager.check_subscribe(Some(username), topic).await
+        acl_manager
+            .check_subscribe(Some(username), &[], topic)
+            .await
     } else {
-        acl_manager.check_publish(Some(username), topic).await
+        acl_manager.check_publish(Some(username), &[], topic).await
     };
 
     if allowed {

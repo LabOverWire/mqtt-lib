@@ -4,6 +4,7 @@ use crate::packet::auth::AuthPacket;
 use crate::packet::disconnect::DisconnectPacket;
 use crate::packet::Packet;
 use crate::protocol::v5::reason_codes::ReasonCode;
+use std::collections::HashSet;
 use tracing::warn;
 
 use super::{AuthState, ClientHandler};
@@ -80,13 +81,18 @@ impl ClientHandler {
         Err(MqttError::ProtocolError(message.to_string()))
     }
 
-    async fn adopt_reauthenticated_user(&mut self, user_id: Option<String>) -> Result<()> {
+    async fn adopt_reauthenticated_user(
+        &mut self,
+        user_id: Option<String>,
+        roles: Option<HashSet<String>>,
+    ) -> Result<()> {
         let Some(user_id) = user_id else {
             return Ok(());
         };
         let unchanged = self.user_id.as_deref() == Some(user_id.as_str());
         let owner = Some(user_id);
         self.user_id.clone_from(&owner);
+        self.roles = roles.map(Vec::from_iter).unwrap_or_default();
         let Some(mut session) = self.session.take() else {
             return Ok(());
         };
@@ -141,10 +147,12 @@ impl ClientHandler {
 
                 if let Some(pending) = self.pending_connect.take() {
                     self.user_id = result.user_id;
+                    self.roles = result.roles.map(Vec::from_iter).unwrap_or_default();
                     self.connack_auth_data = result.auth_data;
                     self.authenticated_connect = Some(pending);
                 } else {
-                    self.adopt_reauthenticated_user(result.user_id).await?;
+                    self.adopt_reauthenticated_user(result.user_id, result.roles)
+                        .await?;
                     let success_auth = Self::auth_success(result.auth_method, result.auth_data)?;
                     self.write_to_client(Packet::Auth(success_auth)).await?;
                 }
@@ -199,7 +207,8 @@ impl ClientHandler {
         match result.status {
             EnhancedAuthStatus::Success => {
                 self.auth_state = AuthState::Completed;
-                self.adopt_reauthenticated_user(result.user_id).await?;
+                self.adopt_reauthenticated_user(result.user_id, result.roles)
+                    .await?;
                 let success_auth = Self::auth_success(result.auth_method, result.auth_data)?;
                 self.write_to_client(Packet::Auth(success_auth)).await?;
             }

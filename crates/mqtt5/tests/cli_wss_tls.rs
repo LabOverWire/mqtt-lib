@@ -1,21 +1,28 @@
 #![cfg(feature = "broker")]
 mod common;
 use common::cli_helpers::{run_cli_command, run_cli_pub, CliResult};
-use common::{find_workspace_root, TestBroker};
+use common::find_workspace_root;
 use mqtt5::broker::config::{
     BrokerConfig, StorageBackend, StorageConfig, TlsConfig as BrokerTlsConfig, WebSocketConfig,
 };
+use mqtt5::broker::MqttBroker;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
 
-static WSS_PORT_COUNTER: AtomicU16 = AtomicU16::new(21200);
+struct WssBroker {
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+}
 
-async fn start_wss_broker() -> (TestBroker, String) {
+impl Drop for WssBroker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn start_wss_broker() -> WssBroker {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let workspace_root = find_workspace_root();
-    let wss_port = WSS_PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
-
     let tls_config = BrokerTlsConfig::new(
         workspace_root.join("test_certs/server.pem"),
         workspace_root.join("test_certs/server.key"),
@@ -24,7 +31,7 @@ async fn start_wss_broker() -> (TestBroker, String) {
     .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap());
 
     let ws_tls_config = WebSocketConfig::new()
-        .with_bind_addresses(vec![format!("127.0.0.1:{wss_port}").parse().unwrap()])
+        .with_bind_addresses(vec!["127.0.0.1:0".parse().unwrap()])
         .with_path("/mqtt".to_string());
 
     let storage_config = StorageConfig {
@@ -39,8 +46,17 @@ async fn start_wss_broker() -> (TestBroker, String) {
         .with_tls(tls_config)
         .with_websocket_tls(ws_tls_config);
 
-    let broker = TestBroker::start_with_config(config).await;
-    (broker, format!("wss://localhost:{wss_port}/mqtt"))
+    let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let wss_port = broker.ws_tls_local_addr().unwrap().port();
+    let mut ready = broker.ready_receiver();
+    let task = tokio::spawn(async move {
+        let _ = broker.run().await;
+    });
+    ready.wait_for(|&up| up).await.unwrap();
+    WssBroker {
+        url: format!("wss://localhost:{wss_port}/mqtt"),
+        task,
+    }
 }
 
 fn ca_cert() -> String {
@@ -60,21 +76,23 @@ fn assert_succeeded(command: &str, result: &CliResult) {
 
 #[tokio::test]
 async fn pub_uses_ca_cert_for_wss() {
-    let (_broker, url) = start_wss_broker().await;
+    let broker = start_wss_broker().await;
+    let url = &broker.url;
     let ca = ca_cert();
 
-    let result = run_cli_pub(&url, "cli/wss/pub", "hello", &["--ca-cert", &ca]).await;
+    let result = run_cli_pub(url, "cli/wss/pub", "hello", &["--ca-cert", &ca]).await;
 
     assert_succeeded("pub", &result);
 }
 
 #[tokio::test]
 async fn sub_uses_ca_cert_for_wss() {
-    let (_broker, url) = start_wss_broker().await;
+    let broker = start_wss_broker().await;
+    let url = &broker.url;
     let ca = ca_cert();
 
     let published = run_cli_pub(
-        &url,
+        url,
         "cli/wss/sub",
         "retained",
         &["--ca-cert", &ca, "--retain"],
@@ -85,7 +103,7 @@ async fn sub_uses_ca_cert_for_wss() {
     let result = run_cli_command(&[
         "sub",
         "--url",
-        &url,
+        url,
         "--topic",
         "cli/wss/sub",
         "--count",
@@ -106,13 +124,14 @@ async fn sub_uses_ca_cert_for_wss() {
 
 #[tokio::test]
 async fn bench_throughput_uses_ca_cert_for_wss() {
-    let (_broker, url) = start_wss_broker().await;
+    let broker = start_wss_broker().await;
+    let url = &broker.url;
     let ca = ca_cert();
 
     let result = run_cli_command(&[
         "bench",
         "--url",
-        &url,
+        url,
         "--duration",
         "1",
         "--warmup",
@@ -127,7 +146,8 @@ async fn bench_throughput_uses_ca_cert_for_wss() {
 
 #[tokio::test]
 async fn bench_connections_uses_ca_cert_for_wss() {
-    let (_broker, url) = start_wss_broker().await;
+    let broker = start_wss_broker().await;
+    let url = &broker.url;
     let ca = ca_cert();
 
     let result = run_cli_command(&[
@@ -135,7 +155,7 @@ async fn bench_connections_uses_ca_cert_for_wss() {
         "--mode",
         "connections",
         "--url",
-        &url,
+        url,
         "--duration",
         "1",
         "--warmup",

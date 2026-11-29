@@ -2318,3 +2318,247 @@ async fn v311_publish_internal_encoded_as_v311() {
     broker.send(&PubAckPacket::new(publish.packet_id.unwrap()));
     settle(&publishing).await.unwrap();
 }
+
+#[wasm_bindgen_test]
+async fn a_pending_qos2_resend_released_by_pubrec_is_not_sent_after_its_pubrel() {
+    let client = Rc::new(WasmMqttClient::new("released-pending-resend".to_string()));
+    let (broker, result, _) = open_session(&client, persistent_session_options(), success()).await;
+    result.unwrap();
+    let first = publish_with(&client, "a", b"1", publish_options(2));
+    let second = publish_with(&client, "b", b"2", publish_options(2));
+    let ids: [u16; 2] = published_ids(&broker).await;
+    lose_connection(&client, &broker).await;
+
+    let (broker, result, _) = open_session(
+        &client,
+        persistent_session_options(),
+        ConnAckPacket::new(true, ReasonCode::Success).with_receive_maximum(1),
+    )
+    .await;
+    result.unwrap();
+    let resent = expect_publish(&broker).await;
+    assert_eq!(resent.packet_id, Some(ids[0]));
+    broker.expect_silence(50).await;
+    broker.send(&PubRecPacket::new(ids[1]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[1]]);
+    broker.send(&PubRecPacket::new(ids[0]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[0]]);
+    broker.send(&PubCompPacket::new(ids[0]));
+    broker.expect_silence(60).await;
+    broker.send(&PubCompPacket::new(ids[1]));
+    for outcome in [first, second] {
+        settle(&outcome).await.unwrap();
+    }
+}
+
+async fn drain_publishes(broker: &FakeBroker, ms: i32) -> Vec<PublishPacket> {
+    sleep(ms).await;
+    let mut publishes = Vec::new();
+    while let Some(frame) = broker.take_frame() {
+        if let Packet::Publish(publish) = frame.packet {
+            publishes.push(publish);
+        }
+    }
+    publishes
+}
+
+#[wasm_bindgen_test]
+async fn a_released_queued_resend_holds_its_quota_until_pubcomp() {
+    let client = Rc::new(WasmMqttClient::new("released-queued-quota".to_string()));
+    let (broker, result, _) = open_session(&client, persistent_session_options(), success()).await;
+    result.unwrap();
+    let first = publish_with(&client, "a", b"1", publish_options(2));
+    let second = publish_with(&client, "b", b"2", publish_options(2));
+    let ids: [u16; 2] = published_ids(&broker).await;
+    lose_connection(&client, &broker).await;
+
+    let (broker, result, _) = open_session(
+        &client,
+        persistent_session_options(),
+        ConnAckPacket::new(true, ReasonCode::Success).with_receive_maximum(1),
+    )
+    .await;
+    result.unwrap();
+    let resent = expect_publish(&broker).await;
+    assert_eq!(resent.packet_id, Some(ids[0]));
+    broker.expect_silence(50).await;
+    broker.send(&PubRecPacket::new(ids[1]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[1]]);
+    broker.send(&PubRecPacket::new(ids[0]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[0]]);
+    broker.send(&PubCompPacket::new(ids[0]));
+    sleep(30).await;
+    let third = publish_with(&client, "c", b"3", publish_options(1));
+    let fourth = publish_with(&client, "d", b"4", publish_options(1));
+    sleep(30).await;
+    broker.send(&PubCompPacket::new(ids[1]));
+    let outstanding = drain_publishes(&broker, 100).await;
+    let topics: Vec<&str> = outstanding.iter().map(|p| p.topic_name.as_str()).collect();
+    assert!(
+        outstanding.len() <= 1,
+        "Receive Maximum 1 but {} PUBLISH packets unacknowledged at once: {topics:?}",
+        outstanding.len()
+    );
+    for publish in &outstanding {
+        broker.send(&PubAckPacket::new(publish.packet_id.unwrap()));
+    }
+    for outcome in [first, second] {
+        settle(&outcome).await.unwrap();
+    }
+    drop((third, fourth));
+}
+
+#[wasm_bindgen_test]
+async fn a_queued_resend_completed_before_the_first_frees_no_extra_quota() {
+    let client = Rc::new(WasmMqttClient::new("queued-completed-quota".to_string()));
+    let (broker, result, _) = open_session(&client, persistent_session_options(), success()).await;
+    result.unwrap();
+    let first = publish_with(&client, "a", b"1", publish_options(2));
+    let second = publish_with(&client, "b", b"2", publish_options(2));
+    let ids: [u16; 2] = published_ids(&broker).await;
+    lose_connection(&client, &broker).await;
+
+    let (broker, result, _) = open_session(
+        &client,
+        persistent_session_options(),
+        ConnAckPacket::new(true, ReasonCode::Success).with_receive_maximum(1),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(expect_publish(&broker).await.packet_id, Some(ids[0]));
+    broker.expect_silence(50).await;
+    broker.send(&PubRecPacket::new(ids[1]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[1]]);
+    broker.send(&PubCompPacket::new(ids[1]));
+    sleep(30).await;
+    let third = publish_with(&client, "c", b"3", publish_options(1));
+    let outstanding = drain_publishes(&broker, 100).await;
+    let topics: Vec<&str> = outstanding.iter().map(|p| p.topic_name.as_str()).collect();
+    assert!(
+        outstanding.is_empty(),
+        "Receive Maximum 1 with PUBLISH a unacknowledged, client also sent {topics:?}"
+    );
+    drop((first, second, third));
+}
+
+#[wasm_bindgen_test]
+async fn a_queued_qos1_resend_waits_for_the_released_flight_ahead_of_it() {
+    let client = Rc::new(WasmMqttClient::new("queued-qos1-order".to_string()));
+    let (broker, result, _) = open_session(&client, persistent_session_options(), success()).await;
+    result.unwrap();
+    let first = publish_with(&client, "a", b"1", publish_options(2));
+    let second = publish_with(&client, "b", b"2", publish_options(2));
+    let third = publish_with(&client, "c", b"3", publish_options(1));
+    let ids: [u16; 3] = published_ids(&broker).await;
+    lose_connection(&client, &broker).await;
+
+    let (broker, result, _) = open_session(
+        &client,
+        persistent_session_options(),
+        ConnAckPacket::new(true, ReasonCode::Success).with_receive_maximum(1),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(expect_publish(&broker).await.packet_id, Some(ids[0]));
+    broker.expect_silence(50).await;
+    broker.send(&PubRecPacket::new(ids[1]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[1]]);
+    broker.send(&PubRecPacket::new(ids[0]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[0]]);
+    broker.send(&PubCompPacket::new(ids[0]));
+    broker.expect_silence(50).await;
+    broker.send(&PubCompPacket::new(ids[1]));
+    let resent = expect_publish(&broker).await;
+    assert_eq!(resent.packet_id, Some(ids[2]));
+    assert!(resent.dup);
+    broker.send(&PubAckPacket::new(ids[2]));
+    for outcome in [first, second, third] {
+        settle(&outcome).await.unwrap();
+    }
+}
+
+async fn resume_with_receive_maximum(
+    client: &Rc<WasmMqttClient>,
+    receive_maximum: u16,
+) -> FakeBroker {
+    let (broker, result, _) = open_session(
+        client,
+        persistent_session_options(),
+        ConnAckPacket::new(true, ReasonCode::Success).with_receive_maximum(receive_maximum),
+    )
+    .await;
+    result.unwrap();
+    broker
+}
+
+#[wasm_bindgen_test]
+async fn a_failed_pubrec_on_a_queued_resend_frees_no_extra_quota() {
+    let client = Rc::new(WasmMqttClient::new(
+        "failed-pubrec-queued-quota".to_string(),
+    ));
+    let (broker, result, _) = open_session(&client, persistent_session_options(), success()).await;
+    result.unwrap();
+    let first = publish_with(&client, "a", b"1", publish_options(2));
+    let second = publish_with(&client, "b", b"2", publish_options(2));
+    let ids: [u16; 2] = published_ids(&broker).await;
+    lose_connection(&client, &broker).await;
+    let broker = resume_with_receive_maximum(&client, 1).await;
+    assert_eq!(expect_publish(&broker).await.packet_id, Some(ids[0]));
+    broker.expect_silence(50).await;
+    broker.send(&PubRecPacket::new_with_reason(
+        ids[1],
+        ReasonCode::UnspecifiedError,
+    ));
+    assert!(settle(&second).await.is_err());
+    let third = publish_with(&client, "c", b"3", publish_options(1));
+    broker.expect_silence(60).await;
+    assert!(is_pending(&third));
+    broker.send(&PubRecPacket::new(ids[0]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[0]]);
+    broker.send(&PubCompPacket::new(ids[0]));
+    let sent = expect_publish(&broker).await;
+    assert_eq!(sent.topic_name, "c");
+    broker.expect_silence(50).await;
+    broker.send(&PubAckPacket::new(sent.packet_id.unwrap()));
+    settle(&first).await.unwrap();
+    settle(&third).await.unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn an_error_puback_on_a_queued_resend_frees_no_extra_quota() {
+    let client = Rc::new(WasmMqttClient::new("error-puback-queued-quota".to_string()));
+    let (broker, result, _) = open_session(&client, persistent_session_options(), success()).await;
+    result.unwrap();
+    let first = publish_with(&client, "a", b"1", publish_options(2));
+    let second = publish_with(&client, "b", b"2", publish_options(1));
+    let ids: [u16; 2] = published_ids(&broker).await;
+    lose_connection(&client, &broker).await;
+    let broker = resume_with_receive_maximum(&client, 1).await;
+    assert_eq!(expect_publish(&broker).await.packet_id, Some(ids[0]));
+    broker.expect_silence(50).await;
+    broker.send(&PubAckPacket::new_with_reason(
+        ids[1],
+        ReasonCode::NotAuthorized,
+    ));
+    assert!(settle(&second).await.is_err());
+    let third = publish_with(&client, "c", b"3", publish_options(1));
+    broker.expect_silence(60).await;
+    assert!(is_pending(&third));
+    broker.send(&PubRecPacket::new(ids[0]));
+    let released: [u16; 1] = pubrel_ids(&broker).await;
+    assert_eq!(released, [ids[0]]);
+    broker.send(&PubCompPacket::new(ids[0]));
+    let sent = expect_publish(&broker).await;
+    assert_eq!(sent.topic_name, "c");
+    broker.send(&PubAckPacket::new(sent.packet_id.unwrap()));
+    settle(&first).await.unwrap();
+    settle(&third).await.unwrap();
+}

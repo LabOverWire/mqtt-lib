@@ -49,9 +49,8 @@ async fn start_broker(config: BrokerConfig) -> RunningBroker {
     }
 }
 
-fn free_port() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+fn any_port() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
 async fn read_raw_packet(stream: &mut tokio::net::tcp::OwnedReadHalf) -> Option<Vec<u8>> {
@@ -132,7 +131,7 @@ async fn suback_dropping_proxy(
 async fn remote_with_retained_state(message_qos: QoS) -> (RunningBroker, MqttClient) {
     let remote = start_broker(
         BrokerConfig::default()
-            .with_bind_address(free_port())
+            .with_bind_address(any_port())
             .with_max_clients(100)
             .with_storage(StorageConfig {
                 backend: mqtt5::broker::config::StorageBackend::Memory,
@@ -205,7 +204,7 @@ async fn retained_copies_after_dropped_suback(
     bridge.initial_reconnect_delay = Duration::from_millis(200);
     bridge.max_reconnect_delay = Duration::from_millis(300);
     bridge.retry_jitter = false;
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![bridge];
     let local = start_broker(local_config).await;
 
@@ -275,11 +274,11 @@ async fn overlapping_retained_after_failover(
     primary_ids: bool,
     backup_ids: bool,
 ) -> (usize, usize) {
-    let primary_bind = free_port();
-    let mut primary_config = broker_config(primary_bind);
+    let mut primary_config = broker_config(any_port());
     primary_config.subscription_identifier_available = primary_ids;
     let primary = start_broker(primary_config).await;
-    let mut backup_config = broker_config(free_port());
+    let primary_bind = primary.addr;
+    let mut backup_config = broker_config(any_port());
     backup_config.subscription_identifier_available = backup_ids;
     let backup = start_broker(backup_config).await;
     let publisher = MqttClient::new(format!("pub-{primary_ids}-{backup_ids}"));
@@ -304,7 +303,7 @@ async fn overlapping_retained_after_failover(
     bridge.initial_reconnect_delay = Duration::from_millis(200);
     bridge.max_reconnect_delay = Duration::from_millis(500);
     bridge.retry_jitter = false;
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![bridge];
     let local = start_broker(local_config).await;
     let received = Arc::new(Mutex::new(Vec::<String>::new()));

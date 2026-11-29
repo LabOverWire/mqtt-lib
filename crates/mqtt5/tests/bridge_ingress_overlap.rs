@@ -1,4 +1,7 @@
 #![cfg(feature = "broker")]
+
+mod bind_retry;
+
 use mqtt5::broker::bridge::{BridgeConfig, BridgeDirection};
 use mqtt5::broker::{BrokerConfig, BrokerShutdownHandle, MqttBroker, StorageConfig};
 use mqtt5::client::MqttClient;
@@ -38,13 +41,14 @@ impl RunningBroker {
 }
 
 async fn start_broker(config: BrokerConfig) -> RunningBroker {
-    let mut broker = MqttBroker::with_config(config).await.unwrap();
+    tracing_subscriber::fmt().with_test_writer().try_init().ok();
+    let mut broker = bind_retry::until_bound(|| MqttBroker::with_config(config.clone())).await;
     let addr = broker.local_addr().unwrap();
     let ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
     let task = tokio::spawn(async move {
         if let Err(e) = broker.run().await {
-            eprintln!("broker run() error: {e}");
+            tracing::error!("broker run() error: {e}");
         }
     });
     wait_for_ready(ready).await;
@@ -55,9 +59,8 @@ async fn start_broker(config: BrokerConfig) -> RunningBroker {
     }
 }
 
-fn free_port() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+fn any_port() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
 async fn wait_until(deadline: Duration, cond: impl Fn() -> bool) -> bool {
@@ -97,9 +100,9 @@ async fn subscribe_all(client: &MqttClient, filter: &str) -> Arc<Mutex<Vec<Strin
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overlapping_incoming_mappings_route_one_copy_each() {
-    let remote = start_broker(broker_config(free_port())).await;
+    let remote = start_broker(broker_config(any_port())).await;
 
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![overlapping_bridge(remote.addr)];
     let local = start_broker(local_config).await;
 
@@ -148,11 +151,11 @@ async fn overlapping_incoming_mappings_route_one_copy_each() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overlapping_incoming_mappings_route_one_copy_each_without_subscription_identifiers() {
-    let mut remote_config = broker_config(free_port());
+    let mut remote_config = broker_config(any_port());
     remote_config.subscription_identifier_available = false;
     let remote = start_broker(remote_config).await;
 
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![overlapping_bridge(remote.addr)];
     let local = start_broker(local_config).await;
 
@@ -205,10 +208,10 @@ async fn overlapping_incoming_mappings_route_one_copy_each_without_subscription_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bridge_keeps_delivering_across_remote_restarts() {
-    let remote_bind = free_port();
-    let mut remote = start_broker(broker_config(remote_bind)).await;
+    let mut remote = start_broker(broker_config(any_port())).await;
+    let remote_bind = remote.addr;
 
-    let mut local_config = broker_config(free_port());
+    let mut local_config = broker_config(any_port());
     local_config.bridges = vec![overlapping_bridge(remote.addr)];
     let local = start_broker(local_config).await;
 

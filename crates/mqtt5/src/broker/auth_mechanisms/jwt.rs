@@ -1,3 +1,4 @@
+use crate::broker::auth::Identity;
 use crate::broker::auth::{AuthProvider, AuthResult, EnhancedAuthResult};
 use crate::error::Result;
 use crate::packet::connect::ConnectPacket;
@@ -231,8 +232,7 @@ impl AuthProvider for JwtAuthProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move { true })
@@ -240,8 +240,7 @@ impl AuthProvider for JwtAuthProvider {
 
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move { true })

@@ -1,7 +1,8 @@
 #![cfg(feature = "broker")]
 
 use mqtt5::broker::auth::{
-    AuthProvider, AuthResult, CompositeAuthProvider, EnhancedAuthResult, PasswordAuthProvider,
+    AuthProvider, AuthResult, CompositeAuthProvider, EnhancedAuthResult, Identity,
+    PasswordAuthProvider,
 };
 use mqtt5::broker::config::{AuthConfig, RateLimitConfig, StorageBackend, StorageConfig};
 use mqtt5::broker::{BrokerConfig, MqttBroker};
@@ -163,8 +164,7 @@ impl AuthProvider for OtherMethodProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
@@ -172,8 +172,7 @@ impl AuthProvider for OtherMethodProvider {
 
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
@@ -261,8 +260,7 @@ impl AuthProvider for ChallengeProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
@@ -270,8 +268,7 @@ impl AuthProvider for ChallengeProvider {
 
     fn authorize_subscribe<'a>(
         &'a self,
-        _client_id: &str,
-        _user_id: Option<&'a str>,
+        _identity: Identity<'a>,
         _topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })

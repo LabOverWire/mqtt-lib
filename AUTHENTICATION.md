@@ -86,6 +86,8 @@ Three modes control how JWT claims map to broker authorization:
 | `claim-binding` | Map JWT claims to broker roles |
 | `trusted-roles` | Trust role claims from IdP directly |
 
+The roles a token gives belong to the connection that authenticated with it, for as long as that connection lasts, and are added to any roles the ACL file assigns its user. Another connection of the same user has the roles of its own token, and a re-authentication replaces the roles of its own connection only.
+
 ### IdentityOnly
 
 Use with generic OAuth providers (Google, Auth0). Authorization via ACL.
@@ -234,7 +236,7 @@ mqttv5 acl list -f acl.txt
 | `--jwt-role-map` | Claim-to-role mapping (repeatable) |
 | `--jwt-default-roles` | Default roles for authenticated users (comma-separated) |
 | `--jwt-trusted-role-claim` | Trusted role claim paths (repeatable) |
-| `--jwt-session-scoped-roles` | Has no effect: roles are kept until the user's next authentication replaces them |
+| `--jwt-session-scoped-roles` | Has no effect: each connection has the roles of its own token |
 | `--jwt-role-merge-mode` | merge or replace (deprecated, use `--jwt-auth-mode`) |
 | `--jwt-issuer-prefix` | Custom prefix for user ID namespacing |
 | `--jwt-config-file` | JSON config for multi-issuer |
@@ -413,6 +415,6 @@ AuthConfig {
 }
 ```
 
-A successful CONNECT clears the attempt counter for its username; the counter for an address is not cleared by a success and expires with its window. An entry is removed once its window, or its lockout if it reached the limit, has passed; the tables are swept at most once per window.
+An attempt counts from the moment it passes the check, so attempts that run at the same time cannot get past the limit. A failure stays counted. A success takes back its own count, and a successful CONNECT also clears the counter for its username; failures already counted for the address are not cleared by a success and expire with their window. An attempt that ends in a provider error is not counted. Attempts that find the limit reached only because other attempts are still being checked get 0x9F without a lockout, and can retry once those finish. An entry is removed once its window, or its lockout if it reached the limit, has passed; the tables are swept at most once per window.
 
 The limit applies to the provider the broker finally uses, whether built from `AuthConfig` or installed with `MqttBroker::with_auth_provider`. `MqttBroker::auth_provider()` returns the provider without the limiter, so a `CompositeAuthProvider` built around it and installed again is limited once; do not wrap an installed provider in `RateLimitedAuthProvider` as well. Enhanced authentication and re-authentication count failures by IP address only, since the username is not part of those exchanges. A client over the limit is refused with reason code 0x9F (Connection rate exceeded), in CONNACK or, during re-authentication, in DISCONNECT.
