@@ -1,4 +1,4 @@
-#![cfg(feature = "broker")]
+#![cfg(all(feature = "broker", feature = "transport-websocket"))]
 mod common;
 use common::cli_helpers::{run_cli_command, run_cli_pub, CliResult};
 use common::find_workspace_root;
