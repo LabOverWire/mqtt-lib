@@ -37,14 +37,24 @@ impl CliResult {
 }
 
 pub fn ensure_cli_built() {
-    static READY: std::sync::Once = std::sync::Once::new();
-    READY.call_once(|| {
+    static READY: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    let ready = READY.get_or_init(|| {
         let warm_up = Command::new(get_cli_binary_path())
             .arg("--version")
             .output()
-            .expect("Failed to run CLI");
-        assert!(warm_up.status.success(), "CLI --version failed");
+            .map_err(|error| format!("Failed to run CLI: {error}"))?;
+        if warm_up.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "CLI --version failed: {}",
+                String::from_utf8_lossy(&warm_up.stderr)
+            ))
+        }
     });
+    if let Err(error) = ready {
+        panic!("{error}");
+    }
 }
 
 pub async fn run_cli_command(args: &[&str]) -> CliResult {
