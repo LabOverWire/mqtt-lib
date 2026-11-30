@@ -223,6 +223,16 @@ impl Unsettled {
         }
     }
 
+    fn exactly_once_pending(&self) -> bool {
+        self.publishes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|(outbound, handle)| {
+                outbound.options.qos == QoS::ExactlyOnce && handle.try_outcome().is_none()
+            })
+    }
+
     /// Puts the `QoS` 2 publishes the remote lost with its session back ahead of the queued
     /// messages, in the order they were sent, up to the first `QoS` 2 publish still pending.
     /// Returns whether one is still pending.
@@ -643,6 +653,7 @@ pub struct BridgeConnection {
     current_broker: Arc<RwLock<Option<ConnectedBroker>>>,
     /// Handle to the health check task (runs when on backup)
     health_check_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
+    health_check_protocols: Mutex<Vec<BridgeProtocol>>,
     /// Lanes from the remote-facing client into the local router, created on first use
     ingress: OnceLock<Ingress>,
     egress: OnceLock<Arc<OutboundQueue>>,
@@ -692,6 +703,7 @@ impl BridgeConnection {
             bytes_received: Arc::new(AtomicU64::new(0)),
             current_broker: Arc::new(RwLock::new(None)),
             health_check_handle: Arc::new(RwLock::new(None)),
+            health_check_protocols: Mutex::new(Vec::new()),
             ingress: OnceLock::new(),
             egress: OnceLock::new(),
             unsettled: OnceLock::new(),
@@ -1221,6 +1233,12 @@ impl BridgeConnection {
 
     async fn start_health_check(&self, protocols: Vec<BridgeProtocol>) {
         self.stop_health_check().await;
+        protocols.clone_into(
+            &mut self
+                .health_check_protocols
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
 
         let config = self.config.clone();
         let running = self.running.clone();
@@ -1856,7 +1874,9 @@ impl BridgeConnection {
     }
 
     /// Stops handing messages to a backup broker, waits for those in flight there to settle,
-    /// then ends the connection so that the next one tries the primary first.
+    /// then ends the connection so that the next one tries the primary first. While a `QoS` 2
+    /// publish the connected backup has acknowledged with PUBREC still waits for PUBCOMP, it
+    /// stays there and the next health check tries again.
     async fn leave_backup(&self) {
         info!(
             "Bridge '{}' failing back to the primary broker",
@@ -1865,6 +1885,18 @@ impl BridgeConnection {
         self.failing_back.store(true, Ordering::Relaxed);
         self.link.send_replace(false);
         self.settle_in_flight().await;
+        if self.exactly_once_past_pubrec_on_live_backup().await {
+            warn!(bridge = %self.config.name, "a QoS 2 publish past PUBREC is still pending on the backup broker, failback deferred to the next health check");
+            self.failing_back.store(false, Ordering::Relaxed);
+            self.link.send_replace(true);
+            let protocols = self
+                .health_check_protocols
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            self.start_health_check(protocols).await;
+            return;
+        }
         if let Err(e) = self.client.disconnect().await {
             debug!(bridge = %self.config.name, error = %e, "bridge client disconnect failed during failback");
         }
@@ -1873,6 +1905,16 @@ impl BridgeConnection {
         stats.connected = false;
         self.link.send_replace(false);
         stats.connected_since = None;
+    }
+
+    async fn exactly_once_past_pubrec_on_live_backup(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+            && self
+                .unsettled
+                .get()
+                .is_some_and(|unsettled| unsettled.exactly_once_pending())
+            && self.client.is_connected().await
+            && self.client.awaiting_pubcomp().await
     }
 
     async fn settle_in_flight(&self) {

@@ -773,6 +773,11 @@ impl DirectClientInner {
         self.server_capabilities.subscription_identifiers()
     }
 
+    #[cfg(feature = "broker")]
+    pub(crate) async fn awaiting_pubcomp(&self) -> bool {
+        !self.session.read().await.get_unacked_pubrels().is_empty()
+    }
+
     pub fn negotiated_keep_alive(&self) -> Duration {
         Duration::from_secs(self.negotiated_keep_alive_secs.load(Ordering::Relaxed))
     }
