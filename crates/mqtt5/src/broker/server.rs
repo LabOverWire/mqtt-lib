@@ -148,6 +148,7 @@ pub struct MqttBroker {
     config: Arc<BrokerConfig>,
     router: Arc<MessageRouter>,
     auth_provider: Arc<dyn AuthProvider>,
+    auth_provider_installed: bool,
     storage: Option<Arc<DynamicStorage>>,
     stats: Arc<BrokerStats>,
     resource_monitor: Arc<ResourceMonitor>,
@@ -463,6 +464,7 @@ impl MqttBroker {
             config,
             router,
             auth_provider,
+            auth_provider_installed: false,
             storage,
             stats,
             resource_monitor,
@@ -987,6 +989,7 @@ impl MqttBroker {
     pub fn with_auth_provider(mut self, provider: Arc<dyn AuthProvider>) -> Self {
         let _ = self.auth_watch_tx.send(Arc::clone(&provider));
         self.auth_provider = provider;
+        self.auth_provider_installed = true;
         self
     }
 
@@ -1803,6 +1806,7 @@ impl MqttBroker {
         hot_reload_manager: Option<HotReloadManager>,
         config_watch_tx: watch::Sender<Arc<BrokerConfig>>,
         auth_watch_tx: watch::Sender<Arc<dyn AuthProvider>>,
+        auth_provider_installed: bool,
         reload_rx: Option<mpsc::Receiver<()>>,
         state: &AcceptLoopState,
         task_handles: &mut Vec<tokio::task::JoinHandle<()>>,
@@ -1876,10 +1880,20 @@ impl MqttBroker {
 
                 resource_monitor.update_limits(Self::default_resource_limits(&new_config));
 
-                match create_auth_provider(&new_config.auth_config).await {
+                let reloaded_auth = if auth_provider_installed {
+                    Ok(None)
+                } else {
+                    create_auth_provider(&new_config.auth_config)
+                        .await
+                        .map(Some)
+                };
+
+                match reloaded_auth {
                     Ok(new_auth) => {
-                        let _ = auth_watch_tx.send(new_auth);
-                        info!("Auth provider recreated from reloaded config");
+                        if let Some(new_auth) = new_auth {
+                            let _ = auth_watch_tx.send(new_auth);
+                            info!("Auth provider recreated from reloaded config");
+                        }
 
                         let echo_key = if new_config.echo_suppression_config.enabled {
                             Some(new_config.echo_suppression_config.property_key.clone())
@@ -1978,6 +1992,7 @@ impl MqttBroker {
             self.hot_reload_manager.take(),
             self.config_watch_tx.clone(),
             self.auth_watch_tx.clone(),
+            self.auth_provider_installed,
             self.reload_rx.take(),
             &accept_state,
             &mut task_handles,
