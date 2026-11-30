@@ -6,6 +6,7 @@ use crate::broker::bridge::BridgeManager;
 use crate::broker::client_handler::ClientHandler;
 use crate::broker::config::{BrokerConfig, StorageBackend as StorageBackendType};
 use crate::broker::hot_reload::HotReloadManager;
+use crate::broker::pending_connections::{PendingConnection, PendingConnections};
 use crate::broker::resource_monitor::{ResourceLimits, ResourceMonitor};
 use crate::broker::router::MessageRouter;
 use crate::broker::storage::{
@@ -29,8 +30,7 @@ const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_mill
 
 #[cfg(feature = "transport-quic")]
 use crate::broker::quic_acceptor::{
-    run_quic_cluster_connection_handler, run_quic_connection_handler, QuicAcceptorConfig,
-    QuicHandlerContext,
+    run_pending_quic_connection_handler, QuicAcceptorConfig, QuicHandlerContext,
 };
 #[cfg(feature = "opentelemetry")]
 use crate::telemetry;
@@ -111,9 +111,23 @@ struct AcceptLoopState {
     resource_monitor: Arc<ResourceMonitor>,
     shutdown_tx: tokio::sync::broadcast::Sender<()>,
     connections: mpsc::Sender<()>,
+    pending: PendingConnections,
 }
 
 impl AcceptLoopState {
+    fn admit_pending(
+        &self,
+        listener: &str,
+        addr: std::net::SocketAddr,
+    ) -> Option<PendingConnection> {
+        let limit = self.config_rx.borrow().pending_connection_limit();
+        let admitted = self.pending.try_admit(limit);
+        if admitted.is_none() {
+            warn!("{listener} connection from {addr} closed: {limit} connections are already waiting for CONNECT");
+        }
+        admitted
+    }
+
     fn snapshot_config(&self) -> Arc<BrokerConfig> {
         Arc::clone(&self.config_rx.borrow())
     }
@@ -778,10 +792,10 @@ impl MqttBroker {
             }
             bind_result.warn_partial_failures("Cluster");
 
-            let acceptor = if cluster_config.uses_tls() {
-                let cert_file = cluster_config.cert_file.as_ref().unwrap();
-                let key_file = cluster_config.key_file.as_ref().unwrap();
-
+            let acceptor = if let (Some(cert_file), Some(key_file)) = (
+                cluster_config.cert_file.as_ref(),
+                cluster_config.key_file.as_ref(),
+            ) {
                 let cert_chain = TlsAcceptorConfig::load_cert_chain_from_file(cert_file).await?;
                 let private_key = TlsAcceptorConfig::load_private_key_from_file(key_file).await?;
 
@@ -833,10 +847,10 @@ impl MqttBroker {
             }
             bind_result.warn_partial_failures("Cluster");
 
-            let acceptor = if cluster_config.uses_tls() {
-                let cert_file = cluster_config.cert_file.as_ref().unwrap();
-                let key_file = cluster_config.key_file.as_ref().unwrap();
-
+            let acceptor = if let (Some(cert_file), Some(key_file)) = (
+                cluster_config.cert_file.as_ref(),
+                cluster_config.key_file.as_ref(),
+            ) {
                 let cert_chain = TlsAcceptorConfig::load_cert_chain_from_file(cert_file).await?;
                 let private_key = TlsAcceptorConfig::load_private_key_from_file(key_file).await?;
 
@@ -1089,6 +1103,10 @@ impl MqttBroker {
                                 Ok((tcp_stream, addr)) => {
                                     debug!("New WebSocket connection from {}", addr);
 
+                                    let Some(pending) = state.admit_pending("WebSocket", addr) else {
+                                        continue;
+                                    };
+
                                     if !state.resource_monitor.can_accept_connection(addr.ip()).await {
                                         warn!("WebSocket connection rejected from {}: resource limits exceeded", addr);
                                         continue;
@@ -1130,7 +1148,8 @@ impl MqttBroker {
                                             Arc::clone(&state.stats),
                                             Arc::clone(&state.resource_monitor),
                                             shutdown_rx,
-                                        );
+                                        )
+                                        .with_pending_connection(pending);
                                         let outcome = handler.run().await;
                                         drop(connection);
                                         if let Err(e) = outcome {
@@ -1187,6 +1206,10 @@ impl MqttBroker {
                                 Ok((tcp_stream, addr)) => {
                                     debug!("New WebSocket TLS connection from {}", addr);
 
+                                    let Some(pending) = state.admit_pending("WebSocket TLS", addr) else {
+                                        continue;
+                                    };
+
                                     if !state.resource_monitor.can_accept_connection(addr.ip()).await {
                                         warn!("WebSocket TLS connection rejected from {}: resource limits exceeded", addr);
                                         continue;
@@ -1228,7 +1251,8 @@ impl MqttBroker {
                                                     state_clone.stats,
                                                     state_clone.resource_monitor,
                                                     shutdown_rx,
-                                                );
+                                                )
+                                                .with_pending_connection(pending);
                                                 let outcome = handler.run().await;
                                                 drop(connection);
                                                 if let Err(e) = outcome {
@@ -1286,6 +1310,10 @@ impl MqttBroker {
                                 Ok((tcp_stream, addr)) => {
                                     debug!("New TLS connection from {}", addr);
 
+                                    let Some(pending) = state.admit_pending("TLS", addr) else {
+                                        continue;
+                                    };
+
                                     if !state.resource_monitor.can_accept_connection(addr.ip()).await {
                                         warn!("TLS connection rejected from {}: resource limits exceeded", addr);
                                         continue;
@@ -1327,7 +1355,8 @@ impl MqttBroker {
                                             Arc::clone(&state.stats),
                                             Arc::clone(&state.resource_monitor),
                                             shutdown_rx,
-                                        );
+                                        )
+                                        .with_pending_connection(pending);
                                         let outcome = handler.run().await;
                                         drop(connection);
                                         if let Err(e) = outcome {
@@ -1376,6 +1405,10 @@ impl MqttBroker {
                                 break;
                             };
                             let peer_addr = incoming.remote_address();
+                            let Some(pending) = state.admit_pending("QUIC", peer_addr) else {
+                                incoming.refuse();
+                                continue;
+                            };
                             let state = state.clone();
                             tokio::spawn(async move {
                                 let connection = match incoming.await {
@@ -1399,7 +1432,7 @@ impl MqttBroker {
                                 let conn = Arc::new(connection);
                                 let cfg = state.snapshot_config();
                                 let auth = state.snapshot_auth();
-                                run_quic_connection_handler(
+                                run_pending_quic_connection_handler(
                                     conn,
                                     peer_addr,
                                     QuicHandlerContext {
@@ -1412,6 +1445,8 @@ impl MqttBroker {
                                         shutdown_rx: state.shutdown_tx.subscribe(),
                                         connection_alive: state.connections,
                                     },
+                                    pending,
+                                    false,
                                 )
                                 .await;
                             });
@@ -1437,6 +1472,7 @@ impl MqttBroker {
         addr: std::net::SocketAddr,
         state: AcceptLoopState,
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+        pending: PendingConnection,
     ) {
         let connection = state.connections.clone();
         let handshake = tokio::select! {
@@ -1469,7 +1505,8 @@ impl MqttBroker {
             Arc::clone(&state.resource_monitor),
             shutdown_rx,
         )
-        .with_skip_bridge_forwarding(true);
+        .with_skip_bridge_forwarding(true)
+        .with_pending_connection(pending);
         let outcome = handler.run().await;
         drop(connection);
         if let Err(e) = outcome {
@@ -1515,6 +1552,10 @@ impl MqttBroker {
                                 Ok((tcp_stream, addr)) => {
                                     debug!(addr = %addr, "New Cluster connection");
 
+                                    let Some(pending) = state.admit_pending("Cluster", addr) else {
+                                        continue;
+                                    };
+
                                     if !state.resource_monitor.can_accept_connection(addr.ip()).await {
                                         warn!("Cluster connection rejected from {}: resource limits exceeded", addr);
                                         continue;
@@ -1529,6 +1570,7 @@ impl MqttBroker {
                                             addr,
                                             state.clone(),
                                             next_shutdown_rx,
+                                            pending,
                                         ));
                                     } else {
                                         let transport = BrokerTransport::tcp(tcp_stream);
@@ -1544,7 +1586,8 @@ impl MqttBroker {
                                             Arc::clone(&state.resource_monitor),
                                             next_shutdown_rx,
                                         )
-                                        .with_skip_bridge_forwarding(true);
+                                        .with_skip_bridge_forwarding(true)
+                                        .with_pending_connection(pending);
 
                                         let connection = state.connections.clone();
                                         tokio::spawn(async move {
@@ -1600,6 +1643,10 @@ impl MqttBroker {
                                 break;
                             };
                             let peer_addr = incoming.remote_address();
+                            let Some(pending) = state.admit_pending("Cluster QUIC", peer_addr) else {
+                                incoming.refuse();
+                                continue;
+                            };
                             let state = state.clone();
                             tokio::spawn(async move {
                                 let connection = match incoming.await {
@@ -1623,7 +1670,7 @@ impl MqttBroker {
                                 let conn = Arc::new(connection);
                                 let cfg = state.snapshot_config();
                                 let auth = state.snapshot_auth();
-                                run_quic_cluster_connection_handler(
+                                run_pending_quic_connection_handler(
                                     conn,
                                     peer_addr,
                                     QuicHandlerContext {
@@ -1636,6 +1683,8 @@ impl MqttBroker {
                                         shutdown_rx: state.shutdown_tx.subscribe(),
                                         connection_alive: state.connections,
                                     },
+                                    pending,
+                                    true,
                                 )
                                 .await;
                             });
@@ -1752,6 +1801,10 @@ impl MqttBroker {
                                 Ok((stream, addr)) => {
                                     debug!(addr = %addr, "New TCP connection");
 
+                                    let Some(pending) = state.admit_pending("TCP", addr) else {
+                                        continue;
+                                    };
+
                                     if !state.resource_monitor.can_accept_connection(addr.ip()).await {
                                         warn!("Connection rejected from {}: resource limits exceeded", addr);
                                         continue;
@@ -1771,7 +1824,8 @@ impl MqttBroker {
                                         Arc::clone(&state.stats),
                                         Arc::clone(&state.resource_monitor),
                                         state.shutdown_tx.subscribe(),
-                                    );
+                                    )
+                                    .with_pending_connection(pending);
 
                                     let connection = state.connections.clone();
                                     tokio::spawn(async move {
@@ -1984,6 +2038,7 @@ impl MqttBroker {
             resource_monitor: Arc::clone(&self.resource_monitor),
             shutdown_tx: shutdown_tx.clone(),
             connections: connections_open,
+            pending: PendingConnections::default(),
         };
 
         Self::spawn_accept_tasks(listeners, &accept_state, &mut task_handles);

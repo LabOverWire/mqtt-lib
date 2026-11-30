@@ -7,6 +7,7 @@ mod subscribe;
 use crate::broker::auth::AuthProvider;
 use crate::broker::config::BrokerConfig;
 use crate::broker::events::{ClientConnectEvent, ClientDisconnectEvent};
+use crate::broker::pending_connections::PendingConnection;
 use crate::broker::resource_monitor::ResourceMonitor;
 use crate::broker::router::{
     MessageRouter, Release, RoutableMessage, TakeoverNotice, ROUTE_BUDGET_MAX,
@@ -122,6 +123,7 @@ pub struct ClientHandler {
     pub(super) stats: Arc<BrokerStats>,
     pub(super) resource_monitor: Arc<ResourceMonitor>,
     pub(super) shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+    pub(super) pending_connection: Option<PendingConnection>,
     pub(super) client_id: Option<String>,
     pub(super) user_id: Option<String>,
     /// The roles this connection's credentials gave it.
@@ -244,6 +246,7 @@ impl ClientHandler {
             stats,
             resource_monitor,
             shutdown_rx,
+            pending_connection: None,
             client_id: None,
             user_id: None,
             roles: Vec::new(),
@@ -315,6 +318,12 @@ impl ClientHandler {
         self
     }
 
+    #[must_use]
+    pub(crate) fn with_pending_connection(mut self, pending: PendingConnection) -> Self {
+        self.pending_connection = Some(pending);
+        self
+    }
+
     #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
     #[must_use]
     pub fn with_quic_connection(mut self, conn: Arc<quinn::Connection>) -> Self {
@@ -382,6 +391,7 @@ impl ClientHandler {
     /// Panics if `client_id` is None after successful connection
     pub async fn run(mut self) -> Result<()> {
         let handshake = self.perform_connect_handshake().await;
+        self.pending_connection = None;
         let (Some(client_id), Some(mut disconnect_rx), Some(queue)) = (
             self.client_id.clone().filter(|_| self.generation != 0),
             self.disconnect_rx.take(),
