@@ -488,6 +488,7 @@ pub async fn run_quic_cluster_connection_handler(
     run_quic_handler_inner(connection, peer_addr, context, None, true, "Cluster QUIC").await;
 }
 
+#[instrument(skip(connection, context, pending), fields(peer_addr = %peer_addr))]
 pub(crate) async fn run_pending_quic_connection_handler(
     connection: Arc<Connection>,
     peer_addr: SocketAddr,

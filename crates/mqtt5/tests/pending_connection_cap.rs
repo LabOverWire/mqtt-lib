@@ -356,3 +356,46 @@ async fn a_quic_peer_that_never_reads_its_connack_leaves_the_pending_count() {
         "a QUIC peer that never let the broker write its CONNACK kept the pending cap of 1"
     );
 }
+
+async fn forward_one_initial(broker_quic: SocketAddr) -> (quinn::Endpoint, JoinHandle<bool>) {
+    let front = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("front socket");
+    let back = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("back socket");
+    let endpoint = quic_peer(None);
+    let handshake = endpoint
+        .connect(front.local_addr().expect("front address"), "localhost")
+        .expect("connect starts");
+    let initiating = tokio::spawn(async move { handshake.await.is_ok() });
+    let mut datagram = [0u8; 2048];
+    let (len, _) = front.recv_from(&mut datagram).await.expect("Initial");
+    back.send_to(&datagram[..len], broker_quic)
+        .await
+        .expect("Initial forwarded");
+    (endpoint, initiating)
+}
+
+#[tokio::test]
+async fn unanswered_quic_initials_hold_at_most_half_the_pending_slots() {
+    let listeners = start(pending_cap(2)).await;
+    let first = forward_one_initial(listeners.quic).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second = forward_one_initial(listeners.quic).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(
+        connected_within(
+            connecting(
+                "pending-cap-after-initials",
+                format!("mqtt://{}", listeners.tcp)
+            ),
+            Duration::from_secs(3)
+        )
+        .await,
+        "two QUIC Initials whose senders never answered held both slots of the pending cap of 2"
+    );
+    first.1.abort();
+    second.1.abort();
+}

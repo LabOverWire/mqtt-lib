@@ -39,6 +39,20 @@ use opentelemetry::metrics::MeterProvider;
 #[cfg(feature = "transport-quic")]
 use quinn::Endpoint;
 
+#[cfg(feature = "transport-quic")]
+fn validated_or_retried(
+    incoming: quinn::Incoming,
+    validation_required: bool,
+) -> Option<quinn::Incoming> {
+    if !validation_required || incoming.remote_address_validated() {
+        return Some(incoming);
+    }
+    if let Err(refused) = incoming.retry() {
+        refused.into_incoming().ignore();
+    }
+    None
+}
+
 fn disable_nagle(stream: &TcpStream, addr: std::net::SocketAddr) {
     if let Err(e) = stream.set_nodelay(true) {
         warn!(addr = %addr, "failed to set TCP_NODELAY on accepted socket: {e}");
@@ -164,6 +178,12 @@ impl AcceptLoopState {
                 Ok(()) = config_rx.changed() => {}
             }
         }
+    }
+
+    #[cfg(feature = "transport-quic")]
+    fn quic_address_validation_required(&self) -> bool {
+        let limit = self.config_rx.borrow().pending_connection_limit();
+        self.pending.is_half_full(limit)
     }
 
     fn snapshot_config(&self) -> Arc<BrokerConfig> {
@@ -1454,6 +1474,10 @@ impl MqttBroker {
                                 debug!("QUIC endpoint closed");
                                 break;
                             };
+                            let validation_required = state.quic_address_validation_required();
+                            let Some(incoming) = validated_or_retried(incoming, validation_required) else {
+                                continue;
+                            };
                             let peer_addr = incoming.remote_address();
                             let Some(pending) = state.admit_pending(&mut shutdown_rx_quic, "QUIC").await else {
                                 incoming.refuse();
@@ -1701,6 +1725,10 @@ impl MqttBroker {
                             let Some(incoming) = incoming else {
                                 debug!("Cluster QUIC endpoint closed");
                                 break;
+                            };
+                            let validation_required = state.quic_address_validation_required();
+                            let Some(incoming) = validated_or_retried(incoming, validation_required) else {
+                                continue;
                             };
                             let peer_addr = incoming.remote_address();
                             let Some(pending) = state.admit_pending(&mut shutdown_rx_quic_cluster, "Cluster QUIC").await else {
