@@ -6,14 +6,16 @@ use mqtt5_protocol::packet::MqttPacket;
 use mqtt5_protocol::protocol::v5::reason_codes::ReasonCode;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
+use ulid::Ulid;
 
-const FIRST_PASSWORD: &[u8] = b"first-password";
-const SECOND_PASSWORD: &[u8] = b"second-password";
+static FIRST_PASSWORD: LazyLock<Vec<u8>> = LazyLock::new(|| Ulid::new().to_string().into_bytes());
+static SECOND_PASSWORD: LazyLock<Vec<u8>> = LazyLock::new(|| Ulid::new().to_string().into_bytes());
 
 struct Server {
     addr: SocketAddr,
@@ -112,7 +114,7 @@ async fn a_cancelled_connect_leaves_the_reconnection_running_with_what_it_had() 
     client
         .connect_with_options(
             &format!("mqtt://{}", first.addr),
-            options("cancelled", FIRST_PASSWORD),
+            options("cancelled", FIRST_PASSWORD.as_slice()),
         )
         .await
         .unwrap();
@@ -120,7 +122,7 @@ async fn a_cancelled_connect_leaves_the_reconnection_running_with_what_it_had() 
     let (silent_listener, silent) = silent_address().await;
     let cancelled = tokio::time::timeout(
         Duration::from_millis(300),
-        client.connect_with_options(&silent, options("cancelled", SECOND_PASSWORD)),
+        client.connect_with_options(&silent, options("cancelled", SECOND_PASSWORD.as_slice())),
     )
     .await;
     assert!(cancelled.is_err(), "the connect was to be cancelled");
@@ -142,11 +144,11 @@ async fn a_cancelled_connect_leaves_the_reconnection_running_with_what_it_had() 
         "no reconnection remains after a cancelled connect"
     );
     assert!(
-        contains(&received, FIRST_PASSWORD),
+        contains(&received, FIRST_PASSWORD.as_slice()),
         "the reconnection did not use the options it had"
     );
     assert!(
-        !contains(&received, SECOND_PASSWORD),
+        !contains(&received, SECOND_PASSWORD.as_slice()),
         "the first server was sent the cancelled connect's credentials"
     );
     drop(silent_listener);
@@ -226,7 +228,10 @@ async fn a_cancelled_first_connect_starts_no_reconnection() {
     let client = MqttClient::new("cancelled-first");
     let cancelled = tokio::time::timeout(
         Duration::from_millis(300),
-        client.connect_with_options(&silent, options("cancelled-first", FIRST_PASSWORD)),
+        client.connect_with_options(
+            &silent,
+            options("cancelled-first", FIRST_PASSWORD.as_slice()),
+        ),
     )
     .await;
     assert!(cancelled.is_err(), "the connect was to be cancelled");
@@ -241,7 +246,7 @@ async fn a_disconnect_stays_in_force_after_a_cancelled_connect() {
     client
         .connect_with_options(
             &format!("mqtt://{}", first.addr),
-            options("cancelled-stopped", FIRST_PASSWORD),
+            options("cancelled-stopped", FIRST_PASSWORD.as_slice()),
         )
         .await
         .unwrap();
@@ -249,7 +254,10 @@ async fn a_disconnect_stays_in_force_after_a_cancelled_connect() {
     let (silent_listener, silent) = silent_address().await;
     let cancelled = tokio::time::timeout(
         Duration::from_millis(300),
-        client.connect_with_options(&silent, options("cancelled-stopped", SECOND_PASSWORD)),
+        client.connect_with_options(
+            &silent,
+            options("cancelled-stopped", SECOND_PASSWORD.as_slice()),
+        ),
     )
     .await;
     assert!(cancelled.is_err(), "the connect was to be cancelled");
@@ -308,7 +316,10 @@ async fn a_connection_made_before_the_cancel_stays_and_is_reconnected() {
     let url = format!("mqtt://{addr}");
     let client = MqttClient::new("cancelled-connected");
     client
-        .connect_with_options(&url, options("cancelled-connected", FIRST_PASSWORD))
+        .connect_with_options(
+            &url,
+            options("cancelled-connected", FIRST_PASSWORD.as_slice()),
+        )
         .await
         .unwrap();
     client
@@ -326,7 +337,10 @@ async fn a_connection_made_before_the_cancel_stays_and_is_reconnected() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let cancelled = tokio::time::timeout(
         Duration::from_millis(500),
-        client.connect_with_options(&url, options("cancelled-connected", FIRST_PASSWORD)),
+        client.connect_with_options(
+            &url,
+            options("cancelled-connected", FIRST_PASSWORD.as_slice()),
+        ),
     )
     .await;
     assert!(
@@ -352,7 +366,7 @@ async fn next_connect_sends_the_cancelled_connects_credentials(id: &str) -> bool
     client
         .connect_with_options(
             &format!("mqtt://{}", first.addr),
-            options(id, FIRST_PASSWORD),
+            options(id, FIRST_PASSWORD.as_slice()),
         )
         .await
         .unwrap();
@@ -360,7 +374,7 @@ async fn next_connect_sends_the_cancelled_connects_credentials(id: &str) -> bool
     let (silent_listener, silent) = silent_address().await;
     let cancelled = tokio::time::timeout(
         Duration::from_millis(50),
-        client.connect_with_options(&silent, options(id, SECOND_PASSWORD)),
+        client.connect_with_options(&silent, options(id, SECOND_PASSWORD.as_slice())),
     )
     .await;
     assert!(cancelled.is_err(), "the connect was to be cancelled");
@@ -374,7 +388,7 @@ async fn next_connect_sends_the_cancelled_connects_credentials(id: &str) -> bool
     next.task.abort();
     let received = next.received.lock().unwrap().clone();
     drop(silent_listener);
-    contains(&received, SECOND_PASSWORD)
+    contains(&received, SECOND_PASSWORD.as_slice())
 }
 
 #[tokio::test]
@@ -400,7 +414,7 @@ async fn two_cancelled_connects_in_a_row_leave_the_reconnection_running() {
     client
         .connect_with_options(
             &format!("mqtt://{}", first.addr),
-            options("cancelled-twice", FIRST_PASSWORD),
+            options("cancelled-twice", FIRST_PASSWORD.as_slice()),
         )
         .await
         .unwrap();
@@ -409,7 +423,10 @@ async fn two_cancelled_connects_in_a_row_leave_the_reconnection_running() {
     for _ in 0..2 {
         let cancelled = tokio::time::timeout(
             Duration::from_millis(100),
-            client.connect_with_options(&silent, options("cancelled-twice", SECOND_PASSWORD)),
+            client.connect_with_options(
+                &silent,
+                options("cancelled-twice", SECOND_PASSWORD.as_slice()),
+            ),
         )
         .await;
         assert!(cancelled.is_err(), "the connect was to be cancelled");
@@ -431,8 +448,8 @@ async fn two_cancelled_connects_in_a_row_leave_the_reconnection_running() {
         after > before,
         "no reconnection remains after two cancelled connects"
     );
-    assert!(contains(&received, FIRST_PASSWORD));
-    assert!(!contains(&received, SECOND_PASSWORD));
+    assert!(contains(&received, FIRST_PASSWORD.as_slice()));
+    assert!(!contains(&received, SECOND_PASSWORD.as_slice()));
     drop(silent_listener);
 }
 
@@ -474,7 +491,10 @@ async fn a_connection_kept_after_a_cancel_gets_all_its_subscriptions_back() {
     let url = format!("mqtt://{addr}");
     let client = MqttClient::new("cancelled-restore");
     client
-        .connect_with_options(&url, options("cancelled-restore", FIRST_PASSWORD))
+        .connect_with_options(
+            &url,
+            options("cancelled-restore", FIRST_PASSWORD.as_slice()),
+        )
         .await
         .unwrap();
     for filter in ["a/1", "b/2"] {
@@ -484,7 +504,10 @@ async fn a_connection_kept_after_a_cancel_gets_all_its_subscriptions_back() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let cancelled = tokio::time::timeout(
         Duration::from_millis(400),
-        client.connect_with_options(&url, options("cancelled-restore", FIRST_PASSWORD)),
+        client.connect_with_options(
+            &url,
+            options("cancelled-restore", FIRST_PASSWORD.as_slice()),
+        ),
     )
     .await;
     assert!(cancelled.is_err(), "the connect was to be cancelled");

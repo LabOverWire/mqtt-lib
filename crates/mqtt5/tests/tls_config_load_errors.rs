@@ -101,8 +101,14 @@ async fn a_certificate_without_a_key_or_a_key_without_a_certificate_is_reported(
             None,
         )
         .await;
-    assert!(cert_only.is_err(), "{cert_only:?}");
-    assert!(key_only.is_err(), "{key_only:?}");
+    assert!(
+        cert_only.is_err(),
+        "a certificate without a key must be refused"
+    );
+    assert!(
+        key_only.is_err(),
+        "a key without a certificate must be refused"
+    );
 }
 
 #[tokio::test]

@@ -27,6 +27,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::RwLock;
+use ulid::Ulid;
 
 const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
 
@@ -407,7 +408,7 @@ async fn a_slow_cleanup_session_doesnt_hold_up_another_users_connect() {
     alice
         .send(&ConnectPacket::new(
             ConnectOptions::new("alice-c")
-                .with_credentials("alice", b"x")
+                .with_credentials("alice", Ulid::new().to_string())
                 .protocol_options,
         ))
         .await;
@@ -420,7 +421,7 @@ async fn a_slow_cleanup_session_doesnt_hold_up_another_users_connect() {
     let mut bob = Raw::open(addr).await;
     bob.send(&ConnectPacket::new(
         ConnectOptions::new("bob-c")
-            .with_credentials("bob", b"x")
+            .with_credentials("bob", Ulid::new().to_string())
             .protocol_options,
     ))
     .await;
