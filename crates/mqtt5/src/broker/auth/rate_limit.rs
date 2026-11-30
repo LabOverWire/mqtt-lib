@@ -1,5 +1,5 @@
 use crate::broker::auth::Identity;
-use crate::error::Result;
+use crate::error::{MqttError, Result};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::future::Future;
@@ -9,11 +9,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::futures::Notified;
 use tokio::sync::Notify;
+use tokio::time::timeout;
 use tracing::warn;
 
 use crate::packet::connect::ConnectPacket;
 
 use super::{AuthProvider, AuthResult, EnhancedAuthResult, EnhancedAuthStatus, ReasonCode};
+
+const ENHANCED_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 type EnhancedAuthFuture<'a> = Pin<Box<dyn Future<Output = Result<EnhancedAuthResult>> + Send + 'a>>;
 
@@ -385,7 +388,9 @@ impl RateLimitedAuthProvider {
                     "Rate limit exceeded",
                 ));
             };
-            let outcome = exchange().await;
+            let outcome = timeout(ENHANCED_STEP_TIMEOUT, exchange())
+                .await
+                .map_err(|_| MqttError::Timeout)?;
             if matches!(&outcome, Ok(result) if result.status == EnhancedAuthStatus::Failed) {
                 reservation.count_as_failure();
             }
