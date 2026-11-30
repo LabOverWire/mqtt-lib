@@ -1,6 +1,6 @@
 # Authentication and Authorization
 
-The broker provides a layered security model that combines identity verification, topic-level authorization, role-based grouping, and tamper-resistant publisher identity. These four layers — **authentication**, **authorization (ACL)**, **RBAC**, and **identity injection** — compose freely: enable any combination depending on your deployment requirements.
+The broker provides a layered security model that combines identity verification, topic-level authorization, role-based grouping, and tamper-resistant publisher identity. These four layers (**authentication**, **authorization (ACL)**, **RBAC**, and **identity injection**) compose freely: enable any combination depending on your deployment requirements.
 
 ## Authentication Methods
 
@@ -33,7 +33,7 @@ Clients connect with `auth_method: "PLAIN"` and provide credentials in the MQTT 
 
 ### SCRAM-SHA-256
 
-Challenge-response authentication that never transmits passwords over the wire. Client-side passwords are zeroized on drop, and constant-time comparison is used for credential verification. Channel binding is not supported — clients using `y,,` (requesting) or `p=` (requiring) channel binding are rejected.
+Challenge-response authentication that never transmits passwords over the wire. Client-side passwords are zeroized on drop, and constant-time comparison is used for credential verification. Channel binding is not supported: clients using `y,,` (requesting) or `p=` (requiring) channel binding are rejected.
 
 ```bash
 mqttv5 broker --auth-method scram --scram-file scram.txt
@@ -51,7 +51,7 @@ Default iteration count: 310,000. Authentication state per client expires after 
 
 ### JWT Authentication
 
-Stateless token verification with HS256, RS256, or ES256. Tokens **must** include `exp` (expiration) and `sub` (subject) claims — tokens missing either are rejected. Verifier selection uses the `kid` (key ID) header, not the `alg` header, which prevents algorithm confusion attacks.
+Stateless token verification with HS256, RS256, or ES256. Tokens **must** include `exp` (expiration) and `sub` (subject) claims; tokens missing either are rejected. Verifier selection uses the `kid` (key ID) header, not the `alg` header, which prevents algorithm confusion attacks.
 
 ```bash
 mqttv5 broker \
@@ -369,11 +369,11 @@ When restoring subscriptions from a previous session, each topic filter is re-au
 
 ### Credentials
 
-Passwords are hashed with Argon2id and never logged. SCRAM-SHA-256 never transmits passwords — client-side passwords are zeroized on drop, and PBKDF2-HMAC-SHA256 handles key derivation. Password and ACL files should have mode 0600, and bridge config Debug output redacts password fields. Enable TLS to protect credentials in transit.
+Passwords are hashed with Argon2id and never logged. SCRAM-SHA-256 never transmits passwords; client-side passwords are zeroized on drop, and PBKDF2-HMAC-SHA256 handles key derivation. Password and ACL files should have mode 0600, and bridge config Debug output redacts password fields. Enable TLS to protect credentials in transit.
 
 ### JWT
 
-Tokens require both `exp` and `sub` claims. Verifier selection uses the `kid` header (not `alg`) to prevent algorithm confusion attacks — single-verifier configurations ignore the token's `alg` header entirely. JWKS endpoints must use HTTPS, and claim pattern regexes are compiled once at config load (invalid patterns fail early). Default clock skew tolerance is 60 seconds. JWKS background refresh runs at a configurable interval (default: 3600s) with cache TTL (default: 86400s).
+Tokens require both `exp` and `sub` claims. Verifier selection uses the `kid` header (not `alg`) to prevent algorithm confusion attacks, and single-verifier configurations ignore the token's `alg` header entirely. JWKS endpoints must use HTTPS, and claim pattern regexes are compiled once at config load (invalid patterns fail early). Default clock skew tolerance is 60 seconds. JWKS background refresh runs at a configurable interval (default: 3600s) with cache TTL (default: 86400s).
 
 ### Certificate Authentication
 
@@ -397,7 +397,7 @@ Authentication rate limiting protects against brute-force attacks. Enabled by de
 |---------|---------|-------------|
 | `max_attempts` | 5 | Failed attempts before lockout |
 | `window_secs` | 60 | Time window for attempt counting |
-| `lockout_secs` | 300 | Lockout duration after exceeding limit |
+| `lockout_secs` | 300 | Lockout duration, counted from the start of the window in which the failures reached `max_attempts`; a value below `window_secs` is raised to `window_secs` |
 
 ### Configuration
 
@@ -415,4 +415,6 @@ AuthConfig {
 }
 ```
 
-Successful authentication clears the attempt counter for that IP/username. Expired entries are cleaned up periodically.
+The limiter keeps two counts for each address and each username: failures, and attempts still being checked. An address or username is locked out only when the failures counted in the current window reach `max_attempts`. The lockout lasts `lockout_secs`, and at least `window_secs`, from the start of the window, and attempts during it are refused with 0x9F. An attempt that finds the failures plus the attempts still being checked at `max_attempts` waits until one of those attempts ends, then checks again. So simultaneous logins from one address, or for one username, are let through a few at a time instead of being refused, and simultaneous wrong guesses reach the provider at most `max_attempts` times before the lockout. A waiting attempt holds nothing. Before CONNACK, every wait for an attempt, and every provider call, is bounded by the CONNECT timeout, which closes the connection without a CONNACK 10 seconds after the broker starts handling it (after the TLS or WebSocket handshake, where there is one); nothing is counted. A first enhanced authentication step that starts as soon as the broker starts handling the connection can instead get CONNACK 0x9F from its own 10 second limit, when both fall due together. After CONNACK, a re-authentication step waits at most 10 seconds for its attempt; if none frees up by then, the broker sends DISCONNECT 0x9F and counts nothing. Once it holds its attempt, the provider has 10 seconds to answer; otherwise the attempt is released uncounted and the broker closes the connection. The broker does not watch the connection while an attempt waits or runs, so an attempt whose client goes away still reaches the provider when a slot frees and counts if it fails. When an attempt ends, it leaves the attempts being checked. A failure the provider reports is added to the failures of the window current at that moment. A success leaves the failures already counted for the address in place, so they expire with their window, and a successful CONNECT clears the failures counted for its username. An attempt that ends in a provider error is not counted, and neither is one that the broker abandons at its CONNECT timeout, or at the 10 second limit on an enhanced authentication or re-authentication step, before the provider answers. An entry is removed once no attempt on it is being checked and its window, or its lockout if it reached the limit, has passed; the tables are swept at most once per window.
+
+The limit applies to the provider the broker finally uses, whether built from `AuthConfig` or installed with `MqttBroker::with_auth_provider`. A configuration reload keeps an installed provider. When the reloaded `rate_limit` settings equal the current ones, the reload keeps the current limiter with its counts and lockouts; only when they differ does it put the provider behind a new limiter built from the reloaded settings, and counts then start afresh. `MqttBroker::auth_provider()` returns the provider without the limiter, so a `CompositeAuthProvider` built around it and installed again is limited once; do not wrap an installed provider in `RateLimitedAuthProvider` as well. Enhanced authentication and re-authentication count failures by IP address only, since the username is not part of those exchanges. A client over the limit is refused with reason code 0x9F (Connection rate exceeded), in CONNACK or, during re-authentication, in DISCONNECT. An MQTT 3.1.1 client gets CONNACK return code 3 (Server unavailable) instead.

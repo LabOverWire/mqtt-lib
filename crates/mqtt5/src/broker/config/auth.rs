@@ -16,7 +16,7 @@ pub struct AuthConfig {
     pub rate_limit: RateLimitConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RateLimitConfig {
     pub enabled: bool,
