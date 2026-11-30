@@ -530,6 +530,17 @@ mod tests {
     }
 
     #[test]
+    fn record_attempt_success_keeps_earlier_failures_of_the_address() {
+        let limiter = AuthRateLimiter::new(2, 60, 300);
+        limiter.record_attempt(address(1), false);
+        limiter.record_attempt(address(1), false);
+        assert!(!limiter.check_rate_limit(address(1)));
+        limiter.record_attempt(address(1), true);
+        assert!(!limiter.check_rate_limit(address(1)));
+        assert_eq!(limiter.ip_entries.lock()[&address(1)].attempts, 2);
+    }
+
+    #[test]
     fn cleanup_expired_keeps_counting_entries_inside_their_window() {
         let limiter = AuthRateLimiter::new(5, 30, 1);
         limiter.record_attempt(address(1), false);

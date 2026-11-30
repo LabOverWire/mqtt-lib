@@ -113,6 +113,33 @@ struct AcceptLoopState {
     connections: mpsc::Sender<()>,
 }
 
+struct ReloadAuth {
+    watch_tx: watch::Sender<Arc<dyn AuthProvider>>,
+    installed_provider: Option<Arc<dyn AuthProvider>>,
+    rate_limiter: Option<Arc<AuthRateLimiter>>,
+}
+
+impl ReloadAuth {
+    fn publish(
+        &mut self,
+        provider: &Arc<dyn AuthProvider>,
+        old: &crate::broker::config::AuthConfig,
+        new: &crate::broker::config::AuthConfig,
+    ) {
+        if new.rate_limit != old.rate_limit {
+            self.rate_limiter = create_rate_limiter(new);
+        }
+        let _ = self
+            .watch_tx
+            .send(rate_limited(provider, self.rate_limiter.as_ref()));
+        if self.installed_provider.is_some() {
+            info!("Installed auth provider kept with the reloaded rate limit");
+        } else {
+            info!("Auth provider recreated from reloaded config");
+        }
+    }
+}
+
 impl AcceptLoopState {
     fn snapshot_config(&self) -> Arc<BrokerConfig> {
         Arc::clone(&self.config_rx.borrow())
@@ -1816,8 +1843,7 @@ impl MqttBroker {
     async fn spawn_hot_reload_task(
         hot_reload_manager: Option<HotReloadManager>,
         config_watch_tx: watch::Sender<Arc<BrokerConfig>>,
-        auth_watch_tx: watch::Sender<Arc<dyn AuthProvider>>,
-        installed_auth_provider: Option<Arc<dyn AuthProvider>>,
+        reload_auth: ReloadAuth,
         reload_rx: Option<mpsc::Receiver<()>>,
         state: &AcceptLoopState,
         task_handles: &mut Vec<tokio::task::JoinHandle<()>>,
@@ -1838,6 +1864,7 @@ impl MqttBroker {
         let mut old_config = state.snapshot_config();
         let mut shutdown_rx_reload = state.shutdown_tx.subscribe();
         let mut reload_rx = reload_rx;
+        let mut reload_auth = reload_auth;
 
         task_handles.push(tokio::spawn(async move {
             loop {
@@ -1891,21 +1918,18 @@ impl MqttBroker {
 
                 resource_monitor.update_limits(Self::default_resource_limits(&new_config));
 
-                let reloaded_auth = match &installed_auth_provider {
+                let reloaded_auth = match &reload_auth.installed_provider {
                     Some(installed) => Ok(Arc::clone(installed)),
                     None => create_auth_provider(&new_config.auth_config).await,
                 };
 
                 match reloaded_auth {
                     Ok(new_auth) => {
-                        let new_rate_limiter = create_rate_limiter(&new_config.auth_config);
-                        let _ =
-                            auth_watch_tx.send(rate_limited(&new_auth, new_rate_limiter.as_ref()));
-                        if installed_auth_provider.is_some() {
-                            info!("Installed auth provider kept with the reloaded rate limit");
-                        } else {
-                            info!("Auth provider recreated from reloaded config");
-                        }
+                        reload_auth.publish(
+                            &new_auth,
+                            &old_config.auth_config,
+                            &new_config.auth_config,
+                        );
 
                         let echo_key = if new_config.echo_suppression_config.enabled {
                             Some(new_config.echo_suppression_config.property_key.clone())
@@ -2003,8 +2027,11 @@ impl MqttBroker {
         Self::spawn_hot_reload_task(
             self.hot_reload_manager.take(),
             self.config_watch_tx.clone(),
-            self.auth_watch_tx.clone(),
-            self.installed_auth_provider.clone(),
+            ReloadAuth {
+                watch_tx: self.auth_watch_tx.clone(),
+                installed_provider: self.installed_auth_provider.clone(),
+                rate_limiter: self.auth_rate_limiter.clone(),
+            },
             self.reload_rx.take(),
             &accept_state,
             &mut task_handles,

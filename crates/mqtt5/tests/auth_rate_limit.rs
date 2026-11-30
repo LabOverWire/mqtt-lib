@@ -222,6 +222,35 @@ async fn a_config_reload_rate_limits_the_installed_provider_with_the_reloaded_li
 }
 
 #[tokio::test]
+async fn a_lockout_survives_a_reload_that_keeps_the_rate_limit_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broker.json");
+    let mut unlimited = config(None);
+    unlimited.auth_config.rate_limit.enabled = false;
+    std::fs::write(&path, serde_json::to_string(&unlimited).unwrap()).unwrap();
+    let broker = MqttBroker::with_config_file(unlimited, path.clone())
+        .await
+        .unwrap()
+        .with_auth_provider(password_provider());
+    let reload = broker.manual_reload_sender().unwrap();
+    let (addr, broker) = run(broker).await;
+
+    std::fs::write(&path, serde_json::to_string(&config(None)).unwrap()).unwrap();
+    reload.send(()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_password_failures_lock_out(addr).await;
+
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    assert_eq!(
+        password_connack(addr, "after-reapplied-config", &secret()).await,
+        ReasonCode::ConnectionRateExceeded,
+        "re-applying the same rate limit settings must keep the lockout"
+    );
+    broker.abort();
+}
+
+#[tokio::test]
 async fn configured_provider_reinstalled_in_a_composite_counts_each_failure_once() {
     let dir = tempfile::tempdir().unwrap();
     let password_file = dir.path().join("passwords");

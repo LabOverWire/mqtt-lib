@@ -35,10 +35,17 @@ impl AuthProvider for HangingProvider {
         _client_addr: SocketAddr,
     ) -> Pin<Box<dyn Future<Output = Result<AuthResult>> + Send + 'a>> {
         Box::pin(async move {
-            if connect.username.as_deref() == Some("hang") {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+            match connect.username.as_deref() {
+                Some("hang") => {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Ok(AuthResult::success())
+                }
+                Some("slow-failure") => {
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    Ok(AuthResult::fail(ReasonCode::BadUsernameOrPassword))
+                }
+                _ => Ok(AuthResult::success()),
             }
-            Ok(AuthResult::success())
         })
     }
 
@@ -168,8 +175,7 @@ fn enhanced_connect(client_id: &str, data: &[u8]) -> ConnectPacket {
     connect
 }
 
-#[tokio::test]
-async fn broker_connect_timeout_during_enhanced_auth_does_not_lock_the_address_out() {
+async fn start_broker() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let config = BrokerConfig::default()
         .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .with_storage(StorageConfig {
@@ -196,6 +202,12 @@ async fn broker_connect_timeout_during_enhanced_auth_does_not_lock_the_address_o
         let _ = broker.run().await;
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn broker_connect_timeout_during_enhanced_auth_does_not_lock_the_address_out() {
+    let (addr, handle) = start_broker().await;
 
     let mut hanging = TcpStream::connect(addr).await.unwrap();
     let mut buffer = bytes::BytesMut::new();
@@ -214,6 +226,47 @@ async fn broker_connect_timeout_during_enhanced_auth_does_not_lock_the_address_o
             connack.reason_code,
             ReasonCode::Success,
             "no attempt from this address failed, yet it is refused"
+        ),
+        other => panic!("expected CONNACK, got {other:?}"),
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn an_attempt_whose_client_disconnects_while_the_provider_runs_still_counts() {
+    let (addr, handle) = start_broker().await;
+
+    let mut leaving = TcpStream::connect(addr).await.unwrap();
+    send(
+        &mut leaving,
+        &ConnectPacket::new(
+            ConnectOptions::new("leaving")
+                .with_credentials("slow-failure", "x")
+                .protocol_options,
+        ),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    leaving.shutdown().await.unwrap();
+    drop(leaving);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let mut next = TcpStream::connect(addr).await.unwrap();
+    let mut buffer = bytes::BytesMut::new();
+    send(
+        &mut next,
+        &ConnectPacket::new(
+            ConnectOptions::new("next")
+                .with_credentials("fine", "x")
+                .protocol_options,
+        ),
+    )
+    .await;
+    match read_next(&mut next, &mut buffer).await {
+        Some(Packet::ConnAck(connack)) => assert_eq!(
+            connack.reason_code,
+            ReasonCode::ConnectionRateExceeded,
+            "the provider finished its failed attempt after the client left, so it counts"
         ),
         other => panic!("expected CONNACK, got {other:?}"),
     }
