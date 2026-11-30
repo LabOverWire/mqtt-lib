@@ -27,9 +27,13 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use ulid::Ulid;
+static PW_A: LazyLock<String> = LazyLock::new(|| Ulid::new().to_string());
+static PW_B: LazyLock<String> = LazyLock::new(|| Ulid::new().to_string());
 
 fn config() -> BrokerConfig {
     BrokerConfig::default()
@@ -163,8 +167,8 @@ fn scram_file(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("scram.txt");
     let lines = format!(
         "{}\n{}\n",
-        generate_scram_credential_line_with_iterations("alice", "pw-a", 4096).unwrap(),
-        generate_scram_credential_line_with_iterations("bob", "pw-b", 4096).unwrap()
+        generate_scram_credential_line_with_iterations("alice", PW_A.as_str(), 4096).unwrap(),
+        generate_scram_credential_line_with_iterations("bob", PW_B.as_str(), 4096).unwrap()
     );
     std::fs::write(&path, lines).unwrap();
     path
@@ -291,7 +295,7 @@ async fn a_multi_step_reauthentication_changes_the_owner_of_the_session() {
     let (addr, _router) = start(Arc::new(provider)).await;
 
     let mut raw = Raw::open(addr).await;
-    let connack = scram_login(&mut raw, "owned", "alice", "pw-a", true).await;
+    let connack = scram_login(&mut raw, "owned", "alice", PW_A.as_str(), true).await;
     assert_eq!(connack[3], 0);
     raw.send(&scram_auth(ReasonCode::ReAuthenticate, &scram_first("bob")))
         .await;
@@ -299,7 +303,7 @@ async fn a_multi_step_reauthentication_changes_the_owner_of_the_session() {
     let first = server_first(&frames[0]);
     raw.send(&scram_auth(
         ReasonCode::ContinueAuthentication,
-        &scram_final("bob", "pw-b", &first),
+        &scram_final("bob", PW_B.as_str(), &first),
     ))
     .await;
     assert_eq!(raw.frames(300).await[0][0], 0xF0);
@@ -307,12 +311,12 @@ async fn a_multi_step_reauthentication_changes_the_owner_of_the_session() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let mut bob = Raw::open(addr).await;
-    let bob_ack = scram_login(&mut bob, "owned", "bob", "pw-b", false).await;
+    let bob_ack = scram_login(&mut bob, "owned", "bob", PW_B.as_str(), false).await;
     assert_eq!((bob_ack[2] & 1, bob_ack[3]), (1, 0));
     drop(bob);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut alice = Raw::open(addr).await;
-    let alice_ack = scram_login(&mut alice, "owned", "alice", "pw-a", false).await;
+    let alice_ack = scram_login(&mut alice, "owned", "alice", PW_A.as_str(), false).await;
     assert_eq!((alice_ack[2] & 1, alice_ack[3]), (0, 0x87));
 }
 

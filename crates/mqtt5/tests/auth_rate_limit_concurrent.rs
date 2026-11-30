@@ -13,6 +13,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use ulid::Ulid;
 
 const MAX_ATTEMPTS: u32 = 3;
 
@@ -89,7 +90,7 @@ fn limited(inner: &Arc<SlowProvider>) -> Arc<RateLimitedAuthProvider> {
 fn connect_as(user: &str) -> ConnectPacket {
     ConnectPacket::new(
         ConnectOptions::new(format!("client-{user}"))
-            .with_credentials(user, "guess")
+            .with_credentials(user, Ulid::new().to_string())
             .protocol_options,
     )
 }
