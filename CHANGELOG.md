@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [mqtt5 0.54.1] - 2026-11-30
+
+### Fixed
+
+- **A configuration reload keeps the provider installed with `MqttBroker::with_auth_provider`**. The reload task built a new provider from the configuration file and replaced the installed one, so a broker with `with_config_file` and its own provider accepted clients the provider refused after the first reload. A broker without an installed provider still rebuilds its provider from the reloaded configuration.
+- **A QoS 2 message that the backup broker had acknowledged with PUBREC is no longer lost when a bridge fails back to the primary** (#416, #417). The bridge disconnected from the backup at once, so a PUBREL cut off by the closing connection was never sent and the exchange was reported delivered. Failback now waits for the messages in flight on the backup, up to 2 s, before it disconnects.
+
+## [mqttv5-cli 0.29.17] - 2026-11-30
+
+### Changed
+
+- Requires mqtt5 0.54.1. See mqtt5 0.54.1.
+
 ## [mqtt5 0.54.0] - 2026-11-29
 
 ### Breaking

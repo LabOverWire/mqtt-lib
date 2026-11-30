@@ -92,47 +92,52 @@ impl AuthRateLimiter {
     }
 
     #[must_use]
-    pub fn reserve_attempt(&self, addr: IpAddr, username: Option<&str>) -> bool {
+    pub fn reserve_attempt(
+        &self,
+        addr: IpAddr,
+        username: Option<&str>,
+    ) -> Option<AttemptReservation<'_>> {
         self.prune_if_due();
         let mut ip_entries = self.ip_entries.lock();
         let mut username_entries = self.username_entries.lock();
         let now = Instant::now();
         if !self.admits(&mut ip_entries, &addr, now) {
-            return false;
+            return None;
         }
         if let Some(name) = username {
             if !self.admits(&mut username_entries, &name.to_string(), now) {
                 warn!(username = %name, "rate limit exceeded for username, rejecting authentication");
-                return false;
+                return None;
             }
         }
-        self.count(&mut ip_entries, addr, now);
-        if let Some(name) = username {
-            self.count(&mut username_entries, name.to_string(), now);
-        }
-        true
+        let ip_window_start = self.count(&mut ip_entries, addr, now);
+        let username = username.map(|name| {
+            let window_start = self.count(&mut username_entries, name.to_string(), now);
+            (name.to_string(), window_start)
+        });
+        Some(AttemptReservation {
+            limiter: self,
+            addr,
+            ip_window_start,
+            username,
+            settled: false,
+        })
     }
 
-    pub fn release_attempt(&self, addr: IpAddr, username: Option<&str>) {
-        Self::uncount(&mut self.ip_entries.lock(), &addr);
-        if let Some(name) = username {
-            Self::uncount(&mut self.username_entries.lock(), &name.to_string());
+    fn uncount<K: std::hash::Hash + Eq>(
+        entries: &mut HashMap<K, RateLimitEntry>,
+        key: &K,
+        window_start: Instant,
+    ) {
+        let Some(entry) = entries.get_mut(key) else {
+            return;
+        };
+        if entry.window_start != window_start {
+            return;
         }
-    }
-
-    pub fn release_successful_attempt(&self, addr: IpAddr, username: Option<&str>) {
-        Self::uncount(&mut self.ip_entries.lock(), &addr);
-        if let Some(name) = username {
-            self.username_entries.lock().remove(name);
-        }
-    }
-
-    fn uncount<K: std::hash::Hash + Eq>(entries: &mut HashMap<K, RateLimitEntry>, key: &K) {
-        if let Some(entry) = entries.get_mut(key) {
-            entry.attempts = entry.attempts.saturating_sub(1);
-            if entry.attempts == 0 {
-                entries.remove(key);
-            }
+        entry.attempts = entry.attempts.saturating_sub(1);
+        if entry.attempts == 0 {
+            entries.remove(key);
         }
     }
 
@@ -174,7 +179,7 @@ impl AuthRateLimiter {
         entries: &mut HashMap<K, RateLimitEntry>,
         key: K,
         now: Instant,
-    ) {
+    ) -> Instant {
         let entry = entries.entry(key).or_insert(RateLimitEntry {
             attempts: 0,
             window_start: now,
@@ -186,6 +191,7 @@ impl AuthRateLimiter {
         } else {
             entry.attempts += 1;
         }
+        entry.window_start
     }
 
     pub fn cleanup_expired(&self) {
@@ -223,6 +229,53 @@ impl AuthRateLimiter {
     }
 }
 
+#[must_use]
+pub struct AttemptReservation<'a> {
+    limiter: &'a AuthRateLimiter,
+    addr: IpAddr,
+    ip_window_start: Instant,
+    username: Option<(String, Instant)>,
+    settled: bool,
+}
+
+impl AttemptReservation<'_> {
+    pub fn count_as_failure(mut self) {
+        self.settled = true;
+    }
+
+    pub fn release_successful(mut self) {
+        self.settled = true;
+        AuthRateLimiter::uncount(
+            &mut self.limiter.ip_entries.lock(),
+            &self.addr,
+            self.ip_window_start,
+        );
+        if let Some((name, _)) = &self.username {
+            self.limiter.username_entries.lock().remove(name);
+        }
+    }
+}
+
+impl Drop for AttemptReservation<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        AuthRateLimiter::uncount(
+            &mut self.limiter.ip_entries.lock(),
+            &self.addr,
+            self.ip_window_start,
+        );
+        if let Some((name, window_start)) = &self.username {
+            AuthRateLimiter::uncount(
+                &mut self.limiter.username_entries.lock(),
+                name,
+                *window_start,
+            );
+        }
+    }
+}
+
 impl Default for AuthRateLimiter {
     fn default() -> Self {
         Self::new(5, 60, 300)
@@ -253,17 +306,17 @@ impl RateLimitedAuthProvider {
         exchange: impl FnOnce() -> EnhancedAuthFuture<'a> + Send + 'a,
     ) -> EnhancedAuthFuture<'a> {
         Box::pin(async move {
-            let ip = client_addr.ip();
-            if !self.rate_limiter.reserve_attempt(ip, None) {
+            let Some(reservation) = self.rate_limiter.reserve_attempt(client_addr.ip(), None)
+            else {
                 return Ok(EnhancedAuthResult::fail_with_reason(
                     auth_method,
                     ReasonCode::ConnectionRateExceeded,
                     "Rate limit exceeded",
                 ));
-            }
+            };
             let outcome = exchange().await;
-            if !matches!(&outcome, Ok(result) if result.status == EnhancedAuthStatus::Failed) {
-                self.rate_limiter.release_attempt(ip, None);
+            if matches!(&outcome, Ok(result) if result.status == EnhancedAuthStatus::Failed) {
+                reservation.count_as_failure();
             }
             outcome
         })
@@ -277,28 +330,23 @@ impl AuthProvider for RateLimitedAuthProvider {
         client_addr: SocketAddr,
     ) -> Pin<Box<dyn Future<Output = Result<AuthResult>> + Send + 'a>> {
         Box::pin(async move {
-            let ip = client_addr.ip();
-            let username = connect.username.as_deref();
-
-            if !self.rate_limiter.reserve_attempt(ip, username) {
+            let Some(reservation) = self
+                .rate_limiter
+                .reserve_attempt(client_addr.ip(), connect.username.as_deref())
+            else {
                 return Ok(AuthResult::fail_with_reason(
                     ReasonCode::ConnectionRateExceeded,
                     "Rate limit exceeded".to_string(),
                 ));
-            }
+            };
 
-            match self.inner.authenticate(connect, client_addr).await {
-                Ok(result) => {
-                    if result.authenticated {
-                        self.rate_limiter.release_successful_attempt(ip, username);
-                    }
-                    Ok(result)
-                }
-                Err(error) => {
-                    self.rate_limiter.release_attempt(ip, username);
-                    Err(error)
-                }
+            let result = self.inner.authenticate(connect, client_addr).await?;
+            if result.authenticated {
+                reservation.release_successful();
+            } else {
+                reservation.count_as_failure();
             }
+            Ok(result)
         })
     }
 
@@ -445,12 +493,40 @@ mod tests {
     fn reserved_attempts_are_pruned_after_the_window() {
         let limiter = AuthRateLimiter::new(3, 1, 1);
         for index in 0..100 {
-            assert!(limiter.reserve_attempt(address(index), Some(&format!("user-{index}"))));
+            limiter
+                .reserve_attempt(address(index), Some(&format!("user-{index}")))
+                .unwrap()
+                .count_as_failure();
         }
         assert_eq!(tracked(&limiter), (100, 100));
         std::thread::sleep(Duration::from_millis(1100));
-        assert!(limiter.reserve_attempt(address(1000), Some("someone-else")));
+        limiter
+            .reserve_attempt(address(1000), Some("someone-else"))
+            .unwrap()
+            .count_as_failure();
         assert_eq!(tracked(&limiter), (1, 1));
+    }
+
+    #[test]
+    fn a_dropped_reservation_is_released() {
+        let limiter = AuthRateLimiter::new(1, 60, 300);
+        drop(limiter.reserve_attempt(address(1), Some("user")).unwrap());
+        assert_eq!(tracked(&limiter), (0, 0));
+        assert!(limiter.check_rate_limit_with_username(address(1), Some("user")));
+    }
+
+    #[test]
+    fn a_release_after_the_window_rolled_over_keeps_the_new_window_count() {
+        let limiter = AuthRateLimiter::new(5, 1, 30);
+        let earlier = limiter.reserve_attempt(address(1), Some("user")).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        limiter
+            .reserve_attempt(address(1), Some("user"))
+            .unwrap()
+            .count_as_failure();
+        drop(earlier);
+        assert_eq!(limiter.ip_entries.lock()[&address(1)].attempts, 1);
+        assert_eq!(limiter.username_entries.lock()["user"].attempts, 1);
     }
 
     #[test]

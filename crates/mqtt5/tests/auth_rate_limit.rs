@@ -195,6 +195,33 @@ async fn failures_of_an_installed_composite_provider_are_rate_limited() {
 }
 
 #[tokio::test]
+async fn a_config_reload_rate_limits_the_installed_provider_with_the_reloaded_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broker.json");
+    let mut unlimited = config(None);
+    unlimited.auth_config.rate_limit.enabled = false;
+    std::fs::write(&path, serde_json::to_string(&unlimited).unwrap()).unwrap();
+    let broker = MqttBroker::with_config_file(unlimited, path.clone())
+        .await
+        .unwrap()
+        .with_auth_provider(password_provider());
+    let reload = broker.manual_reload_sender().unwrap();
+    let (addr, broker) = run(broker).await;
+
+    for attempt in 0..=MAX_ATTEMPTS {
+        let code = password_connack(addr, &format!("unlimited-{attempt}"), &wrong_secret()).await;
+        assert_eq!(code, ReasonCode::BadUsernameOrPassword);
+    }
+
+    std::fs::write(&path, serde_json::to_string(&config(None)).unwrap()).unwrap();
+    reload.send(()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_password_failures_lock_out(addr).await;
+    broker.abort();
+}
+
+#[tokio::test]
 async fn configured_provider_reinstalled_in_a_composite_counts_each_failure_once() {
     let dir = tempfile::tempdir().unwrap();
     let password_file = dir.path().join("passwords");

@@ -10,7 +10,7 @@ pub use composite::{AuthorizationMode, CompositeAuthProvider};
 pub use providers::{
     AllowAllAuthProvider, CertificateAuthProvider, ComprehensiveAuthProvider, PasswordAuthProvider,
 };
-pub use rate_limit::{AuthRateLimiter, RateLimitedAuthProvider};
+pub use rate_limit::{AttemptReservation, AuthRateLimiter, RateLimitedAuthProvider};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use acl_authorized::AclAuthorizedProvider;
