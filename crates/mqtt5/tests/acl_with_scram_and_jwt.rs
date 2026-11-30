@@ -17,9 +17,13 @@ use mqtt5_protocol::protocol::v5::reason_codes::ReasonCode;
 use mqtt5_protocol::QoS;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use ulid::Ulid;
+static PW_R: LazyLock<String> = LazyLock::new(|| Ulid::new().to_string());
+static PW_W: LazyLock<String> = LazyLock::new(|| Ulid::new().to_string());
 
 const SECRET: &str = "acl-test-hs256-secret-0123456789abcdef";
 const ACL: &str = "user writer topic secret/# permission readwrite\n\
@@ -172,8 +176,8 @@ fn auth_config(method: Method, dir: &Path) -> AuthConfig {
             let path = dir.join("passwd.txt");
             let lines = format!(
                 "reader:{}\nwriter:{}\n",
-                PasswordAuthProvider::hash_password("pw-r").unwrap(),
-                PasswordAuthProvider::hash_password("pw-w").unwrap()
+                PasswordAuthProvider::hash_password(PW_R.as_str()).unwrap(),
+                PasswordAuthProvider::hash_password(PW_W.as_str()).unwrap()
             );
             std::fs::write(&path, lines).unwrap();
             AuthConfig::new()
@@ -193,8 +197,10 @@ fn auth_config(method: Method, dir: &Path) -> AuthConfig {
             let path = dir.join("scram.txt");
             let lines = format!(
                 "{}\n{}\n",
-                generate_scram_credential_line_with_iterations("reader", "pw-r", 4096).unwrap(),
-                generate_scram_credential_line_with_iterations("writer", "pw-w", 4096).unwrap()
+                generate_scram_credential_line_with_iterations("reader", PW_R.as_str(), 4096)
+                    .unwrap(),
+                generate_scram_credential_line_with_iterations("writer", PW_W.as_str(), 4096)
+                    .unwrap()
             );
             std::fs::write(&path, lines).unwrap();
             AuthConfig::new()
@@ -299,8 +305,10 @@ async fn run_case(method: Method) -> [String; 5] {
     let dir = tempfile::tempdir().unwrap();
     let addr = start(auth_config(method, dir.path())).await;
 
-    let (mut reader, reader_connack) = login(addr, method, "acl-reader", "reader", "pw-r").await;
-    let (mut writer, writer_connack) = login(addr, method, "acl-writer", "writer", "pw-w").await;
+    let (mut reader, reader_connack) =
+        login(addr, method, "acl-reader", "reader", PW_R.as_str()).await;
+    let (mut writer, writer_connack) =
+        login(addr, method, "acl-writer", "writer", PW_W.as_str()).await;
 
     reader
         .send(&SubscribePacket::new(1).add_filter("secret/x", QoS::AtLeastOnce))
