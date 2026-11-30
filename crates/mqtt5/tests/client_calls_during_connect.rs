@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 const PROMPTLY: Duration = Duration::from_secs(2);
 
@@ -21,17 +21,19 @@ fn waiting_options(client_id: &str) -> ConnectOptions {
         .with_connect_packet_timeout(Duration::from_secs(30))
 }
 
-async fn silent_server() -> String {
+async fn silent_server() -> (String, oneshot::Receiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (connect_read, connect_seen) = oneshot::channel();
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut buffer = [0u8; 256];
         let read = socket.read(&mut buffer).await;
-        assert!(read.is_ok());
+        assert!(matches!(read, Ok(n) if n > 0 && buffer[0] == 0x10));
+        let _ = connect_read.send(());
         tokio::time::sleep(Duration::from_secs(120)).await;
     });
-    format!("mqtt://{addr}")
+    (format!("mqtt://{addr}"), connect_seen)
 }
 
 async fn while_connect_waits_for_connack<F, Fut, T>(client: &MqttClient, call: F) -> Option<T>
@@ -39,12 +41,15 @@ where
     F: FnOnce(MqttClient) -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    let url = silent_server().await;
+    let (url, connect_seen) = silent_server().await;
     let connecting = {
         let client = client.clone();
         tokio::spawn(async move { client.connect(&url).await })
     };
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(Duration::from_secs(5), connect_seen)
+        .await
+        .expect("the server received CONNECT")
+        .expect("the server reported CONNECT");
     let returned = tokio::time::timeout(PROMPTLY, call(client.clone()))
         .await
         .ok();
