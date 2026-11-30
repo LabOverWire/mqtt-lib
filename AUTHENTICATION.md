@@ -1,6 +1,6 @@
 # Authentication and Authorization
 
-The broker provides a layered security model that combines identity verification, topic-level authorization, role-based grouping, and tamper-resistant publisher identity. These four layers — **authentication**, **authorization (ACL)**, **RBAC**, and **identity injection** — compose freely: enable any combination depending on your deployment requirements.
+The broker provides a layered security model that combines identity verification, topic-level authorization, role-based grouping, and tamper-resistant publisher identity. These four layers (**authentication**, **authorization (ACL)**, **RBAC**, and **identity injection**) compose freely: enable any combination depending on your deployment requirements.
 
 ## Authentication Methods
 
@@ -33,7 +33,7 @@ Clients connect with `auth_method: "PLAIN"` and provide credentials in the MQTT 
 
 ### SCRAM-SHA-256
 
-Challenge-response authentication that never transmits passwords over the wire. Client-side passwords are zeroized on drop, and constant-time comparison is used for credential verification. Channel binding is not supported — clients using `y,,` (requesting) or `p=` (requiring) channel binding are rejected.
+Challenge-response authentication that never transmits passwords over the wire. Client-side passwords are zeroized on drop, and constant-time comparison is used for credential verification. Channel binding is not supported: clients using `y,,` (requesting) or `p=` (requiring) channel binding are rejected.
 
 ```bash
 mqttv5 broker --auth-method scram --scram-file scram.txt
@@ -51,7 +51,7 @@ Default iteration count: 310,000. Authentication state per client expires after 
 
 ### JWT Authentication
 
-Stateless token verification with HS256, RS256, or ES256. Tokens **must** include `exp` (expiration) and `sub` (subject) claims — tokens missing either are rejected. Verifier selection uses the `kid` (key ID) header, not the `alg` header, which prevents algorithm confusion attacks.
+Stateless token verification with HS256, RS256, or ES256. Tokens **must** include `exp` (expiration) and `sub` (subject) claims; tokens missing either are rejected. Verifier selection uses the `kid` (key ID) header, not the `alg` header, which prevents algorithm confusion attacks.
 
 ```bash
 mqttv5 broker \
@@ -369,11 +369,11 @@ When restoring subscriptions from a previous session, each topic filter is re-au
 
 ### Credentials
 
-Passwords are hashed with Argon2id and never logged. SCRAM-SHA-256 never transmits passwords — client-side passwords are zeroized on drop, and PBKDF2-HMAC-SHA256 handles key derivation. Password and ACL files should have mode 0600, and bridge config Debug output redacts password fields. Enable TLS to protect credentials in transit.
+Passwords are hashed with Argon2id and never logged. SCRAM-SHA-256 never transmits passwords; client-side passwords are zeroized on drop, and PBKDF2-HMAC-SHA256 handles key derivation. Password and ACL files should have mode 0600, and bridge config Debug output redacts password fields. Enable TLS to protect credentials in transit.
 
 ### JWT
 
-Tokens require both `exp` and `sub` claims. Verifier selection uses the `kid` header (not `alg`) to prevent algorithm confusion attacks — single-verifier configurations ignore the token's `alg` header entirely. JWKS endpoints must use HTTPS, and claim pattern regexes are compiled once at config load (invalid patterns fail early). Default clock skew tolerance is 60 seconds. JWKS background refresh runs at a configurable interval (default: 3600s) with cache TTL (default: 86400s).
+Tokens require both `exp` and `sub` claims. Verifier selection uses the `kid` header (not `alg`) to prevent algorithm confusion attacks, and single-verifier configurations ignore the token's `alg` header entirely. JWKS endpoints must use HTTPS, and claim pattern regexes are compiled once at config load (invalid patterns fail early). Default clock skew tolerance is 60 seconds. JWKS background refresh runs at a configurable interval (default: 3600s) with cache TTL (default: 86400s).
 
 ### Certificate Authentication
 
@@ -415,6 +415,6 @@ AuthConfig {
 }
 ```
 
-An attempt counts from the moment it passes the check, so attempts that run at the same time cannot get past the limit. A failure stays counted. A success takes back its own count, and a successful CONNECT also clears the counter for its username; failures already counted for the address are not cleared by a success and expire with their window. An attempt that ends in a provider error is not counted, and neither is one that the broker abandons at its CONNECT timeout before the provider answers. The broker does not watch the connection while the provider runs, so an attempt whose client disconnects in that time still runs to the provider's answer and counts if it fails. Only a failure that the provider reports stays counted. Taking back a count applies to the window the attempt was counted in: when that window has rolled over while the attempt ran, the count of the new window is left unchanged. Attempts that find the limit reached only because other attempts are still being checked get 0x9F without a lockout, and can retry once those finish. An entry is removed once its window, or its lockout if it reached the limit, has passed; the tables are swept at most once per window.
+The limiter keeps two counts for each address and each username: failures, and attempts still being checked. An attempt is refused with 0x9F only when the failures counted in the current window reach `max_attempts`; that lockout lasts `lockout_secs` from the start of the window. An attempt that finds the failures plus the attempts still being checked at `max_attempts` waits until one of those attempts ends, then checks again. So simultaneous logins from one address, or for one username, are let through a few at a time instead of being refused, and simultaneous wrong guesses reach the provider at most `max_attempts` times before the lockout. A waiting attempt holds nothing: when its client goes away or its CONNECT timeout passes, it simply stops waiting. When an attempt ends, it leaves the attempts being checked. A failure the provider reports is added to the failures of the window current at that moment. A success leaves the failures already counted for the address in place, so they expire with their window, and a successful CONNECT clears the failures counted for its username. An attempt that ends in a provider error is not counted, and neither is one that the broker abandons at its CONNECT timeout before the provider answers. The broker does not watch the connection while the provider runs, so an attempt whose client disconnects in that time still runs to the provider's answer and counts if it fails. An entry is removed once no attempt on it is being checked and its window, or its lockout if it reached the limit, has passed; the tables are swept at most once per window.
 
 The limit applies to the provider the broker finally uses, whether built from `AuthConfig` or installed with `MqttBroker::with_auth_provider`. A configuration reload keeps an installed provider. When the reloaded `rate_limit` settings equal the current ones, the reload keeps the current limiter with its counts and lockouts; only when they differ does it put the provider behind a new limiter built from the reloaded settings, and counts then start afresh. `MqttBroker::auth_provider()` returns the provider without the limiter, so a `CompositeAuthProvider` built around it and installed again is limited once; do not wrap an installed provider in `RateLimitedAuthProvider` as well. Enhanced authentication and re-authentication count failures by IP address only, since the username is not part of those exchanges. A client over the limit is refused with reason code 0x9F (Connection rate exceeded), in CONNACK or, during re-authentication, in DISCONNECT.

@@ -224,10 +224,10 @@ async fn provider_errors_do_not_count_against_the_limit() {
 }
 
 #[tokio::test]
-async fn excess_concurrent_logins_are_turned_away_without_a_lockout() {
+async fn excess_concurrent_logins_wait_for_running_ones_and_all_succeed() {
     let inner = SlowProvider::new(Outcome::Accept);
     let provider = limited(&inner);
-    let attempts = (0..MAX_ATTEMPTS + 2)
+    let attempts = (0..MAX_ATTEMPTS * 3)
         .map(|n| {
             let provider = Arc::clone(&provider);
             tokio::spawn(async move {
@@ -238,20 +238,15 @@ async fn excess_concurrent_logins_are_turned_away_without_a_lockout() {
             })
         })
         .collect::<Vec<_>>();
-    let mut turned_away = 0;
     for attempt in attempts {
         let result = attempt.await.unwrap();
-        if !result.authenticated {
-            assert_eq!(result.reason_code, ReasonCode::ConnectionRateExceeded);
-            turned_away += 1;
-        }
+        assert!(
+            result.authenticated,
+            "a correct login was refused with {:?}",
+            result.reason_code
+        );
     }
-    assert_eq!(turned_away, 2);
-    let retry = provider
-        .authenticate(&connect_as("retry"), address())
-        .await
-        .unwrap();
-    assert!(retry.authenticated);
+    assert_eq!(inner.calls(), (MAX_ATTEMPTS * 3) as usize);
 }
 
 async fn enhanced_status(provider: &RateLimitedAuthProvider) -> Result<EnhancedAuthStatus> {
