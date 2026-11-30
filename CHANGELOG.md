@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [mqtt5 0.54.1] - 2026-11-30
+
+### Fixed
+
+- **A configuration reload keeps the provider installed with `MqttBroker::with_auth_provider`**. The reload task built a new provider from the configuration file and replaced the installed one, so a broker with `with_config_file` and its own provider accepted clients the provider refused after the first reload. A broker without an installed provider still rebuilds its provider from the reloaded configuration.
+- **A QoS 2 message that the backup broker had acknowledged with PUBREC is no longer lost when a bridge fails back to the primary** (#416, #417). The bridge disconnected from the backup at once, so a PUBREL cut off by the closing connection was never sent and the exchange was reported delivered. Failback now waits for the messages in flight on the backup, up to 2 s, before it disconnects.
+
+## [mqttv5-cli 0.29.17] - 2026-11-30
+
+### Changed
+
+- Requires mqtt5 0.54.1. See mqtt5 0.54.1.
+
 ## [mqtt5 0.54.0] - 2026-11-29
 
 ### Breaking
@@ -24,7 +37,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A configuration reload keeps the provider installed with `MqttBroker::with_auth_provider`**. The reload task built a new provider from the configuration file and replaced the installed one, so a broker with `with_config_file` and its own provider accepted clients the provider refused after the first reload. A broker without an installed provider still rebuilds its provider from the reloaded configuration.
 - **The `mqtt5` client checks the server's final SCRAM message in CONNACK and in a final AUTH packet**. `ScramSha256AuthHandler` verified the server signature only when it arrived in an AUTH packet with reason code 0x18, but the broker sends it in the Authentication Data of CONNACK, so the client accepted a CONNACK whatever it carried. `AuthHandler` gained `complete_authentication`, called with the Authentication Data of a successful CONNACK and of an AUTH with reason code 0x00 after a re-authentication; its default accepts, and `ScramSha256AuthHandler` refuses a missing or wrong server-final message with `AuthenticationFailed`.
 - **Authentication attempts that run at the same time count against the authentication rate limit.** The broker checked the limit, waited for the authentication provider, and only then recorded a failed attempt, so connections that authenticated concurrently were all let through before the first failure was recorded. An attempt now counts when it passes the check; a success clears the count, and an attempt that ends in a provider error is not counted. Attempts beyond the limit that arrive while others are still being checked get CONNACK 0x9F (Connection rate exceeded) without a lockout, and retry normally.
 - **The broker says why before it closes a connection over an AUTH 0x18 or 0x19 without an authentication method** (#369). Omitting the Authentication Method from an AUTH is a Protocol Error (section 3.15.2.2.2), but decoding an `AuthPacket` (in mqtt5-protocol) failed on such a packet, so the broker closed the connection with nothing sent. The decoder now accepts it and the receiver checks the method: after CONNACK the broker sends DISCONNECT 0x82 (Protocol Error), and before CONNACK it sends CONNACK 0x82, since no DISCONNECT may be sent there (MQTT-3.14.0-1). The `mqtt5` client still refuses an AUTH 0x18 without a method from the server with a protocol error and does not answer it. It now also treats a server AUTH with reason code 0x19 (Re-authenticate), which only a client may send, as a protocol error: DISCONNECT 0x82 after CONNACK, and `connect` fails with `ProtocolError` before it. For one that carried a method it sent 0x87 and failed with `AuthenticationFailed`. `AuthPacket::validate` and encoding are unchanged.
