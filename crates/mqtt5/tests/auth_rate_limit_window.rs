@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use ulid::Ulid;
 
 const METHOD: &str = "WINDOW";
 
@@ -95,7 +96,7 @@ fn limited(inner: &Arc<CountingProvider>) -> Arc<RateLimitedAuthProvider> {
 fn connect_as(user: &str) -> ConnectPacket {
     ConnectPacket::new(
         ConnectOptions::new(format!("c-{user}"))
-            .with_credentials(user, "guess")
+            .with_credentials(user, Ulid::new().to_string())
             .protocol_options,
     )
 }

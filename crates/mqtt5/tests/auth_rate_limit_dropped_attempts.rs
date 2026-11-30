@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use ulid::Ulid;
 
 const METHOD: &str = "DROPPED";
 
@@ -123,7 +124,7 @@ async fn a_dropped_connect_does_not_count_against_the_address() {
     let provider = limited(AuthRateLimiter::new(1, 60, 300));
     let connect = ConnectPacket::new(
         ConnectOptions::new("hanging")
-            .with_credentials("hang", "x")
+            .with_credentials("hang", Ulid::new().to_string())
             .protocol_options,
     );
 
@@ -136,7 +137,7 @@ async fn a_dropped_connect_does_not_count_against_the_address() {
 
     let connect = ConnectPacket::new(
         ConnectOptions::new("fine")
-            .with_credentials("fine", "x")
+            .with_credentials("fine", Ulid::new().to_string())
             .protocol_options,
     );
     let next = provider.authenticate(&connect, address()).await.unwrap();
@@ -241,7 +242,7 @@ async fn an_attempt_whose_client_disconnects_while_the_provider_runs_still_count
         &mut leaving,
         &ConnectPacket::new(
             ConnectOptions::new("leaving")
-                .with_credentials("slow-failure", "x")
+                .with_credentials("slow-failure", Ulid::new().to_string())
                 .protocol_options,
         ),
     )
@@ -257,7 +258,7 @@ async fn an_attempt_whose_client_disconnects_while_the_provider_runs_still_count
         &mut next,
         &ConnectPacket::new(
             ConnectOptions::new("next")
-                .with_credentials("fine", "x")
+                .with_credentials("fine", Ulid::new().to_string())
                 .protocol_options,
         ),
     )
