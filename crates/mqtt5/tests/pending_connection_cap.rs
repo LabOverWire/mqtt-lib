@@ -9,17 +9,21 @@ mod common;
 use mqtt5::broker::config::{BrokerConfig, QuicConfig, StorageConfig, TlsConfig, WebSocketConfig};
 use mqtt5::broker::MqttBroker;
 use mqtt5::MqttClient;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
 
 struct Listeners {
     tcp: SocketAddr,
     tls: SocketAddr,
     ws: SocketAddr,
     quic: SocketAddr,
-    broker: tokio::task::JoinHandle<()>,
+    broker: JoinHandle<()>,
 }
 
 impl Drop for Listeners {
@@ -28,15 +32,14 @@ impl Drop for Listeners {
     }
 }
 
-async fn start(max_pending: usize) -> Listeners {
+async fn start(config: BrokerConfig) -> Listeners {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let root = common::find_workspace_root();
     let cert = root.join("test_certs/server.pem");
     let key = root.join("test_certs/server.key");
     let any_port: SocketAddr = "127.0.0.1:0".parse().expect("bind address");
-    let config = BrokerConfig::default()
+    let config = config
         .with_bind_address(any_port)
-        .with_max_pending_connections(max_pending)
         .with_storage(StorageConfig::new().with_persistence(false))
         .with_tls(
             TlsConfig::new(cert.clone(), key.clone())
@@ -70,6 +73,10 @@ async fn start(max_pending: usize) -> Listeners {
     }
 }
 
+fn pending_cap(max_pending: usize) -> BrokerConfig {
+    BrokerConfig::default().with_max_pending_connections(max_pending)
+}
+
 async fn silent(addr: SocketAddr) -> TcpStream {
     let socket = TcpStream::connect(addr).await.expect("socket connects");
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -84,10 +91,6 @@ async fn closed_within(socket: &mut TcpStream, wait: Duration) -> bool {
     )
 }
 
-async fn closed_at_once(socket: &mut TcpStream) -> bool {
-    closed_within(socket, Duration::from_secs(1)).await
-}
-
 async fn still_open(socket: &mut TcpStream) -> bool {
     let mut byte = [0u8; 1];
     tokio::time::timeout(Duration::from_millis(500), socket.read(&mut byte))
@@ -98,31 +101,41 @@ async fn still_open(socket: &mut TcpStream) -> bool {
 async fn connects(client_id: &str, url: &str) -> Option<MqttClient> {
     let client = MqttClient::new(client_id);
     client.set_insecure_tls(true).await;
-    let connected = tokio::time::timeout(Duration::from_secs(5), client.connect(url)).await;
+    let connected = tokio::time::timeout(Duration::from_secs(20), client.connect(url)).await;
     matches!(connected, Ok(Ok(()))).then_some(client)
 }
 
-async fn connects_after_release(client_id: &str, url: &str) -> bool {
-    for _ in 0..10 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if let Some(client) = connects(client_id, url).await {
+fn connecting(client_id: &str, url: String) -> JoinHandle<Option<MqttClient>> {
+    let client_id = client_id.to_string();
+    tokio::spawn(async move { connects(&client_id, &url).await })
+}
+
+async fn still_connecting(attempt: &mut JoinHandle<Option<MqttClient>>) -> bool {
+    tokio::time::timeout(Duration::from_secs(1), attempt)
+        .await
+        .is_err()
+}
+
+async fn connected_within(attempt: JoinHandle<Option<MqttClient>>, wait: Duration) -> bool {
+    match tokio::time::timeout(wait, attempt).await {
+        Ok(Ok(Some(client))) => {
             client.disconnect().await.expect("client disconnects");
-            return true;
+            true
         }
+        _ => false,
     }
-    false
 }
 
 #[tokio::test]
-async fn tcp_connections_over_the_pending_cap_are_closed_until_one_leaves() {
-    let listeners = start(2).await;
+async fn a_tcp_client_over_the_pending_cap_waits_until_a_slot_frees() {
+    let listeners = start(pending_cap(2)).await;
     let mut first = silent(listeners.tcp).await;
     let mut second = silent(listeners.tcp).await;
-    let mut over = silent(listeners.tcp).await;
+    let mut waiting = connecting("pending-cap-tcp", format!("mqtt://{}", listeners.tcp));
 
     assert!(
-        closed_at_once(&mut over).await,
-        "a third silent TCP connection was kept with a pending cap of 2"
+        still_connecting(&mut waiting).await,
+        "a third TCP client finished connecting while two silent connections held the pending cap of 2"
     );
     assert!(
         still_open(&mut first).await,
@@ -135,94 +148,167 @@ async fn tcp_connections_over_the_pending_cap_are_closed_until_one_leaves() {
 
     drop(first);
     assert!(
-        connects_after_release("pending-cap-tcp", &format!("mqtt://{}", listeners.tcp)).await,
-        "no client could connect after a silent connection closed"
+        connected_within(waiting, Duration::from_secs(5)).await,
+        "the waiting TCP client did not connect after a silent connection closed"
     );
     drop(second);
 }
 
 #[tokio::test]
 async fn the_pending_cap_is_shared_across_listeners() {
-    let listeners = start(2).await;
+    let listeners = start(pending_cap(2)).await;
     let mut tcp = silent(listeners.tcp).await;
     let ws = silent(listeners.ws).await;
-    let mut over_tls = silent(listeners.tls).await;
-    let mut over_ws = silent(listeners.ws).await;
+    let mut over_tls = connecting("pending-cap-tls", format!("mqtts://{}", listeners.tls));
+    let mut over_ws = connecting("pending-cap-ws", format!("ws://{}/mqtt", listeners.ws));
+    let mut over_quic = connecting("pending-cap-quic", format!("quic://{}", listeners.quic));
 
     assert!(
-        closed_at_once(&mut over_tls).await,
-        "a TLS connection was kept while a TCP and a WebSocket connection held the pending cap of 2"
+        still_connecting(&mut over_tls).await,
+        "a TLS client finished connecting while a TCP and a WebSocket connection held the pending cap of 2"
     );
     assert!(
-        closed_at_once(&mut over_ws).await,
-        "a WebSocket connection was kept while a TCP and a WebSocket connection held the pending cap of 2"
+        still_connecting(&mut over_ws).await,
+        "a WebSocket client finished connecting while a TCP and a WebSocket connection held the pending cap of 2"
     );
     assert!(
-        connects("pending-cap-quic", &format!("quic://{}", listeners.quic))
-            .await
-            .is_none(),
-        "a QUIC client connected while the pending cap was full"
+        still_connecting(&mut over_quic).await,
+        "a QUIC client finished connecting while a TCP and a WebSocket connection held the pending cap of 2"
+    );
+
+    drop(ws);
+    assert!(
+        connected_within(over_tls, Duration::from_secs(10)).await,
+        "the waiting TLS client did not connect after the silent WebSocket connection closed"
+    );
+    assert!(
+        connected_within(over_ws, Duration::from_secs(10)).await,
+        "the waiting WebSocket client did not connect after the silent WebSocket connection closed"
+    );
+    assert!(
+        connected_within(over_quic, Duration::from_secs(10)).await,
+        "the waiting QUIC client did not connect after the silent WebSocket connection closed"
     );
     assert!(
         still_open(&mut tcp).await,
         "the silent TCP connection was closed"
     );
-
-    drop(ws);
-    assert!(
-        connects_after_release("pending-cap-ws", &format!("ws://{}/mqtt", listeners.ws)).await,
-        "no WebSocket client could connect after the silent WebSocket connection closed"
-    );
-    drop(tcp);
-    assert!(
-        connects_after_release(
-            "pending-cap-quic-after",
-            &format!("quic://{}", listeners.quic)
-        )
-        .await,
-        "no QUIC client could connect after the silent TCP connection closed"
-    );
 }
 
 #[tokio::test]
 async fn a_connection_that_completed_connect_leaves_the_pending_count() {
-    let listeners = start(1).await;
-    let connected = connects(
-        "pending-cap-connected",
-        &format!("mqtt://{}", listeners.tcp),
-    )
-    .await
-    .expect("a client connects under the cap");
-    let mut waiting = silent(listeners.tcp).await;
-    let mut over = silent(listeners.tcp).await;
+    let listeners = start(pending_cap(1)).await;
+    let url = format!("mqtt://{}", listeners.tcp);
+    let first = connects("pending-cap-first", &url)
+        .await
+        .expect("a client connects under the cap");
+    let second = connects("pending-cap-second", &url)
+        .await
+        .expect("a second client connects although the first one holds no pending slot");
+    let stalled = silent(listeners.tcp).await;
+    let mut waiting = connecting("pending-cap-third", url);
 
     assert!(
-        still_open(&mut waiting).await,
-        "a silent connection was closed although the only other connection had completed CONNECT"
+        still_connecting(&mut waiting).await,
+        "a client finished connecting while a silent connection held the pending cap of 1"
     );
+    drop(stalled);
     assert!(
-        closed_at_once(&mut over).await,
-        "a second silent connection was kept with a pending cap of 1"
+        connected_within(waiting, Duration::from_secs(5)).await,
+        "the waiting client did not connect after the silent connection closed"
     );
-    connected.disconnect().await.expect("client disconnects");
+    first.disconnect().await.expect("client disconnects");
+    second.disconnect().await.expect("client disconnects");
 }
 
 #[tokio::test]
 async fn a_handshake_timeout_leaves_the_pending_count() {
-    let listeners = start(1).await;
+    let listeners = start(pending_cap(1)).await;
     let mut stalled = silent(listeners.tls).await;
-    let mut over = silent(listeners.tls).await;
+    let mut waiting = connecting("pending-cap-tls", format!("mqtts://{}", listeners.tls));
 
     assert!(
-        closed_at_once(&mut over).await,
-        "a second TLS connection was kept while one TLS handshake held the pending cap of 1"
+        still_connecting(&mut waiting).await,
+        "a TLS client finished connecting while a stalled TLS handshake held the pending cap of 1"
     );
     assert!(
         closed_within(&mut stalled, Duration::from_secs(15)).await,
         "the broker kept a TLS connection that never sent its handshake"
     );
     assert!(
-        connects_after_release("pending-cap-tls", &format!("mqtts://{}", listeners.tls)).await,
-        "no TLS client could connect after a handshake timed out"
+        connected_within(waiting, Duration::from_secs(5)).await,
+        "the waiting TLS client did not connect after the stalled handshake timed out"
+    );
+}
+
+#[tokio::test]
+async fn a_burst_of_clients_within_max_clients_all_connect() {
+    let listeners = start(BrokerConfig::default().with_max_clients(8)).await;
+    let attempts: Vec<_> = (0..8)
+        .map(|i| {
+            connecting(
+                &format!("pending-cap-burst-{i}"),
+                format!("mqtts://{}", listeners.tls),
+            )
+        })
+        .collect();
+    let mut connected = 0;
+    for attempt in attempts {
+        if connected_within(attempt, Duration::from_secs(20)).await {
+            connected += 1;
+        }
+    }
+    assert_eq!(
+        connected, 8,
+        "only {connected} of 8 simultaneous TLS clients connected with max_clients 8 and the default pending cap of 2"
+    );
+}
+
+#[tokio::test]
+async fn a_quic_peer_that_opens_no_control_stream_is_closed_after_the_handshake_timeout() {
+    let listeners = start(pending_cap(1)).await;
+    let root = common::find_workspace_root();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(root.join("test_certs/ca.pem")).expect("ca pem"))
+        .expect("ca added");
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"mqtt".to_vec()];
+    let mut client_config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("quic tls"),
+    ));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(1)));
+    client_config.transport_config(Arc::new(transport));
+    let mut endpoint =
+        quinn::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("client endpoint");
+    endpoint.set_default_client_config(client_config);
+    let idle = endpoint
+        .connect(listeners.quic, "localhost")
+        .expect("connect starts")
+        .await
+        .expect("QUIC handshake completes");
+    let mut waiting = connecting(
+        "pending-cap-after-quic",
+        format!("mqtt://{}", listeners.tcp),
+    );
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), &mut waiting)
+            .await
+            .is_err(),
+        "a TCP client finished connecting while a QUIC peer held the pending cap of 1"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(15), idle.closed())
+            .await
+            .is_ok(),
+        "the broker kept a QUIC connection that opened no control stream for 20 s"
+    );
+    assert!(
+        connected_within(waiting, Duration::from_secs(5)).await,
+        "the waiting TCP client did not connect after the QUIC peer was closed"
     );
 }

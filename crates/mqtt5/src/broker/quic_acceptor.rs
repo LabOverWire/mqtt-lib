@@ -5,6 +5,7 @@ use crate::broker::pending_connections::PendingConnection;
 use crate::broker::quic_flows::{FlowAnswer, FlowInput, FlowOpening};
 use crate::broker::resource_monitor::ResourceMonitor;
 use crate::broker::router::MessageRouter;
+use crate::broker::server::HANDSHAKE_TIMEOUT;
 use crate::broker::storage::DynamicStorage;
 use crate::broker::sys_topics::BrokerStats;
 use crate::broker::transport::BrokerTransport;
@@ -509,7 +510,7 @@ pub(crate) async fn run_pending_quic_connection_handler(
 async fn run_quic_handler_inner(
     connection: Arc<Connection>,
     peer_addr: SocketAddr,
-    context: QuicHandlerContext,
+    mut context: QuicHandlerContext,
     pending: Option<PendingConnection>,
     skip_bridge_forwarding: bool,
     label: &'static str,
@@ -517,11 +518,30 @@ async fn run_quic_handler_inner(
     let (packet_tx, packet_rx) = mpsc::channel::<ExternalInput>(100);
     let (protocol_version_tx, protocol_version_rx) = watch::channel(None);
 
-    let (send, recv) = match connection.accept_bi().await {
-        Ok(streams) => streams,
-        Err(e) => {
+    let control_stream = tokio::select! {
+        biased;
+        _ = context.shutdown_rx.recv() => {
+            connection.close(
+                quinn::VarInt::from_u32(mqtt5_protocol::QuicConnectionCode::NoError.code()),
+                b"broker shutdown",
+            );
+            return;
+        }
+        control_stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.accept_bi()) => control_stream,
+    };
+    let (send, recv) = match control_stream {
+        Ok(Ok(streams)) => streams,
+        Ok(Err(e)) => {
             let reason = crate::transport::quic_error::parse_connection_error(&e);
             error!("Failed to accept control stream from {peer_addr}: {reason}");
+            return;
+        }
+        Err(_) => {
+            warn!("{label} peer {peer_addr} opened no control stream within {HANDSHAKE_TIMEOUT:?}");
+            connection.close(
+                quinn::VarInt::from_u32(mqtt5_protocol::QuicConnectionCode::Unspecified.code()),
+                b"no control stream",
+            );
             return;
         }
     };
