@@ -391,7 +391,6 @@ impl ClientHandler {
     /// Panics if `client_id` is None after successful connection
     pub async fn run(mut self) -> Result<()> {
         let handshake = self.perform_connect_handshake().await;
-        self.pending_connection = None;
         let (Some(client_id), Some(mut disconnect_rx), Some(queue)) = (
             self.client_id.clone().filter(|_| self.generation != 0),
             self.disconnect_rx.take(),
@@ -553,6 +552,7 @@ impl ClientHandler {
             connect_timeout.as_secs()
         );
         let negotiated = timeout(connect_timeout, self.negotiate_connect()).await;
+        self.pending_connection = None;
         let completed = match negotiated {
             Ok(Ok(accepted)) => self.complete_connect(accepted).await,
             Ok(Err(e)) => Err(e),

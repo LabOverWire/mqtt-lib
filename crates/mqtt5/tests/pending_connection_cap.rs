@@ -264,9 +264,7 @@ async fn a_burst_of_clients_within_max_clients_all_connect() {
     );
 }
 
-#[tokio::test]
-async fn a_quic_peer_that_opens_no_control_stream_is_closed_after_the_handshake_timeout() {
-    let listeners = start(pending_cap(1)).await;
+fn quic_peer(stream_window: Option<u32>) -> quinn::Endpoint {
     let root = common::find_workspace_root();
     let mut roots = rustls::RootCertStore::empty();
     roots
@@ -281,10 +279,20 @@ async fn a_quic_peer_that_opens_no_control_stream_is_closed_after_the_handshake_
     ));
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(1)));
+    if let Some(window) = stream_window {
+        transport.stream_receive_window(quinn::VarInt::from_u32(window));
+    }
     client_config.transport_config(Arc::new(transport));
     let mut endpoint =
         quinn::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("client endpoint");
     endpoint.set_default_client_config(client_config);
+    endpoint
+}
+
+#[tokio::test]
+async fn a_quic_peer_that_opens_no_control_stream_is_closed_after_the_handshake_timeout() {
+    let listeners = start(pending_cap(1)).await;
+    let endpoint = quic_peer(None);
     let idle = endpoint
         .connect(listeners.quic, "localhost")
         .expect("connect starts")
@@ -310,5 +318,41 @@ async fn a_quic_peer_that_opens_no_control_stream_is_closed_after_the_handshake_
     assert!(
         connected_within(waiting, Duration::from_secs(5)).await,
         "the waiting TCP client did not connect after the QUIC peer was closed"
+    );
+}
+
+#[tokio::test]
+async fn a_quic_peer_that_never_reads_its_connack_leaves_the_pending_count() {
+    let listeners = start(pending_cap(1)).await;
+    let endpoint = quic_peer(Some(0));
+    let blocked = endpoint
+        .connect(listeners.quic, "localhost")
+        .expect("connect starts")
+        .await
+        .expect("QUIC handshake completes");
+    let (mut control, mut replies) = blocked.open_bi().await.expect("control stream opens");
+    control
+        .write_all(&[
+            0x10, 14, 0, 4, b'M', b'Q', b'T', b'T', 5, 0x02, 0, 0, 0, 0, 1, b'q',
+        ])
+        .await
+        .expect("CONNECT written");
+    let mut connack = [0u8; 16];
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), replies.read(&mut connack))
+            .await
+            .is_err(),
+        "the QUIC peer with a zero receive window read its CONNACK"
+    );
+    assert!(
+        connected_within(
+            connecting(
+                "pending-cap-after-blocked-quic",
+                format!("mqtt://{}", listeners.tcp)
+            ),
+            Duration::from_secs(5)
+        )
+        .await,
+        "a QUIC peer that never let the broker write its CONNACK kept the pending cap of 1"
     );
 }
