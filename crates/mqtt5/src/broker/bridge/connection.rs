@@ -203,9 +203,26 @@ struct Unsettled {
     publishes: Mutex<BTreeMap<u64, (Outbound, PublishHandle)>>,
     queue: Arc<OutboundQueue>,
     bridge_name: String,
+    in_flight: watch::Sender<usize>,
 }
 
 impl Unsettled {
+    fn add_in_flight(&self) {
+        self.in_flight.send_modify(|count| *count += 1);
+    }
+
+    fn remove_in_flight(&self, settled: usize) {
+        self.in_flight
+            .send_modify(|count| *count = count.saturating_sub(settled));
+    }
+
+    async fn all_settled(&self) {
+        let mut in_flight = self.in_flight.subscribe();
+        if in_flight.wait_for(|count| *count == 0).await.is_err() {
+            debug!(bridge = %self.bridge_name, "in-flight count closed before it settled");
+        }
+    }
+
     /// Puts the `QoS` 2 publishes the remote lost with its session back ahead of the queued
     /// messages, in the order they were sent, up to the first `QoS` 2 publish still pending.
     /// Returns whether one is still pending.
@@ -228,11 +245,12 @@ impl Unsettled {
                 _ => {}
             }
         }
-        let requeued = lost
+        let requeued: Vec<Outbound> = lost
             .into_iter()
             .filter_map(|sequence| publishes.remove(&sequence).map(|(outbound, _)| outbound))
             .collect();
         drop(publishes);
+        self.remove_in_flight(requeued.len());
         for dropped in self.queue.push_lost(requeued) {
             warn!(bridge = %self.bridge_name, topic = %dropped.topic, "outbound queue full, dropped the oldest message");
         }
@@ -241,6 +259,7 @@ impl Unsettled {
 }
 
 const EGRESS_RETRY_DELAY: Duration = Duration::from_millis(50);
+const FAILBACK_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 const EGRESS_UNSETTLED_CAPACITY: usize = u16::MAX as usize;
 
 enum Begun {
@@ -265,21 +284,25 @@ impl Egress {
             let Some((outbound, segment)) = egress.queue.pop_front().await else {
                 return;
             };
+            egress.unsettled.add_in_flight();
             match egress.begin(&outbound, &link).await {
                 Begun::Handle(handle) if outbound.options.qos == QoS::AtMostOnce => {
                     egress.settle(outbound, handle).await;
+                    egress.unsettled.remove_in_flight(1);
                 }
                 Begun::Handle(handle) => {
                     if unsettled.send((outbound, handle)).await.is_err() {
+                        egress.unsettled.remove_in_flight(1);
                         return;
                     }
                 }
                 Begun::LinkDown => {
+                    egress.unsettled.remove_in_flight(1);
                     if let Some(dropped) = egress.queue.push_front(outbound, segment) {
                         warn!(bridge = %egress.bridge_name, topic = %dropped.topic, "outbound queue full, dropped the oldest message");
                     }
                 }
-                Begun::Abandoned => {}
+                Begun::Abandoned => egress.unsettled.remove_in_flight(1),
             }
         }
     }
@@ -355,6 +378,7 @@ impl Egress {
                             .unwrap_or_else(PoisonError::into_inner)
                             .remove(&sequence);
                         if let Some((outbound, _)) = settled {
+                            self.unsettled.remove_in_flight(1);
                             self.record(&outbound, outcome);
                         }
                     }
@@ -1748,6 +1772,7 @@ impl BridgeConnection {
                     publishes: Mutex::new(BTreeMap::new()),
                     queue: Arc::clone(&queue),
                     bridge_name: self.config.name.clone(),
+                    in_flight: watch::Sender::new(0),
                 })
             }));
             let egress = Egress {
@@ -1830,13 +1855,16 @@ impl BridgeConnection {
         Ok(())
     }
 
-    /// Ends the connection to a backup broker so that the next one tries the primary first.
+    /// Stops handing messages to a backup broker, waits for those in flight there to settle,
+    /// then ends the connection so that the next one tries the primary first.
     async fn leave_backup(&self) {
         info!(
             "Bridge '{}' failing back to the primary broker",
             self.config.name
         );
         self.failing_back.store(true, Ordering::Relaxed);
+        self.link.send_replace(false);
+        self.settle_in_flight().await;
         if let Err(e) = self.client.disconnect().await {
             debug!(bridge = %self.config.name, error = %e, "bridge client disconnect failed during failback");
         }
@@ -1845,6 +1873,23 @@ impl BridgeConnection {
         stats.connected = false;
         self.link.send_replace(false);
         stats.connected_since = None;
+    }
+
+    async fn settle_in_flight(&self) {
+        let Some(unsettled) = self.unsettled.get() else {
+            return;
+        };
+        let mut shutdown = self.shutdown_tx.subscribe();
+        if !self.running.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::select! {
+            () = unsettled.all_settled() => {}
+            _ = shutdown.recv() => {}
+            () = tokio::time::sleep(FAILBACK_SETTLE_TIMEOUT) => {
+                warn!(bridge = %self.config.name, timeout = ?FAILBACK_SETTLE_TIMEOUT, "messages in flight on the backup broker did not settle before failing back");
+            }
+        }
     }
 
     async fn mark_disconnected(&self) {
