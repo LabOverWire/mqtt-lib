@@ -197,3 +197,22 @@ async fn an_enhanced_continue_released_after_the_window_rolled_over_keeps_the_ne
         "max_attempts is 2, but the provider checked {refusals} failing steps inside one window"
     );
 }
+
+#[tokio::test]
+async fn a_lockout_shorter_than_the_window_lasts_until_the_window_ends() {
+    let limiter = AuthRateLimiter::new(2, 2, 1);
+    let address = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 1));
+    let mut failures = 0;
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(1800) {
+        if let Some(reservation) = limiter.reserve_attempt(address, None).await {
+            reservation.count_as_failure();
+            failures += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        failures, 2,
+        "failures reaching the provider inside one 2 s window with max_attempts 2 and a 1 s lockout"
+    );
+}

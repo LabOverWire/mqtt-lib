@@ -50,7 +50,7 @@ impl AuthRateLimiter {
             settled: Notify::new(),
             max_attempts,
             window_duration: Duration::from_secs(window_secs),
-            lockout_duration: Duration::from_secs(lockout_secs),
+            lockout_duration: Duration::from_secs(lockout_secs.max(window_secs)),
         }
     }
 
