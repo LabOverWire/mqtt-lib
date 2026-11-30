@@ -1975,7 +1975,6 @@ impl MqttBroker {
 
         let mut change_rx = manager.subscribe_to_changes();
         let config_handle = manager.current_config_handle();
-        let config_path = manager.config_path().to_path_buf();
         let resource_monitor = Arc::clone(&state.resource_monitor);
         let router = Arc::clone(&state.router);
         let mut old_config = state.snapshot_config();
@@ -2008,16 +2007,11 @@ impl MqttBroker {
                     }
                     () = reload_trigger => {
                         info!("Manual config reload triggered");
-                        match HotReloadManager::reload_config_file(&config_path).await {
-                            Ok(new_cfg) => {
-                                if let Err(e) = new_cfg.validate() {
-                                    error!("Reloaded config is invalid, ignoring: {e}");
-                                    continue;
-                                }
-                                *config_handle.write().await = new_cfg;
-                            }
+                        match manager.reload_now().await {
+                            Ok(true) => continue,
+                            Ok(false) => info!("Configuration unchanged, applying it again"),
                             Err(e) => {
-                                error!("Failed to read config file: {e}");
+                                error!("Manual config reload failed, keeping current config: {e}");
                                 continue;
                             }
                         }
