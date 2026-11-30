@@ -377,11 +377,8 @@ impl RateLimitedAuthProvider {
         exchange: impl FnOnce() -> EnhancedAuthFuture<'a> + Send + 'a,
     ) -> EnhancedAuthFuture<'a> {
         Box::pin(async move {
-            let Some(reservation) = self
-                .rate_limiter
-                .reserve_attempt(client_addr.ip(), None)
-                .await
-            else {
+            let reserving = self.rate_limiter.reserve_attempt(client_addr.ip(), None);
+            let Ok(Some(reservation)) = timeout(ENHANCED_STEP_TIMEOUT, reserving).await else {
                 return Ok(EnhancedAuthResult::fail_with_reason(
                     auth_method,
                     ReasonCode::ConnectionRateExceeded,
