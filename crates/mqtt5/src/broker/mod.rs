@@ -36,6 +36,8 @@ pub mod config;
 pub mod events;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hot_reload;
+#[cfg(not(target_arch = "wasm32"))]
+mod pending_connections;
 #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
 pub mod quic_acceptor;
 #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]

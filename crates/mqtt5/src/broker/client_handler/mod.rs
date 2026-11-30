@@ -7,6 +7,7 @@ mod subscribe;
 use crate::broker::auth::AuthProvider;
 use crate::broker::config::BrokerConfig;
 use crate::broker::events::{ClientConnectEvent, ClientDisconnectEvent};
+use crate::broker::pending_connections::PendingConnection;
 use crate::broker::resource_monitor::ResourceMonitor;
 use crate::broker::router::{
     MessageRouter, Release, RoutableMessage, TakeoverNotice, ROUTE_BUDGET_MAX,
@@ -122,6 +123,7 @@ pub struct ClientHandler {
     pub(super) stats: Arc<BrokerStats>,
     pub(super) resource_monitor: Arc<ResourceMonitor>,
     pub(super) shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+    pub(super) pending_connection: Option<PendingConnection>,
     pub(super) client_id: Option<String>,
     pub(super) user_id: Option<String>,
     /// The roles this connection's credentials gave it.
@@ -244,6 +246,7 @@ impl ClientHandler {
             stats,
             resource_monitor,
             shutdown_rx,
+            pending_connection: None,
             client_id: None,
             user_id: None,
             roles: Vec::new(),
@@ -312,6 +315,12 @@ impl ClientHandler {
     #[must_use]
     pub fn with_skip_bridge_forwarding(mut self, skip: bool) -> Self {
         self.skip_bridge_forwarding = skip;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_pending_connection(mut self, pending: PendingConnection) -> Self {
+        self.pending_connection = Some(pending);
         self
     }
 
@@ -543,6 +552,7 @@ impl ClientHandler {
             connect_timeout.as_secs()
         );
         let negotiated = timeout(connect_timeout, self.negotiate_connect()).await;
+        self.pending_connection = None;
         let completed = match negotiated {
             Ok(Ok(accepted)) => self.complete_connect(accepted).await,
             Ok(Err(e)) => Err(e),
