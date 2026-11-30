@@ -274,6 +274,11 @@ impl Subscription {
     }
 }
 
+enum RetainedChange {
+    Stored(RetainedMessage),
+    Removed,
+}
+
 #[derive(Default)]
 struct RetainedStore {
     messages: HashMap<String, RetainedMessage>,
@@ -1298,6 +1303,38 @@ impl MessageRouter {
         generation: Option<u64>,
         request: SubscriptionRequest,
     ) -> Result<Subscribed> {
+        self.register_subscription(generation, request, None::<fn(Vec<PublishPacket>)>)
+            .await
+    }
+
+    /// Adds a subscription like [`Self::subscribe_as`] and, when its Retain Handling asks for
+    /// them, hands the matching retained messages to `offer` before any later publish is
+    /// routed to the subscription.
+    ///
+    /// # Errors
+    /// Returns an error when `retain_handling` is invalid.
+    pub async fn subscribe_offering_retained<F>(
+        &self,
+        generation: Option<u64>,
+        request: SubscriptionRequest,
+        offer: F,
+    ) -> Result<Subscribed>
+    where
+        F: FnOnce(Vec<PublishPacket>),
+    {
+        self.register_subscription(generation, request, Some(offer))
+            .await
+    }
+
+    async fn register_subscription<F>(
+        &self,
+        generation: Option<u64>,
+        request: SubscriptionRequest,
+        offer: Option<F>,
+    ) -> Result<Subscribed>
+    where
+        F: FnOnce(Vec<PublishPacket>),
+    {
         let SubscriptionRequest {
             client_id,
             topic_filter,
@@ -1359,6 +1396,14 @@ impl MessageRouter {
             debug!("Client {} subscribed to {}", client_id, topic_filter);
             Subscribed::New
         };
+        let wants_retained = match retain_handling {
+            0 => true,
+            1 => outcome == Subscribed::New,
+            _ => false,
+        };
+        if let Some(offer) = offer.filter(|_| wants_retained) {
+            offer(self.get_retained_messages(&topic_filter).await);
+        }
         drop(subs_map);
 
         if let Some(group) = share_group {
@@ -1641,15 +1686,15 @@ impl MessageRouter {
             );
         }
 
-        if publish.retain {
-            self.handle_retain_storage(publish, retained_limits_apply)
-                .await;
-        }
-
-        let plans = {
+        let (plans, retained_change) = {
             let exact = self.exact_subscriptions.read().await;
             let wildcard = self.wildcard_subscriptions.read().await;
             let clients = self.clients.read().await;
+            let retained_change = if publish.retain {
+                self.apply_retained(publish, retained_limits_apply).await
+            } else {
+                None
+            };
 
             let (mut share_groups, regular_subs) =
                 Self::collect_matching_subscriptions(&exact, &wildcard, &publish.topic_name);
@@ -1668,8 +1713,12 @@ impl MessageRouter {
                     plans.push(plan);
                 }
             }
-            plans
+            (plans, retained_change)
         };
+
+        if let Some(change) = retained_change {
+            self.persist_retained(publish, change).await;
+        }
 
         for plan in plans {
             Self::execute_plan(plan, publishing_client_id, deadline).await;
@@ -1690,54 +1739,58 @@ impl MessageRouter {
         }
     }
 
-    async fn handle_retain_storage(&self, publish: &PublishPacket, retained_limits_apply: bool) {
-        let (should_remove, retained_msg) = if publish.payload.is_empty() {
-            self.retained_messages
-                .write()
-                .await
-                .remove(&publish.topic_name);
+    async fn apply_retained(
+        &self,
+        publish: &PublishPacket,
+        retained_limits_apply: bool,
+    ) -> Option<RetainedChange> {
+        let mut retained = self.retained_messages.write().await;
+        if publish.payload.is_empty() {
+            retained.remove(&publish.topic_name);
             debug!("Deleted retained message for topic: {}", publish.topic_name);
-            (true, None)
-        } else {
-            let max_size = self.max_retained_message_size();
-            let max_count = self.max_retained_messages();
-            let retained_msg = RetainedMessage::new(publish.clone());
-            {
-                let mut retained = self.retained_messages.write().await;
-                let too_large = max_size > 0 && publish.payload.len() > max_size;
-                let store_full = retained.full_for_client(&publish.topic_name, max_count);
-                if retained_limits_apply && (too_large || store_full) {
-                    warn!(
-                        topic = %publish.topic_name,
-                        payload_len = publish.payload.len(),
-                        max_retained_message_size = max_size,
-                        max_retained_messages = max_count,
-                        "Retained message limit reached: delivering without retaining"
-                    );
-                    return;
-                }
-                retained.insert(
-                    publish.topic_name.clone(),
-                    retained_msg.clone(),
-                    !retained_limits_apply,
-                );
-            }
-            debug!("Stored retained message for topic: {}", publish.topic_name);
-            (false, Some(retained_msg))
-        };
+            return Some(RetainedChange::Removed);
+        }
+        let max_size = self.max_retained_message_size();
+        let max_count = self.max_retained_messages();
+        let too_large = max_size > 0 && publish.payload.len() > max_size;
+        let store_full = retained.full_for_client(&publish.topic_name, max_count);
+        if retained_limits_apply && (too_large || store_full) {
+            warn!(
+                topic = %publish.topic_name,
+                payload_len = publish.payload.len(),
+                max_retained_message_size = max_size,
+                max_retained_messages = max_count,
+                "Retained message limit reached: delivering without retaining"
+            );
+            return None;
+        }
+        let retained_msg = RetainedMessage::new(publish.clone());
+        retained.insert(
+            publish.topic_name.clone(),
+            retained_msg.clone(),
+            !retained_limits_apply,
+        );
+        debug!("Stored retained message for topic: {}", publish.topic_name);
+        Some(RetainedChange::Stored(retained_msg))
+    }
 
+    async fn persist_retained(&self, publish: &PublishPacket, change: RetainedChange) {
         if let Some(ref storage) = self.storage {
-            if should_remove {
-                if let Err(e) = storage.remove_retained_message(&publish.topic_name).await {
-                    error!("Failed to remove retained message from storage: {e}");
+            let outcome = match change {
+                RetainedChange::Removed => {
+                    storage.remove_retained_message(&publish.topic_name).await
                 }
-            } else if let Some(ref msg) = retained_msg {
-                if let Err(e) = storage
-                    .store_retained_message(&publish.topic_name, msg.clone())
-                    .await
-                {
-                    error!("Failed to store retained message to storage: {e}");
+                RetainedChange::Stored(msg) => {
+                    storage
+                        .store_retained_message(&publish.topic_name, msg)
+                        .await
                 }
+            };
+            if let Err(e) = outcome {
+                error!(
+                    topic = %publish.topic_name,
+                    "Failed to update retained message in storage: {e}"
+                );
             }
         }
 
@@ -3110,6 +3163,114 @@ mod tests {
         let retained = router.get_retained_messages("test/status").await;
         assert_eq!(retained.len(), 1);
         assert_eq!(&retained[0].payload[..], b"online");
+    }
+
+    fn retained_publish(topic: &str, payload: &'static [u8]) -> PublishPacket {
+        let mut publish = PublishPacket::new(topic, payload, QoS::AtMostOnce);
+        publish.retain = true;
+        publish
+    }
+
+    async fn subscribe_collecting(
+        router: &MessageRouter,
+        request: SubscriptionRequest,
+    ) -> (Subscribed, Option<Vec<PublishPacket>>) {
+        let mut offered = None;
+        let outcome = router
+            .subscribe_offering_retained(None, request, |retained| offered = Some(retained))
+            .await
+            .unwrap();
+        (outcome, offered)
+    }
+
+    #[tokio::test]
+    async fn test_offered_snapshot_follows_retain_handling() {
+        let router = MessageRouter::new();
+        router
+            .route_message(&retained_publish("rh/a", b"v"), None)
+            .await;
+
+        let (outcome, offered) = subscribe_collecting(
+            &router,
+            SubscriptionRequest::new("c", "rh/#", QoS::AtMostOnce),
+        )
+        .await;
+        assert_eq!(outcome, Subscribed::New);
+        assert_eq!(offered.map(|r| r.len()), Some(1));
+
+        let (outcome, offered) = subscribe_collecting(
+            &router,
+            SubscriptionRequest::new("c", "rh/#", QoS::AtMostOnce).with_retain_handling(1),
+        )
+        .await;
+        assert_eq!(outcome, Subscribed::Updated);
+        assert!(offered.is_none());
+
+        let (_, offered) = subscribe_collecting(
+            &router,
+            SubscriptionRequest::new("d", "rh/#", QoS::AtMostOnce).with_retain_handling(1),
+        )
+        .await;
+        assert_eq!(offered.map(|r| r.len()), Some(1));
+
+        let (_, offered) = subscribe_collecting(
+            &router,
+            SubscriptionRequest::new("e", "rh/#", QoS::AtMostOnce).with_retain_handling(2),
+        )
+        .await;
+        assert!(offered.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_offered_snapshot_precedes_later_live_publish() {
+        let router = MessageRouter::new();
+        let mut rx = TestLanes::new(10);
+        let (dtx, _drx) = tokio::sync::oneshot::channel();
+        router
+            .register_client(
+                "sub".to_string(),
+                rx.lanes(),
+                router.queue_handle("sub"),
+                dtx,
+            )
+            .await;
+        router
+            .route_message(&retained_publish("order/t", b"p1"), None)
+            .await;
+
+        let lanes = rx.lanes();
+        router
+            .subscribe_offering_retained(
+                None,
+                SubscriptionRequest::new("sub", "order/t", QoS::AtMostOnce),
+                |retained| {
+                    for publish in retained {
+                        lanes
+                            .qos0_tx
+                            .try_send(RoutableMessage {
+                                publish,
+                                target_flow: None,
+                                subscription_instance: None,
+                                received_at_ms: 0,
+                            })
+                            .unwrap();
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        router
+            .route_message(&retained_publish("order/t", b"p2"), None)
+            .await;
+
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert_eq!(&first.publish.payload[..], b"p1");
+        assert_eq!(&second.publish.payload[..], b"p2");
+        assert!(!second.publish.retain);
+        assert!(rx.try_recv().is_err());
+        let current = router.get_retained_messages("order/t").await;
+        assert_eq!(&current[0].payload[..], b"p2");
     }
 
     #[tokio::test]
