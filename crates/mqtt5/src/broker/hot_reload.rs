@@ -1,7 +1,6 @@
 //! Configuration hot-reload system for the MQTT broker
 //!
-//! This module provides the ability to reload broker configuration without restarting,
-//! which is essential for production deployments and achieving mosquitto-killer status.
+//! Reloads the broker configuration without restarting the broker.
 
 use crate::broker::config::BrokerConfig;
 use crate::error::{MqttError, Result};
@@ -103,7 +102,6 @@ impl HotReloadManager {
     pub async fn start(&mut self) -> Result<()> {
         info!("Starting configuration hot-reload system");
 
-        // Initialize file modification time
         if let Ok(metadata) = fs::metadata(&self.config_path).await {
             if let Ok(modified) = metadata.modified() {
                 *self.last_modified.write().await = Some(modified);
@@ -120,7 +118,6 @@ impl HotReloadManager {
             }
         }
 
-        // Start file system monitoring
         let watcher = self.start_file_watcher();
         self.watcher_handle = Some(watcher);
 
@@ -158,7 +155,6 @@ impl HotReloadManager {
                                 if new_hash == old_hash {
                                     debug!("Configuration file changed but content hash unchanged");
                                 } else {
-                                    // Validate the new configuration
                                     if let Err(e) = new_config.validate() {
                                         error!(
                                             "Invalid configuration file, ignoring reload: {}",
@@ -167,11 +163,9 @@ impl HotReloadManager {
                                         continue;
                                     }
 
-                                    // Update stored configuration
                                     *current_config.write().await = new_config;
                                     *config_hash.write().await = new_hash;
 
-                                    // Send change notification
                                     let event = ConfigChangeEvent {
                                         timestamp: unix_timestamp_secs(),
                                         change_type: ConfigChangeType::FullReload,
@@ -192,9 +186,7 @@ impl HotReloadManager {
                             }
                         }
                     }
-                    Ok(false) => {
-                        // No change
-                    }
+                    Ok(false) => {}
                     Err(e) => {
                         warn!("Error checking configuration file: {e}");
                     }
@@ -304,7 +296,6 @@ impl HotReloadManager {
             .await
             .map_err(|e| MqttError::Io(format!("Failed to read config file: {e}")))?;
 
-        // Support both JSON and TOML formats
         let config = if config_path.extension().and_then(|s| s.to_str()) == Some("toml") {
             toml::from_str(&config_content)
                 .map_err(|e| MqttError::Configuration(format!("Invalid TOML config: {e}")))?
@@ -335,42 +326,57 @@ impl HotReloadManager {
     ///
     /// # Errors
     /// Returns an error if the config file cannot be read or the new config is invalid.
-    ///
-    /// # Panics
-    /// Panics if the system time is before the Unix epoch (should not happen).
     pub async fn reload_now(&self) -> Result<bool> {
         info!("Manually triggering configuration reload");
 
+        let modified = fs::metadata(&self.config_path)
+            .await
+            .and_then(|metadata| metadata.modified())
+            .ok();
         let new_config = Self::reload_config_file(&self.config_path).await?;
         let new_hash = Self::calculate_config_hash(&new_config);
         let old_hash = *self.config_hash.read().await;
 
-        if new_hash == old_hash {
-            info!("Configuration unchanged, no reload needed");
-            Ok(false)
+        let change_type = if new_hash == old_hash {
+            self.record_modified(modified).await;
+            if !Self::check_linked_files_changed(&self.current_config, &self.linked_hashes).await {
+                info!("Configuration unchanged, no reload needed");
+                return Ok(false);
+            }
+            ConfigChangeType::AuthConfig
         } else {
-            // Validate the new configuration
             new_config.validate()?;
 
-            // Update stored configuration
             *self.current_config.write().await = new_config;
             *self.config_hash.write().await = new_hash;
+            self.record_modified(modified).await;
+            Self::check_linked_files_changed(&self.current_config, &self.linked_hashes).await;
+            ConfigChangeType::FullReload
+        };
 
-            // Send change notification
-            let event = ConfigChangeEvent {
-                timestamp: unix_timestamp_secs(),
-                change_type: ConfigChangeType::FullReload,
-                config_path: self.config_path.clone(),
-                previous_hash: old_hash,
-                new_hash,
-            };
+        let event = ConfigChangeEvent {
+            timestamp: unix_timestamp_secs(),
+            change_type,
+            config_path: self.config_path.clone(),
+            previous_hash: old_hash,
+            new_hash,
+        };
 
-            if let Err(e) = self.change_sender.send(event) {
-                warn!("Failed to send config change notification: {e}");
-            }
+        if let Err(e) = self.change_sender.send(event) {
+            warn!("Failed to send config change notification: {e}");
+        }
 
-            info!("Configuration manually reloaded successfully");
-            Ok(true)
+        info!("Configuration manually reloaded successfully");
+        Ok(true)
+    }
+
+    async fn record_modified(&self, modified: Option<crate::time::SystemTime>) {
+        let Some(modified) = modified else {
+            return;
+        };
+        let mut last_modified = self.last_modified.write().await;
+        if last_modified.is_none_or(|last| modified > last) {
+            *last_modified = Some(modified);
         }
     }
 
@@ -393,9 +399,6 @@ impl HotReloadManager {
     ///
     /// # Errors
     /// Returns an error if the updated configuration fails validation.
-    ///
-    /// # Panics
-    /// Panics if the system time is before the Unix epoch (should not happen).
     pub async fn apply_partial_config(
         &self,
         change_type: ConfigChangeType,
@@ -406,15 +409,12 @@ impl HotReloadManager {
         let mut config = self.current_config.write().await;
         let old_hash = Self::calculate_config_hash(&config);
 
-        // Apply the update
         update_fn(&mut config);
 
-        // Validate the updated configuration
         config.validate()?;
 
         let new_hash = Self::calculate_config_hash(&config);
 
-        // Send change notification
         let event = ConfigChangeEvent {
             timestamp: unix_timestamp_secs(),
             change_type,
@@ -456,7 +456,7 @@ pub struct ConfigSubscriber {
 }
 
 impl ConfigSubscriber {
-    #[allow(clippy::must_use_candidate)]
+    #[must_use]
     pub fn new(receiver: broadcast::Receiver<ConfigChangeEvent>, component_name: String) -> Self {
         Self {
             receiver,
@@ -488,7 +488,6 @@ impl ConfigSubscriber {
                         "Component '{}' lagged behind, skipped {} config changes",
                         self.component_name, skipped
                     );
-                    // Continue loop to try again
                 }
             }
         }
@@ -516,7 +515,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_hot_reload_manager() {
-        // Create a temporary config file
         let temp_file = NamedTempFile::new().unwrap();
         let initial_config = BrokerConfig::default();
         let config_json = serde_json::to_string_pretty(&initial_config).unwrap();
@@ -525,18 +523,14 @@ mod tests {
             .await
             .unwrap();
 
-        // Create hot-reload manager
         let mut manager =
             HotReloadManager::new(initial_config.clone(), temp_file.path().to_path_buf()).unwrap();
 
-        // Subscribe to changes
         let mut subscriber =
             ConfigSubscriber::new(manager.subscribe_to_changes(), "test".to_string());
 
-        // Start hot-reload
         manager.start().await.unwrap();
 
-        // Modify the config file
         let mut updated_config = initial_config;
         updated_config.max_clients = 5000;
         let updated_json = serde_json::to_string_pretty(&updated_config).unwrap();
@@ -545,7 +539,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Wait for change notification with timeout
         let change_result = tokio::time::timeout(
             crate::time::Duration::from_secs(2),
             subscriber.wait_for_change(),
@@ -556,14 +549,12 @@ mod tests {
             Ok(Ok(event)) => {
                 assert!(matches!(event.change_type, ConfigChangeType::FullReload));
 
-                // Verify config was updated
                 let current_config = manager.get_config().await;
                 assert_eq!(current_config.max_clients, 5000);
             }
             Ok(Err(e)) => panic!("Failed to receive config change: {e}"),
             Err(_) => {
-                // Timeout - may happen in test environment, just verify manual reload works
-                println!("File watcher timeout, testing manual reload");
+                info!("File watcher timeout, testing manual reload");
                 let reloaded = manager.reload_now().await.unwrap();
                 assert!(reloaded);
 
@@ -581,7 +572,6 @@ mod tests {
         let manager =
             HotReloadManager::new(initial_config, temp_file.path().to_path_buf()).unwrap();
 
-        // Apply partial update
         manager
             .apply_partial_config(ConfigChangeType::ResourceLimits, |config| {
                 config.max_clients = 10000;
@@ -589,7 +579,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Verify update
         let updated_config = manager.get_config().await;
         assert_eq!(updated_config.max_clients, 10000);
     }
@@ -602,10 +591,8 @@ mod tests {
         let manager =
             HotReloadManager::new(initial_config, temp_file.path().to_path_buf()).unwrap();
 
-        // Try to apply invalid config
         let result = manager
             .apply_partial_config(ConfigChangeType::ResourceLimits, |config| {
-                // This would make an invalid configuration
                 config.max_clients = 0;
             })
             .await;
@@ -621,17 +608,14 @@ mod tests {
         let manager =
             HotReloadManager::new(initial_config.clone(), temp_file.path().to_path_buf()).unwrap();
 
-        // Subscribe to changes
         let mut subscriber =
             ConfigSubscriber::new(manager.subscribe_to_changes(), "timestamp_test".to_string());
 
-        // Record time before the operation
         let before_timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
 
-        // Apply a config change
         manager
             .apply_partial_config(ConfigChangeType::ResourceLimits, |config| {
                 config.max_clients = 3000;
@@ -639,16 +623,13 @@ mod tests {
             .await
             .unwrap();
 
-        // Record time after the operation
         let after_timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
 
-        // Get the change event
         let event = subscriber.wait_for_change().await.unwrap();
 
-        // Verify timestamp is within reasonable bounds
         assert!(event.timestamp >= before_timestamp);
         assert!(event.timestamp <= after_timestamp);
         assert!(matches!(
