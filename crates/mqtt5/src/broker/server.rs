@@ -183,7 +183,7 @@ impl AcceptLoopState {
     #[cfg(feature = "transport-quic")]
     fn quic_address_validation_required(&self) -> bool {
         let limit = self.config_rx.borrow().pending_connection_limit();
-        self.pending.is_half_full(limit)
+        self.pending.one_more_passes_half(limit)
     }
 
     fn snapshot_config(&self) -> Arc<BrokerConfig> {

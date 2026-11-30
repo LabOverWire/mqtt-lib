@@ -399,3 +399,48 @@ async fn unanswered_quic_initials_hold_at_most_half_the_pending_slots() {
     first.1.abort();
     second.1.abort();
 }
+
+#[tokio::test]
+async fn an_unanswered_quic_initial_does_not_take_a_pending_cap_of_one() {
+    let listeners = start(pending_cap(1)).await;
+    let initial = forward_one_initial(listeners.quic).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(
+        connected_within(
+            connecting(
+                "pending-cap-one-after-initial",
+                format!("mqtt://{}", listeners.tcp)
+            ),
+            Duration::from_secs(3)
+        )
+        .await,
+        "a QUIC Initial whose sender never answered held the pending cap of 1"
+    );
+    initial.1.abort();
+}
+
+#[tokio::test]
+async fn unanswered_quic_initials_hold_less_than_half_of_an_odd_pending_cap() {
+    let listeners = start(pending_cap(3)).await;
+    let first = forward_one_initial(listeners.quic).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second = forward_one_initial(listeners.quic).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let silent_socket = silent(listeners.tcp).await;
+
+    assert!(
+        connected_within(
+            connecting(
+                "pending-cap-three-after-initials",
+                format!("mqtt://{}", listeners.tcp)
+            ),
+            Duration::from_secs(3)
+        )
+        .await,
+        "two QUIC Initials whose senders never answered and one silent socket held the pending cap of 3"
+    );
+    drop(silent_socket);
+    first.1.abort();
+    second.1.abort();
+}

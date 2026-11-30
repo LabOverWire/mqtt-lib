@@ -32,8 +32,8 @@ impl PendingConnections {
     }
 
     #[cfg(feature = "transport-quic")]
-    pub(crate) fn is_half_full(&self, limit: usize) -> bool {
-        self.shared.count.load(Ordering::Acquire) * 2 >= limit
+    pub(crate) fn one_more_passes_half(&self, limit: usize) -> bool {
+        (self.shared.count.load(Ordering::Acquire) + 1) * 2 > limit
     }
 
     pub(crate) fn released(&self) -> Notified<'_> {
@@ -82,14 +82,18 @@ mod tests {
 
     #[cfg(feature = "transport-quic")]
     #[test]
-    fn is_half_full_once_half_the_limit_is_admitted() {
+    fn one_more_passes_half_beyond_half_the_limit() {
         let pending = PendingConnections::default();
+        assert!(pending.one_more_passes_half(1));
+        assert!(!pending.one_more_passes_half(3));
+        assert!(!pending.one_more_passes_half(4));
         let first = pending.try_admit(4);
-        assert!(!pending.is_half_full(4));
+        assert!(pending.one_more_passes_half(3));
+        assert!(!pending.one_more_passes_half(4));
         let second = pending.try_admit(4);
-        assert!(pending.is_half_full(4));
+        assert!(pending.one_more_passes_half(4));
         drop(second);
-        assert!(!pending.is_half_full(4));
+        assert!(!pending.one_more_passes_half(4));
         assert!(first.is_some());
     }
 
