@@ -1876,7 +1876,8 @@ impl BridgeConnection {
     /// Stops handing messages to a backup broker, waits for those in flight there to settle,
     /// then ends the connection so that the next one tries the primary first. While a `QoS` 2
     /// publish the connected backup has acknowledged with PUBREC still waits for PUBCOMP, it
-    /// stays there and the next health check tries again.
+    /// keeps waiting, with forwarding paused, for up to one keepalive interval; if one is still
+    /// pending then, it resumes forwarding on the backup and the next health check tries again.
     async fn leave_backup(&self) {
         info!(
             "Bridge '{}' failing back to the primary broker",
@@ -1884,7 +1885,12 @@ impl BridgeConnection {
         );
         self.failing_back.store(true, Ordering::Relaxed);
         self.link.send_replace(false);
-        self.settle_in_flight().await;
+        self.settle_in_flight(FAILBACK_SETTLE_TIMEOUT).await;
+        if self.exactly_once_past_pubrec_on_live_backup().await {
+            let keepalive = Duration::from_secs(u64::from(self.config.keepalive));
+            self.settle_in_flight(keepalive.max(FAILBACK_SETTLE_TIMEOUT))
+                .await;
+        }
         if self.exactly_once_past_pubrec_on_live_backup().await {
             warn!(bridge = %self.config.name, "a QoS 2 publish past PUBREC is still pending on the backup broker, failback deferred to the next health check");
             self.failing_back.store(false, Ordering::Relaxed);
@@ -1917,7 +1923,7 @@ impl BridgeConnection {
             && self.client.awaiting_pubcomp().await
     }
 
-    async fn settle_in_flight(&self) {
+    async fn settle_in_flight(&self, limit: Duration) {
         let Some(unsettled) = self.unsettled.get() else {
             return;
         };
@@ -1928,8 +1934,8 @@ impl BridgeConnection {
         tokio::select! {
             () = unsettled.all_settled() => {}
             _ = shutdown.recv() => {}
-            () = tokio::time::sleep(FAILBACK_SETTLE_TIMEOUT) => {
-                warn!(bridge = %self.config.name, timeout = ?FAILBACK_SETTLE_TIMEOUT, "messages in flight on the backup broker did not settle before failing back");
+            () = tokio::time::sleep(limit) => {
+                warn!(bridge = %self.config.name, timeout = ?limit, "messages in flight on the backup broker did not settle in time");
             }
         }
     }

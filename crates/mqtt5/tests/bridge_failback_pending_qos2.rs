@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 
 const PUBREL: u8 = 6;
 const TOPIC: &str = "out/0";
-const PENDING_WINDOW: Duration = Duration::from_secs(5);
+const PENDING_WINDOW: Duration = Duration::from_secs(8);
 const PUBREL_HELD_PAST_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 async fn broker() -> SocketAddr {
@@ -54,13 +54,21 @@ async fn pump_holding_pubrel(
     mut release: watch::Receiver<bool>,
 ) {
     let mut pending = Vec::new();
+    let mut held = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        while let Some((packet_type, total)) = complete_frame(&pending) {
-            if packet_type == PUBREL && !*release.borrow() {
-                break;
+        if *release.borrow() && !held.is_empty() {
+            if server_write.write_all(&held).await.is_err() {
+                return;
             }
+            held.clear();
+        }
+        while let Some((packet_type, total)) = complete_frame(&pending) {
             let frame: Vec<u8> = pending.drain(..total).collect();
+            if packet_type == PUBREL && !*release.borrow() {
+                held.extend_from_slice(&frame);
+                continue;
+            }
             if server_write.write_all(&frame).await.is_err() {
                 return;
             }
@@ -146,6 +154,7 @@ impl Scenario {
         config.initial_reconnect_delay = Duration::from_millis(200);
         config.backup_brokers = vec![format!("127.0.0.1:{backup_port}")];
         config.primary_health_check_interval = Duration::from_millis(600);
+        config.keepalive = 2;
         let bridge =
             Arc::new(BridgeConnection::new(config, Arc::new(MessageRouter::new())).unwrap());
         bridge.start();
