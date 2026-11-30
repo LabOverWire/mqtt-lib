@@ -223,6 +223,16 @@ impl Unsettled {
         }
     }
 
+    fn exactly_once_pending(&self) -> bool {
+        self.publishes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|(outbound, handle)| {
+                outbound.options.qos == QoS::ExactlyOnce && handle.try_outcome().is_none()
+            })
+    }
+
     /// Puts the `QoS` 2 publishes the remote lost with its session back ahead of the queued
     /// messages, in the order they were sent, up to the first `QoS` 2 publish still pending.
     /// Returns whether one is still pending.
@@ -260,6 +270,7 @@ impl Unsettled {
 
 const EGRESS_RETRY_DELAY: Duration = Duration::from_millis(50);
 const FAILBACK_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+const FAILBACK_CONNECTION_CHECK: Duration = Duration::from_millis(100);
 const EGRESS_UNSETTLED_CAPACITY: usize = u16::MAX as usize;
 
 enum Begun {
@@ -643,6 +654,8 @@ pub struct BridgeConnection {
     current_broker: Arc<RwLock<Option<ConnectedBroker>>>,
     /// Handle to the health check task (runs when on backup)
     health_check_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
+    health_check_protocols: Mutex<Vec<BridgeProtocol>>,
+    deferred_behind: Mutex<Vec<u16>>,
     /// Lanes from the remote-facing client into the local router, created on first use
     ingress: OnceLock<Ingress>,
     egress: OnceLock<Arc<OutboundQueue>>,
@@ -692,6 +705,8 @@ impl BridgeConnection {
             bytes_received: Arc::new(AtomicU64::new(0)),
             current_broker: Arc::new(RwLock::new(None)),
             health_check_handle: Arc::new(RwLock::new(None)),
+            health_check_protocols: Mutex::new(Vec::new()),
+            deferred_behind: Mutex::new(Vec::new()),
             ingress: OnceLock::new(),
             egress: OnceLock::new(),
             unsettled: OnceLock::new(),
@@ -1221,6 +1236,12 @@ impl BridgeConnection {
 
     async fn start_health_check(&self, protocols: Vec<BridgeProtocol>) {
         self.stop_health_check().await;
+        protocols.clone_into(
+            &mut self
+                .health_check_protocols
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
 
         let config = self.config.clone();
         let running = self.running.clone();
@@ -1856,15 +1877,38 @@ impl BridgeConnection {
     }
 
     /// Stops handing messages to a backup broker, waits for those in flight there to settle,
-    /// then ends the connection so that the next one tries the primary first.
+    /// then ends the connection so that the next one tries the primary first. While a `QoS` 2
+    /// publish the connected backup has acknowledged with PUBREC still waits for PUBCOMP, it
+    /// keeps waiting, with forwarding paused, for up to one more keepalive interval (at least
+    /// 2 s), or until the backup connection drops. If one is still pending then, it resumes
+    /// forwarding on the backup, and the next health check, backed off like a failed failback,
+    /// tries again; while a PUBREL it deferred for still waits for PUBCOMP, a retry defers again
+    /// at once without pausing forwarding.
     async fn leave_backup(&self) {
+        if self.still_behind_deferred_exchange().await {
+            self.defer_failback().await;
+            self.restart_health_check().await;
+            return;
+        }
         info!(
             "Bridge '{}' failing back to the primary broker",
             self.config.name
         );
         self.failing_back.store(true, Ordering::Relaxed);
         self.link.send_replace(false);
-        self.settle_in_flight().await;
+        self.settle_in_flight(FAILBACK_SETTLE_TIMEOUT).await;
+        if self.exactly_once_past_pubrec_on_live_backup().await {
+            let keepalive = Duration::from_secs(u64::from(self.config.keepalive));
+            tokio::select! {
+                () = self.settle_in_flight(keepalive.max(FAILBACK_SETTLE_TIMEOUT)) => {}
+                () = self.until_disconnected() => {}
+            }
+        }
+        if self.exactly_once_past_pubrec_on_live_backup().await {
+            self.defer_failback().await;
+            self.restart_health_check().await;
+            return;
+        }
         if let Err(e) = self.client.disconnect().await {
             debug!(bridge = %self.config.name, error = %e, "bridge client disconnect failed during failback");
         }
@@ -1875,7 +1919,63 @@ impl BridgeConnection {
         stats.connected_since = None;
     }
 
-    async fn settle_in_flight(&self) {
+    async fn defer_failback(&self) {
+        warn!(bridge = %self.config.name, "a QoS 2 publish past PUBREC is still pending on the backup broker, failback deferred to the next health check");
+        let awaiting = self.client.pubrels_awaiting_pubcomp().await;
+        *self
+            .deferred_behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = awaiting;
+        self.failing_back.store(false, Ordering::Relaxed);
+        self.failed_failbacks.fetch_add(1, Ordering::Relaxed);
+        self.link.send_replace(true);
+    }
+
+    async fn restart_health_check(&self) {
+        let protocols = self
+            .health_check_protocols
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        self.start_health_check(protocols).await;
+    }
+
+    async fn still_behind_deferred_exchange(&self) -> bool {
+        let deferred = std::mem::take(
+            &mut *self
+                .deferred_behind
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if deferred.is_empty()
+            || !self.running.load(Ordering::Relaxed)
+            || !self.client.is_connected().await
+        {
+            return false;
+        }
+        let awaiting = self.client.pubrels_awaiting_pubcomp().await;
+        deferred
+            .iter()
+            .any(|packet_id| awaiting.contains(packet_id))
+    }
+
+    async fn until_disconnected(&self) {
+        while self.client.is_connected().await {
+            tokio::time::sleep(FAILBACK_CONNECTION_CHECK).await;
+        }
+    }
+
+    async fn exactly_once_past_pubrec_on_live_backup(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+            && self
+                .unsettled
+                .get()
+                .is_some_and(|unsettled| unsettled.exactly_once_pending())
+            && self.client.is_connected().await
+            && !self.client.pubrels_awaiting_pubcomp().await.is_empty()
+    }
+
+    async fn settle_in_flight(&self, limit: Duration) {
         let Some(unsettled) = self.unsettled.get() else {
             return;
         };
@@ -1886,8 +1986,8 @@ impl BridgeConnection {
         tokio::select! {
             () = unsettled.all_settled() => {}
             _ = shutdown.recv() => {}
-            () = tokio::time::sleep(FAILBACK_SETTLE_TIMEOUT) => {
-                warn!(bridge = %self.config.name, timeout = ?FAILBACK_SETTLE_TIMEOUT, "messages in flight on the backup broker did not settle before failing back");
+            () = tokio::time::sleep(limit) => {
+                warn!(bridge = %self.config.name, timeout = ?limit, "messages in flight on the backup broker did not settle in time");
             }
         }
     }
