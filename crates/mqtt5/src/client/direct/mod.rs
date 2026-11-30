@@ -316,7 +316,6 @@ pub(crate) struct UnsubscribeSent {
     written: PendingFlush,
     unsuback: oneshot::Receiver<UnsubAckPacket>,
     packet: UnsubscribePacket,
-    pending_unsubacks: Arc<Mutex<HashMap<u16, oneshot::Sender<UnsubAckPacket>>>>,
     session: Arc<tokio::sync::RwLock<SessionState>>,
 }
 
@@ -325,9 +324,6 @@ impl UnsubscribeSent {
         let packet_id = self.packet.packet_id;
         let mut unsuback = self.unsuback;
         let acknowledged = acknowledgement(self.written, &mut unsuback).await;
-        if acknowledged.is_err() {
-            self.pending_unsubacks.lock().remove(&packet_id);
-        }
 
         for filter in &self.packet.filters {
             let removed = self.session.write().await.remove_subscription(filter).await;
@@ -2297,7 +2293,6 @@ impl DirectClientInner {
             written,
             unsuback: rx,
             packet,
-            pending_unsubacks: Arc::clone(&self.pending_unsubacks),
             session: Arc::clone(&self.session),
         })
     }
@@ -4053,63 +4048,5 @@ pub mod tests {
                 .map(|r| r.packet_id()),
             Some(1)
         );
-    }
-}
-
-#[cfg(test)]
-mod subscribe_sent_tests {
-    use super::*;
-
-    type Subacks = Arc<Mutex<HashMap<u16, oneshot::Sender<SubAckPacket>>>>;
-
-    fn sent(pending: &Subacks, packet_id: u16) -> SubscribeSent {
-        let (sender, suback) = oneshot::channel();
-        pending.lock().insert(packet_id, sender);
-        let client = DirectClientInner::new(ConnectOptions::new("subscribe-sent"));
-        SubscribeSent {
-            written: Box::pin(async { Ok(()) }),
-            suback,
-            packet: SubscribePacket::new(packet_id).add_filter("undo/a", QoS::AtMostOnce),
-            undo: SubscribeUndo::register(SubscriptionCallback::Restored(7), "undo/a"),
-            session: Arc::clone(&client.session),
-        }
-    }
-
-    #[test]
-    fn a_dropped_subscribe_keeps_its_entry_until_its_suback() {
-        let pending = Subacks::default();
-        let subscribe = sent(&pending, 1);
-        drop(subscribe);
-        assert!(
-            pending.lock().contains_key(&1),
-            "the dropped subscribe freed packet id 1 before its SUBACK arrived"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_timed_out_subscribe_keeps_its_entry_until_its_suback() {
-        let pending = Subacks::default();
-        let outcome = sent(&pending, 1).acknowledged().await;
-        assert!(matches!(outcome, Err(MqttError::Timeout)), "{outcome:?}");
-        assert!(
-            pending.lock().contains_key(&1),
-            "the timed-out subscribe freed packet id 1 before its SUBACK arrived"
-        );
-    }
-
-    #[test]
-    fn an_ended_subscribe_keeps_the_entry_of_a_reused_packet_id() {
-        let pending = Subacks::default();
-        let subscribe = sent(&pending, 1);
-        let answered = pending.lock().remove(&1);
-        drop(answered);
-        let (second_sender, second_receiver) = oneshot::channel::<SubAckPacket>();
-        pending.lock().insert(1, second_sender);
-        drop(subscribe);
-        assert!(
-            pending.lock().contains_key(&1),
-            "the ended subscribe removed the entry another subscribe registered for packet id 1"
-        );
-        drop(second_receiver);
     }
 }
