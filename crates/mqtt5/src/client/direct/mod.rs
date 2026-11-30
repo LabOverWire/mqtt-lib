@@ -533,6 +533,25 @@ pub struct DirectClientInner {
 struct PendingDisconnects {
     all: usize,
     graceful: usize,
+    carried_out: DisconnectsCarriedOut,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DisconnectsCarriedOut {
+    all: u64,
+    graceful: u64,
+}
+
+impl DisconnectsCarriedOut {
+    fn ending_since(self, earlier: Self) -> Option<CancelledConnectEnding> {
+        if self.graceful > earlier.graceful {
+            Some(CancelledConnectEnding::SayGoodbye)
+        } else if self.all > earlier.all {
+            Some(CancelledConnectEnding::Close)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -588,6 +607,10 @@ impl DisconnectRequests {
         self.waiting.borrow().all > 0
     }
 
+    fn carried_out(&self) -> DisconnectsCarriedOut {
+        self.waiting.borrow().carried_out
+    }
+
     async fn requested(&self) {
         self.requested_graceful().await;
     }
@@ -609,6 +632,15 @@ impl DisconnectRequests {
 pub(crate) struct DisconnectRequest {
     requests: Arc<DisconnectRequests>,
     graceful: bool,
+}
+
+impl DisconnectRequest {
+    pub(crate) fn carry_out(self) {
+        self.requests.waiting.send_modify(|pending| {
+            pending.carried_out.all += 1;
+            pending.carried_out.graceful += u64::from(self.graceful);
+        });
+    }
 }
 
 impl Drop for DisconnectRequest {
@@ -1081,21 +1113,53 @@ impl DirectClientInner {
         )
     }
 
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails
-    pub async fn connect(&mut self, transport: TransportType) -> Result<ConnectResult> {
+    #[cfg(test)]
+    async fn connect(&mut self, transport: TransportType) -> Result<ConnectResult> {
+        let carried_out = self.prepare_connect().await;
+        let exchanged = self.exchange_connect_unless_disconnected(transport).await;
+        self.finish_connect(exchanged, carried_out).await
+    }
+
+    pub(crate) async fn connect_readable(
+        mut state: tokio::sync::OwnedRwLockWriteGuard<Self>,
+        transport: TransportType,
+    ) -> (
+        tokio::sync::OwnedRwLockWriteGuard<Self>,
+        Result<ConnectResult>,
+    ) {
+        let carried_out = state.prepare_connect().await;
+        let lock = Arc::clone(tokio::sync::OwnedRwLockWriteGuard::rwlock(&state));
+        let waiting = state.downgrade();
+        let exchanged = waiting
+            .exchange_connect_unless_disconnected(transport)
+            .await;
+        drop(waiting);
+        let mut state = lock.write_owned().await;
+        let connected = state.finish_connect(exchanged, carried_out).await;
+        (state, connected)
+    }
+
+    async fn prepare_connect(&mut self) -> DisconnectsCarriedOut {
         self.reset_connection_runtime(b"reconnect").await;
         self.disconnect_requests.record_connect_outcome(false);
+        self.disconnect_requests.carried_out()
+    }
 
-        let (connack, mut transport) =
-            match self.exchange_connect_unless_disconnected(transport).await {
-                Ok(exchanged) => exchanged?,
-                Err(stopped) => {
-                    self.disconnect_requests.record_connect_outcome(true);
-                    return Err(stopped);
-                }
-            };
+    async fn finish_connect(
+        &mut self,
+        exchanged: std::result::Result<
+            Result<(crate::packet::connack::ConnAckPacket, TransportType)>,
+            MqttError,
+        >,
+        carried_out_before: DisconnectsCarriedOut,
+    ) -> Result<ConnectResult> {
+        let (connack, mut transport) = match exchanged {
+            Ok(exchanged) => exchanged?,
+            Err(stopped) => {
+                self.disconnect_requests.record_connect_outcome(true);
+                return Err(stopped);
+            }
+        };
 
         if connack.reason_code == ReasonCode::UseAnotherServer
             || connack.reason_code == ReasonCode::ServerMoved
@@ -1108,6 +1172,15 @@ impl DirectClientInner {
             return Err(MqttError::ConnectionRefused(connack.reason_code));
         }
 
+        if let Some(ending) = self
+            .disconnect_requests
+            .carried_out()
+            .ending_since(carried_out_before)
+        {
+            self.disconnect_requests.record_connect_outcome(true);
+            return Err(self.close_cancelled_connect(transport, ending).await);
+        }
+
         if connack.session_present && !self.holds_session_state() {
             return Err(self.reject_unexpected_session_present(&mut transport).await);
         }
@@ -1117,8 +1190,42 @@ impl DirectClientInner {
         let replay_items = self.session.read().await.outbound_replay();
         let replay_slots = self.reset_send_quota(receive_maximum, &replay_items).await;
 
+        let (reader, writer) = self.split_connected_transport(transport)?;
+
+        let reader = reader.with_maximum_packet_size(self.options.properties.maximum_packet_size);
+        let connection_epoch = self.advance_connection_epoch();
+        let writer_arc = Arc::new(writer);
+        self.ack_dispatcher
+            .set_writer(Arc::clone(&writer_arc))
+            .await;
+        let replay_writer = Arc::downgrade(&writer_arc);
+        self.writer = Some(writer_arc);
+        self.connection_alive = Some(Arc::new(watch::channel(true).0));
+        self.restore_disconnect_reason(None);
+        self.set_connected(true);
+
+        tracing::debug!("Starting background tasks (packet reader and keepalive)");
+        self.start_background_tasks(reader, connection_epoch)?;
+        tracing::debug!("Background tasks started successfully");
+
+        if let Some(slots) = replay_slots {
+            tokio::spawn(
+                self.session_replay(replay_items, slots, replay_writer, connection_epoch)
+                    .run(),
+            );
+        }
+
+        Ok(ConnectResult {
+            session_present: connack.session_present,
+        })
+    }
+
+    fn split_connected_transport(
+        &mut self,
+        transport: TransportType,
+    ) -> Result<(UnifiedReader, UnifiedWriter)> {
         let protocol_version = self.options.protocol_version.as_u8();
-        let (reader, writer) = match transport {
+        let split = match transport {
             TransportType::Tcp(tcp) => {
                 let (r, w) = tcp.into_split()?;
                 (
@@ -1165,33 +1272,7 @@ impl DirectClientInner {
                 )
             }
         };
-
-        let reader = reader.with_maximum_packet_size(self.options.properties.maximum_packet_size);
-        let connection_epoch = self.advance_connection_epoch();
-        let writer_arc = Arc::new(writer);
-        self.ack_dispatcher
-            .set_writer(Arc::clone(&writer_arc))
-            .await;
-        let replay_writer = Arc::downgrade(&writer_arc);
-        self.writer = Some(writer_arc);
-        self.connection_alive = Some(Arc::new(watch::channel(true).0));
-        self.restore_disconnect_reason(None);
-        self.set_connected(true);
-
-        tracing::debug!("Starting background tasks (packet reader and keepalive)");
-        self.start_background_tasks(reader, connection_epoch)?;
-        tracing::debug!("Background tasks started successfully");
-
-        if let Some(slots) = replay_slots {
-            tokio::spawn(
-                self.session_replay(replay_items, slots, replay_writer, connection_epoch)
-                    .run(),
-            );
-        }
-
-        Ok(ConnectResult {
-            session_present: connack.session_present,
-        })
+        Ok(split)
     }
 
     fn session_replay(
@@ -4048,5 +4129,87 @@ pub mod tests {
                 .map(|r| r.packet_id()),
             Some(1)
         );
+    }
+
+    async fn connect_with_a_disconnect_after_the_connack(
+        client_id: &str,
+        disconnect: Option<fn(&Arc<DisconnectRequests>) -> DisconnectRequest>,
+        carried_out: bool,
+    ) -> (Result<ConnectResult>, bool, Vec<u8>) {
+        use mqtt5_protocol::Transport;
+        let (addr, seen) = silent_broker(vec![vec![0x20, 0x03, 0x00, 0x00, 0x00]]).await;
+        let mut client = DirectClientInner::new(ConnectOptions::new(client_id));
+        let mut transport = crate::transport::tcp::TcpTransport::from_addr(addr);
+        transport.connect().await.unwrap();
+        let before = client.prepare_connect().await;
+        let exchanged = client
+            .exchange_connect_unless_disconnected(TransportType::Tcp(transport))
+            .await;
+        if let Some(begin) = disconnect {
+            let request = begin(&client.disconnect_requests);
+            if carried_out {
+                request.carry_out();
+            }
+        }
+        let result = client.finish_connect(exchanged, before).await;
+        let connected = client.is_connected();
+        if connected {
+            client.disconnect_with_packet(false).await.ok();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let frames = seen.lock().iter().map(|(_, first)| *first).collect();
+        (result, connected, frames)
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_carried_out_after_the_connack_stops_the_connect_with_a_disconnect() {
+        let (result, connected, frames) = connect_with_a_disconnect_after_the_connack(
+            "gap-graceful",
+            Some(DisconnectRequests::begin),
+            true,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(MqttError::ConnectionError(_))),
+            "{result:?}"
+        );
+        assert!(!connected);
+        assert_eq!(frames, vec![0xE0]);
+    }
+
+    #[tokio::test]
+    async fn an_abnormal_disconnect_carried_out_after_the_connack_stops_the_connect_silently() {
+        let (result, connected, frames) = connect_with_a_disconnect_after_the_connack(
+            "gap-abnormal",
+            Some(DisconnectRequests::begin_abnormal),
+            true,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(MqttError::ConnectionError(_))),
+            "{result:?}"
+        );
+        assert!(!connected);
+        assert!(frames.is_empty(), "{frames:?}");
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_withdrawn_after_the_connack_leaves_the_connect_to_finish() {
+        let (result, connected, _) = connect_with_a_disconnect_after_the_connack(
+            "gap-withdrawn",
+            Some(DisconnectRequests::begin),
+            false,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(connected);
+    }
+
+    #[tokio::test]
+    async fn control_a_connect_without_a_disconnect_finishes() {
+        let (result, connected, _) =
+            connect_with_a_disconnect_after_the_connack("gap-none", None, false).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(connected);
     }
 }

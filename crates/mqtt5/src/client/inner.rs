@@ -3,6 +3,7 @@ use crate::error::{MqttError, Result};
 use crate::protocol::v5::reason_codes::ReasonCode;
 use crate::types::{ConnectOptions, ConnectResult};
 use crate::Transport;
+use std::sync::Arc;
 use tracing::instrument;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
@@ -741,11 +742,13 @@ impl MqttClient {
     }
 
     async fn connect_opened(&self, connected: Connected) -> ConnectAttempt {
-        let mut inner = self.inner.write().await;
+        let inner = Arc::clone(&self.inner).write_owned().await;
         if let Err(e) = Self::check_not_disconnected(&inner) {
             return ConnectAttempt::Finished(Err(e));
         }
-        match inner.connect(connected.transport).await {
+        let (mut inner, connected_result) =
+            DirectClientInner::connect_readable(inner, connected.transport).await;
+        match connected_result {
             Ok(result) => {
                 inner.reconnect_attempt = 0;
                 #[cfg(feature = "transport-quic")]
@@ -959,9 +962,10 @@ impl MqttClient {
     ) -> Result<ConnectResult> {
         let transport = Self::open_tls(tls_config.clone()).await?;
 
-        let mut inner = self.inner.write().await;
+        let inner = Arc::clone(&self.inner).write_owned().await;
         Self::check_not_disconnected(&inner)?;
-        match inner.connect(transport).await {
+        let (mut inner, connected) = DirectClientInner::connect_readable(inner, transport).await;
+        match connected {
             Ok(result) => {
                 inner.reconnect_attempt = 0;
                 let stored_subs = inner.stored_subscriptions.lock().clone();
