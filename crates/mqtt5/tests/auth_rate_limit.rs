@@ -241,7 +241,8 @@ async fn a_lockout_survives_a_reload_that_keeps_the_rate_limit_settings() {
 
     assert_password_failures_lock_out(addr).await;
 
-    tokio::time::sleep(Duration::from_millis(5500)).await;
+    reload.send(()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         password_connack(addr, "after-reapplied-config", &secret()).await,
         ReasonCode::ConnectionRateExceeded,
