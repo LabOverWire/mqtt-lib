@@ -587,7 +587,7 @@ async fn run_quic_handler_inner(
         handler_budget.close();
         drop(connection_alive);
         if let Err(e) = &outcome {
-            if e.is_normal_disconnect() {
+            if e.is_normal_disconnect() || matches!(e, MqttError::ServerShuttingDown) {
                 debug!("{handler_label} client handler finished");
             } else {
                 warn!("{handler_label} client handler error: {e}");

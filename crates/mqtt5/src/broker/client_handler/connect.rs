@@ -131,6 +131,7 @@ impl ClientHandler {
             connect,
             assigned_client_id,
         } = accepted;
+        self.refuse_connect_at_shutdown()?;
         self.validate_will_capabilities(&connect).await?;
 
         self.client_id = Some(connect.client_id.clone());
@@ -155,6 +156,8 @@ impl ClientHandler {
         };
         #[cfg(not(feature = "opentelemetry"))]
         let session_present = self.handle_session(&connect).await?;
+
+        self.refuse_connect_at_shutdown()?;
 
         let mut connack = self.new_connack(session_present, ReasonCode::Success);
         if self.protocol_version == 5 {
