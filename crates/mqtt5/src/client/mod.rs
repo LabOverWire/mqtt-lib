@@ -417,7 +417,7 @@ impl MqttClient {
         tracing::info!(client_id = %client_id, "Initiating MQTT disconnect");
 
         let mut inner = Arc::clone(&self.inner).write_owned().await;
-        drop(request);
+        request.carry_out();
         inner.automatic_reconnect_lifecycle = AutomaticReconnectLifecycle::Stopped;
         self.monitor_wakeup.notify_one();
         let callbacks = Arc::clone(&self.connection_event_callbacks);
@@ -1160,7 +1160,7 @@ impl MqttClient {
     pub async fn disconnect_abnormally(&self) -> Result<()> {
         let request = self.disconnect_requests.begin_abnormal();
         let mut inner = self.inner.write().await;
-        drop(request);
+        request.carry_out();
         inner.disconnect_with_packet(false).await
     }
 
