@@ -1853,10 +1853,14 @@ impl MqttBroker {
                     }
                     () = reload_trigger => {
                         info!("Manual config reload triggered");
-                        if let Err(e) = manager.reload_now().await {
-                            error!("Manual config reload failed, keeping current config: {e}");
+                        match manager.reload_now().await {
+                            Ok(true) => continue,
+                            Ok(false) => info!("Configuration unchanged, applying it again"),
+                            Err(e) => {
+                                error!("Manual config reload failed, keeping current config: {e}");
+                                continue;
+                            }
                         }
-                        continue;
                     }
                     _ = shutdown_rx_reload.recv() => {
                         debug!("Config change listener shutting down");

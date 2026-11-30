@@ -322,25 +322,22 @@ impl HotReloadManager {
         self.current_config.read().await.clone()
     }
 
-    /// Manually triggers a configuration reload.
+    /// Manually triggers a configuration reload. Sends a change event and returns `true` when
+    /// the config file or a linked auth file changed; returns `false` and sends nothing when
+    /// neither did.
     ///
     /// # Errors
     /// Returns an error if the config file cannot be read or the new config is invalid.
     pub async fn reload_now(&self) -> Result<bool> {
         info!("Manually triggering configuration reload");
 
-        let modified = fs::metadata(&self.config_path)
-            .await
-            .and_then(|metadata| metadata.modified())
-            .ok();
         let new_config = Self::reload_config_file(&self.config_path).await?;
         let new_hash = Self::calculate_config_hash(&new_config);
         let old_hash = *self.config_hash.read().await;
 
         let change_type = if new_hash == old_hash {
-            self.record_modified(modified).await;
             if !Self::check_linked_files_changed(&self.current_config, &self.linked_hashes).await {
-                info!("Configuration unchanged, no reload needed");
+                info!("Configuration file and linked files unchanged");
                 return Ok(false);
             }
             ConfigChangeType::AuthConfig
@@ -349,7 +346,6 @@ impl HotReloadManager {
 
             *self.current_config.write().await = new_config;
             *self.config_hash.write().await = new_hash;
-            self.record_modified(modified).await;
             Self::check_linked_files_changed(&self.current_config, &self.linked_hashes).await;
             ConfigChangeType::FullReload
         };
@@ -368,16 +364,6 @@ impl HotReloadManager {
 
         info!("Configuration manually reloaded successfully");
         Ok(true)
-    }
-
-    async fn record_modified(&self, modified: Option<crate::time::SystemTime>) {
-        let Some(modified) = modified else {
-            return;
-        };
-        let mut last_modified = self.last_modified.write().await;
-        if last_modified.is_none_or(|last| modified > last) {
-            *last_modified = Some(modified);
-        }
     }
 
     #[must_use]
