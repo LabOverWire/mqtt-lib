@@ -18,6 +18,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use ulid::Ulid;
 
 fn certs() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_certs")
@@ -211,7 +212,8 @@ async fn client_refused_options_after_a_reconnection(bad: ConnectOptions) -> (St
 #[tokio::test]
 async fn a_password_the_client_refuses_leaves_no_reconnection_running() {
     let (error, later) = client_refused_options_after_a_reconnection(
-        ConnectOptions::new("refused-options").with_credentials("user", vec![b'p'; 70_000]),
+        ConnectOptions::new("refused-options")
+            .with_credentials("user", Ulid::new().to_string().repeat(3000)),
     )
     .await;
     assert_eq!(later, 0, "a reconnection kept running after {error}");
@@ -220,7 +222,7 @@ async fn a_password_the_client_refuses_leaves_no_reconnection_running() {
 #[tokio::test]
 async fn a_username_the_client_refuses_leaves_no_reconnection_running() {
     let (error, later) = client_refused_options_after_a_reconnection(
-        ConnectOptions::new("refused-options").with_credentials("us\0er", b"pw"),
+        ConnectOptions::new("refused-options").with_credentials("us\0er", Ulid::new().to_string()),
     )
     .await;
     assert_eq!(later, 0, "a reconnection kept running after {error}");
