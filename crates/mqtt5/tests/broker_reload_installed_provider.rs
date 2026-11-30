@@ -87,7 +87,9 @@ async fn reload_and_connect(install_provider: bool) -> (ReasonCode, ReasonCode) 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let before = connack(addr, "before").await;
-    std::fs::write(&path, serde_json::to_string(&config()).unwrap()).unwrap();
+    let mut changed = config();
+    changed.max_clients += 1;
+    std::fs::write(&path, serde_json::to_string(&changed).unwrap()).unwrap();
     reload.send(()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let after = connack(addr, "after").await;
