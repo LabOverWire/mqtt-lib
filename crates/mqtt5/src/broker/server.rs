@@ -388,10 +388,20 @@ fn create_rate_limiter(config: &crate::broker::config::AuthConfig) -> Option<Arc
     if !config.rate_limit.enabled {
         return None;
     }
+    let lockout_secs = config
+        .rate_limit
+        .lockout_secs
+        .max(config.rate_limit.window_secs);
+    if lockout_secs != config.rate_limit.lockout_secs {
+        warn!(
+            configured_lockout_secs = config.rate_limit.lockout_secs,
+            lockout_secs, "rate limit lockout raised to the window length"
+        );
+    }
     info!(
         max_attempts = config.rate_limit.max_attempts,
         window_secs = config.rate_limit.window_secs,
-        lockout_secs = config.rate_limit.lockout_secs,
+        lockout_secs,
         "Authentication rate limiting enabled"
     );
     Some(Arc::new(AuthRateLimiter::new(
