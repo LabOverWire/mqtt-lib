@@ -16,10 +16,19 @@ pub(crate) struct PendingConnections {
 
 impl PendingConnections {
     pub(crate) fn try_admit(&self, limit: usize) -> Option<PendingConnection> {
+        self.admit_while(|count| count < limit)
+    }
+
+    #[cfg(feature = "transport-quic")]
+    pub(crate) fn try_admit_within_half(&self, limit: usize) -> Option<PendingConnection> {
+        self.admit_while(|count| (count + 1) * 2 <= limit)
+    }
+
+    fn admit_while(&self, allowed: impl Fn(usize) -> bool) -> Option<PendingConnection> {
         self.shared
             .count
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < limit).then_some(count + 1)
+                allowed(count).then_some(count + 1)
             })
             .ok()?;
         Some(PendingConnection {
@@ -29,11 +38,6 @@ impl PendingConnections {
 
     pub(crate) fn has_room(&self, limit: usize) -> bool {
         self.shared.count.load(Ordering::Acquire) < limit
-    }
-
-    #[cfg(feature = "transport-quic")]
-    pub(crate) fn one_more_passes_half(&self, limit: usize) -> bool {
-        (self.shared.count.load(Ordering::Acquire) + 1) * 2 > limit
     }
 
     pub(crate) fn released(&self) -> Notified<'_> {
@@ -82,19 +86,18 @@ mod tests {
 
     #[cfg(feature = "transport-quic")]
     #[test]
-    fn one_more_passes_half_beyond_half_the_limit() {
+    fn admits_within_half_only_up_to_half_the_limit() {
         let pending = PendingConnections::default();
-        assert!(pending.one_more_passes_half(1));
-        assert!(!pending.one_more_passes_half(3));
-        assert!(!pending.one_more_passes_half(4));
-        let first = pending.try_admit(4);
-        assert!(pending.one_more_passes_half(3));
-        assert!(!pending.one_more_passes_half(4));
-        let second = pending.try_admit(4);
-        assert!(pending.one_more_passes_half(4));
-        drop(second);
-        assert!(!pending.one_more_passes_half(4));
+        assert!(pending.try_admit_within_half(1).is_none());
+        let first = pending.try_admit_within_half(4);
         assert!(first.is_some());
+        let second = pending.try_admit_within_half(4);
+        assert!(second.is_some());
+        assert!(pending.try_admit_within_half(4).is_none());
+        assert!(pending.try_admit_within_half(5).is_none());
+        assert!(pending.try_admit(4).is_some());
+        drop(second);
+        assert!(pending.try_admit_within_half(4).is_some());
     }
 
     #[tokio::test]

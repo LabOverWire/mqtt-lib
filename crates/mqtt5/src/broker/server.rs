@@ -40,17 +40,10 @@ use opentelemetry::metrics::MeterProvider;
 use quinn::Endpoint;
 
 #[cfg(feature = "transport-quic")]
-fn validated_or_retried(
-    incoming: quinn::Incoming,
-    validation_required: bool,
-) -> Option<quinn::Incoming> {
-    if !validation_required || incoming.remote_address_validated() {
-        return Some(incoming);
-    }
-    if let Err(refused) = incoming.retry() {
-        refused.into_incoming().ignore();
-    }
-    None
+enum QuicAdmission {
+    Admitted(Box<quinn::Incoming>, PendingConnection),
+    Retried,
+    ShuttingDown,
 }
 
 fn disable_nagle(stream: &TcpStream, addr: std::net::SocketAddr) {
@@ -181,9 +174,27 @@ impl AcceptLoopState {
     }
 
     #[cfg(feature = "transport-quic")]
-    fn quic_address_validation_required(&self) -> bool {
-        let limit = self.config_rx.borrow().pending_connection_limit();
-        self.pending.one_more_passes_half(limit)
+    async fn admit_quic(
+        &self,
+        incoming: quinn::Incoming,
+        shutdown_rx: &mut tokio::sync::broadcast::Receiver<()>,
+        listener: &str,
+    ) -> QuicAdmission {
+        if !incoming.remote_address_validated() {
+            let limit = self.config_rx.borrow().pending_connection_limit();
+            if let Some(pending) = self.pending.try_admit_within_half(limit) {
+                return QuicAdmission::Admitted(Box::new(incoming), pending);
+            }
+            if let Err(refused) = incoming.retry() {
+                refused.into_incoming().ignore();
+            }
+            return QuicAdmission::Retried;
+        }
+        if let Some(pending) = self.admit_pending(shutdown_rx, listener).await {
+            return QuicAdmission::Admitted(Box::new(incoming), pending);
+        }
+        incoming.refuse();
+        QuicAdmission::ShuttingDown
     }
 
     fn snapshot_config(&self) -> Arc<BrokerConfig> {
@@ -1474,15 +1485,12 @@ impl MqttBroker {
                                 debug!("QUIC endpoint closed");
                                 break;
                             };
-                            let validation_required = state.quic_address_validation_required();
-                            let Some(incoming) = validated_or_retried(incoming, validation_required) else {
-                                continue;
+                            let (incoming, pending) = match state.admit_quic(incoming, &mut shutdown_rx_quic, "QUIC").await {
+                                QuicAdmission::Admitted(incoming, pending) => (*incoming, pending),
+                                QuicAdmission::Retried => continue,
+                                QuicAdmission::ShuttingDown => break,
                             };
                             let peer_addr = incoming.remote_address();
-                            let Some(pending) = state.admit_pending(&mut shutdown_rx_quic, "QUIC").await else {
-                                incoming.refuse();
-                                break;
-                            };
                             let state = state.clone();
                             tokio::spawn(async move {
                                 let connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
@@ -1726,15 +1734,12 @@ impl MqttBroker {
                                 debug!("Cluster QUIC endpoint closed");
                                 break;
                             };
-                            let validation_required = state.quic_address_validation_required();
-                            let Some(incoming) = validated_or_retried(incoming, validation_required) else {
-                                continue;
+                            let (incoming, pending) = match state.admit_quic(incoming, &mut shutdown_rx_quic_cluster, "Cluster QUIC").await {
+                                QuicAdmission::Admitted(incoming, pending) => (*incoming, pending),
+                                QuicAdmission::Retried => continue,
+                                QuicAdmission::ShuttingDown => break,
                             };
                             let peer_addr = incoming.remote_address();
-                            let Some(pending) = state.admit_pending(&mut shutdown_rx_quic_cluster, "Cluster QUIC").await else {
-                                incoming.refuse();
-                                break;
-                            };
                             let state = state.clone();
                             tokio::spawn(async move {
                                 let connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
