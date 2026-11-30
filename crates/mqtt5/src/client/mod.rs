@@ -186,8 +186,8 @@ impl MqttClient {
     }
 
     #[cfg(feature = "broker")]
-    pub(crate) async fn awaiting_pubcomp(&self) -> bool {
-        self.inner.read().await.awaiting_pubcomp().await
+    pub(crate) async fn pubrels_awaiting_pubcomp(&self) -> Vec<u16> {
+        self.inner.read().await.pubrels_awaiting_pubcomp().await
     }
 
     #[cfg(feature = "broker")]

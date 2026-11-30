@@ -774,8 +774,8 @@ impl DirectClientInner {
     }
 
     #[cfg(feature = "broker")]
-    pub(crate) async fn awaiting_pubcomp(&self) -> bool {
-        !self.session.read().await.get_unacked_pubrels().is_empty()
+    pub(crate) async fn pubrels_awaiting_pubcomp(&self) -> Vec<u16> {
+        self.session.read().await.get_unacked_pubrels()
     }
 
     pub fn negotiated_keep_alive(&self) -> Duration {
