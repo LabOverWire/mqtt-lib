@@ -1,7 +1,8 @@
 #![cfg(feature = "broker")]
 
 use mqtt5::broker::auth::{
-    AuthProvider, AuthRateLimiter, AuthResult, Identity, RateLimitedAuthProvider,
+    AuthProvider, AuthRateLimiter, AuthResult, EnhancedAuthResult, EnhancedAuthStatus, Identity,
+    RateLimitedAuthProvider,
 };
 use mqtt5::error::{MqttError, Result};
 use mqtt5::packet::connect::ConnectPacket;
@@ -77,6 +78,30 @@ impl AuthProvider for SlowProvider {
         _topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
+    }
+
+    fn supports_enhanced_auth(&self) -> bool {
+        true
+    }
+
+    fn authenticate_enhanced<'a>(
+        &'a self,
+        auth_method: &'a str,
+        _auth_data: Option<&'a [u8]>,
+        _client_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<EnhancedAuthResult>> + Send + 'a>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            match self.outcome {
+                Outcome::Reject => Ok(EnhancedAuthResult::fail(
+                    auth_method,
+                    ReasonCode::NotAuthorized,
+                )),
+                Outcome::Accept => Ok(EnhancedAuthResult::success(auth_method)),
+                Outcome::Fail => Err(MqttError::ProtocolError("provider failure".to_string())),
+            }
+        })
     }
 }
 
@@ -199,10 +224,10 @@ async fn provider_errors_do_not_count_against_the_limit() {
 }
 
 #[tokio::test]
-async fn excess_concurrent_logins_are_turned_away_without_a_lockout() {
+async fn excess_concurrent_logins_wait_for_running_ones_and_all_succeed() {
     let inner = SlowProvider::new(Outcome::Accept);
     let provider = limited(&inner);
-    let attempts = (0..MAX_ATTEMPTS + 2)
+    let attempts = (0..MAX_ATTEMPTS * 3)
         .map(|n| {
             let provider = Arc::clone(&provider);
             tokio::spawn(async move {
@@ -213,18 +238,59 @@ async fn excess_concurrent_logins_are_turned_away_without_a_lockout() {
             })
         })
         .collect::<Vec<_>>();
-    let mut turned_away = 0;
     for attempt in attempts {
         let result = attempt.await.unwrap();
-        if !result.authenticated {
-            assert_eq!(result.reason_code, ReasonCode::ConnectionRateExceeded);
-            turned_away += 1;
-        }
+        assert!(
+            result.authenticated,
+            "a correct login was refused with {:?}",
+            result.reason_code
+        );
     }
-    assert_eq!(turned_away, 2);
-    let retry = provider
-        .authenticate(&connect_as("retry"), address())
+    assert_eq!(inner.calls(), (MAX_ATTEMPTS * 3) as usize);
+}
+
+async fn enhanced_status(provider: &RateLimitedAuthProvider) -> Result<EnhancedAuthStatus> {
+    provider
+        .authenticate_enhanced_from("SLOW", Some(b"response"), "client", address())
         .await
-        .unwrap();
-    assert!(retry.authenticated);
+        .map(|result| result.status)
+}
+
+#[tokio::test]
+async fn concurrent_enhanced_exchanges_from_one_address_stay_within_max_attempts() {
+    let inner = SlowProvider::new(Outcome::Reject);
+    let provider = limited(&inner);
+    let attempts = (0..50)
+        .map(|_| {
+            let provider = Arc::clone(&provider);
+            tokio::spawn(async move { enhanced_status(&provider).await.unwrap() })
+        })
+        .collect::<Vec<_>>();
+    for attempt in attempts {
+        assert_eq!(attempt.await.unwrap(), EnhancedAuthStatus::Failed);
+    }
+    assert_eq!(inner.calls(), MAX_ATTEMPTS as usize);
+}
+
+#[tokio::test]
+async fn successful_enhanced_exchanges_are_not_counted() {
+    let inner = SlowProvider::new(Outcome::Accept);
+    let provider = limited(&inner);
+    for _ in 0..(MAX_ATTEMPTS * 3) {
+        assert_eq!(
+            enhanced_status(&provider).await.unwrap(),
+            EnhancedAuthStatus::Success
+        );
+    }
+    assert_eq!(inner.calls(), (MAX_ATTEMPTS * 3) as usize);
+}
+
+#[tokio::test]
+async fn enhanced_provider_errors_are_not_counted() {
+    let inner = SlowProvider::new(Outcome::Fail);
+    let provider = limited(&inner);
+    for _ in 0..(MAX_ATTEMPTS * 3) {
+        assert!(enhanced_status(&provider).await.is_err());
+    }
+    assert_eq!(inner.calls(), (MAX_ATTEMPTS * 3) as usize);
 }

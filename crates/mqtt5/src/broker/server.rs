@@ -121,6 +121,33 @@ struct AcceptLoopState {
     pending: PendingConnections,
 }
 
+struct ReloadAuth {
+    watch_tx: watch::Sender<Arc<dyn AuthProvider>>,
+    installed_provider: Option<Arc<dyn AuthProvider>>,
+    rate_limiter: Option<Arc<AuthRateLimiter>>,
+}
+
+impl ReloadAuth {
+    fn publish(
+        &mut self,
+        provider: &Arc<dyn AuthProvider>,
+        old: &crate::broker::config::AuthConfig,
+        new: &crate::broker::config::AuthConfig,
+    ) {
+        if new.rate_limit != old.rate_limit {
+            self.rate_limiter = create_rate_limiter(new);
+        }
+        let _ = self
+            .watch_tx
+            .send(rate_limited(provider, self.rate_limiter.as_ref()));
+        if self.installed_provider.is_some() {
+            info!("Installed auth provider kept with the reloaded rate limit");
+        } else {
+            info!("Auth provider recreated from reloaded config");
+        }
+    }
+}
+
 impl AcceptLoopState {
     async fn wait_for_pending_room(
         &self,
@@ -231,7 +258,8 @@ pub struct MqttBroker {
     config: Arc<BrokerConfig>,
     router: Arc<MessageRouter>,
     auth_provider: Arc<dyn AuthProvider>,
-    auth_provider_installed: bool,
+    auth_rate_limiter: Option<Arc<AuthRateLimiter>>,
+    installed_auth_provider: Option<Arc<dyn AuthProvider>>,
     storage: Option<Arc<DynamicStorage>>,
     stats: Arc<BrokerStats>,
     resource_monitor: Arc<ResourceMonitor>,
@@ -429,38 +457,53 @@ async fn create_auth_provider(
 ) -> Result<Arc<dyn AuthProvider>> {
     use crate::broker::config::AuthMethod;
 
-    let rate_limiter = if config.rate_limit.enabled {
-        Some(Arc::new(AuthRateLimiter::new(
-            config.rate_limit.max_attempts,
-            config.rate_limit.window_secs,
-            config.rate_limit.lockout_secs,
-        )))
-    } else {
-        None
-    };
-
-    let provider = match config.auth_method {
-        AuthMethod::ScramSha256 => with_acl(create_scram_provider(config)?, config).await?,
-        AuthMethod::Jwt => with_acl(create_jwt_provider(config)?, config).await?,
-        AuthMethod::JwtFederated => create_federated_jwt_provider(config).await?,
+    match config.auth_method {
+        AuthMethod::ScramSha256 => with_acl(create_scram_provider(config)?, config).await,
+        AuthMethod::Jwt => with_acl(create_jwt_provider(config)?, config).await,
+        AuthMethod::JwtFederated => create_federated_jwt_provider(config).await,
         AuthMethod::Password | AuthMethod::None => {
-            create_password_or_anonymous_provider(config).await?
+            create_password_or_anonymous_provider(config).await
         }
-    };
+    }
+}
 
-    if let Some(rate_limiter) = rate_limiter {
-        info!(
-            max_attempts = config.rate_limit.max_attempts,
-            window_secs = config.rate_limit.window_secs,
-            lockout_secs = config.rate_limit.lockout_secs,
-            "Authentication rate limiting enabled"
+fn create_rate_limiter(config: &crate::broker::config::AuthConfig) -> Option<Arc<AuthRateLimiter>> {
+    if !config.rate_limit.enabled {
+        return None;
+    }
+    let lockout_secs = config
+        .rate_limit
+        .lockout_secs
+        .max(config.rate_limit.window_secs);
+    if lockout_secs != config.rate_limit.lockout_secs {
+        warn!(
+            configured_lockout_secs = config.rate_limit.lockout_secs,
+            lockout_secs, "rate limit lockout raised to the window length"
         );
-        Ok(Arc::new(RateLimitedAuthProvider::new(
-            provider,
-            rate_limiter,
-        )))
-    } else {
-        Ok(provider)
+    }
+    info!(
+        max_attempts = config.rate_limit.max_attempts,
+        window_secs = config.rate_limit.window_secs,
+        lockout_secs,
+        "Authentication rate limiting enabled"
+    );
+    Some(Arc::new(AuthRateLimiter::new(
+        config.rate_limit.max_attempts,
+        config.rate_limit.window_secs,
+        config.rate_limit.lockout_secs,
+    )))
+}
+
+fn rate_limited(
+    provider: &Arc<dyn AuthProvider>,
+    rate_limiter: Option<&Arc<AuthRateLimiter>>,
+) -> Arc<dyn AuthProvider> {
+    match rate_limiter {
+        Some(rate_limiter) => Arc::new(RateLimitedAuthProvider::new(
+            Arc::clone(provider),
+            Arc::clone(rate_limiter),
+        )),
+        None => Arc::clone(provider),
     }
 }
 
@@ -528,6 +571,7 @@ impl MqttBroker {
         let router = Self::build_router(&config, storage.as_ref());
 
         let auth_provider = create_auth_provider(&config.auth_config).await?;
+        let auth_rate_limiter = create_rate_limiter(&config.auth_config);
         let stats = Arc::new(BrokerStats::new());
         let resource_monitor =
             Arc::new(ResourceMonitor::new(Self::default_resource_limits(&config)));
@@ -541,13 +585,15 @@ impl MqttBroker {
 
         let config = Arc::new(config);
         let (config_watch_tx, config_watch_rx) = watch::channel(Arc::clone(&config));
-        let (auth_watch_tx, auth_watch_rx) = watch::channel(Arc::clone(&auth_provider));
+        let (auth_watch_tx, auth_watch_rx) =
+            watch::channel(rate_limited(&auth_provider, auth_rate_limiter.as_ref()));
 
         let broker = Self {
             config,
             router,
             auth_provider,
-            auth_provider_installed: false,
+            auth_rate_limiter,
+            installed_auth_provider: None,
             storage,
             stats,
             resource_monitor,
@@ -1070,9 +1116,11 @@ impl MqttBroker {
 
     #[must_use]
     pub fn with_auth_provider(mut self, provider: Arc<dyn AuthProvider>) -> Self {
-        let _ = self.auth_watch_tx.send(Arc::clone(&provider));
+        let _ = self
+            .auth_watch_tx
+            .send(rate_limited(&provider, self.auth_rate_limiter.as_ref()));
+        self.installed_auth_provider = Some(Arc::clone(&provider));
         self.auth_provider = provider;
-        self.auth_provider_installed = true;
         self
     }
 
@@ -1959,8 +2007,7 @@ impl MqttBroker {
     async fn spawn_hot_reload_task(
         hot_reload_manager: Option<HotReloadManager>,
         config_watch_tx: watch::Sender<Arc<BrokerConfig>>,
-        auth_watch_tx: watch::Sender<Arc<dyn AuthProvider>>,
-        auth_provider_installed: bool,
+        reload_auth: ReloadAuth,
         reload_rx: Option<mpsc::Receiver<()>>,
         state: &AcceptLoopState,
         task_handles: &mut Vec<tokio::task::JoinHandle<()>>,
@@ -1980,6 +2027,7 @@ impl MqttBroker {
         let mut old_config = state.snapshot_config();
         let mut shutdown_rx_reload = state.shutdown_tx.subscribe();
         let mut reload_rx = reload_rx;
+        let mut reload_auth = reload_auth;
 
         task_handles.push(tokio::spawn(async move {
             loop {
@@ -2028,20 +2076,18 @@ impl MqttBroker {
 
                 resource_monitor.update_limits(Self::default_resource_limits(&new_config));
 
-                let reloaded_auth = if auth_provider_installed {
-                    Ok(None)
-                } else {
-                    create_auth_provider(&new_config.auth_config)
-                        .await
-                        .map(Some)
+                let reloaded_auth = match &reload_auth.installed_provider {
+                    Some(installed) => Ok(Arc::clone(installed)),
+                    None => create_auth_provider(&new_config.auth_config).await,
                 };
 
                 match reloaded_auth {
                     Ok(new_auth) => {
-                        if let Some(new_auth) = new_auth {
-                            let _ = auth_watch_tx.send(new_auth);
-                            info!("Auth provider recreated from reloaded config");
-                        }
+                        reload_auth.publish(
+                            &new_auth,
+                            &old_config.auth_config,
+                            &new_config.auth_config,
+                        );
 
                         let echo_key = if new_config.echo_suppression_config.enabled {
                             Some(new_config.echo_suppression_config.property_key.clone())
@@ -2140,8 +2186,11 @@ impl MqttBroker {
         Self::spawn_hot_reload_task(
             self.hot_reload_manager.take(),
             self.config_watch_tx.clone(),
-            self.auth_watch_tx.clone(),
-            self.auth_provider_installed,
+            ReloadAuth {
+                watch_tx: self.auth_watch_tx.clone(),
+                installed_provider: self.installed_auth_provider.clone(),
+                rate_limiter: self.auth_rate_limiter.clone(),
+            },
             self.reload_rx.take(),
             &accept_state,
             &mut task_handles,
