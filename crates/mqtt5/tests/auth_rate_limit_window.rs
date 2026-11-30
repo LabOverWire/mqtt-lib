@@ -216,3 +216,15 @@ async fn a_lockout_shorter_than_the_window_lasts_until_the_window_ends() {
         "failures reaching the provider inside one 2 s window with max_attempts 2 and a 1 s lockout"
     );
 }
+
+#[test]
+fn cleanup_keeps_a_failure_that_is_still_inside_its_window() {
+    let limiter = AuthRateLimiter::new(2, 60, 300);
+    limiter.record_attempt(address().ip(), false);
+    limiter.cleanup_expired();
+    limiter.record_attempt(address().ip(), false);
+    assert!(
+        !limiter.check_rate_limit(address().ip()),
+        "a cleanup dropped a failure inside its window, so two failures with max_attempts 2 did not lock the address"
+    );
+}

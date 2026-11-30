@@ -4,10 +4,14 @@ use crate::packet::auth::AuthPacket;
 use crate::packet::disconnect::DisconnectPacket;
 use crate::packet::Packet;
 use crate::protocol::v5::reason_codes::ReasonCode;
+use crate::time::Duration;
 use std::collections::HashSet;
+use tokio::time::timeout;
 use tracing::warn;
 
 use super::{AuthState, ClientHandler};
+
+const AUTH_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl ClientHandler {
     pub(super) async fn handle_auth(&mut self, auth: AuthPacket) -> Result<()> {
@@ -131,15 +135,15 @@ impl ClientHandler {
         auth: &AuthPacket,
         client_id: &str,
     ) -> Result<()> {
-        let result = self
-            .auth_provider
-            .authenticate_enhanced_from(
-                auth_method,
-                auth.authentication_data(),
-                client_id,
-                self.client_addr,
-            )
-            .await?;
+        let exchange = self.auth_provider.authenticate_enhanced_from(
+            auth_method,
+            auth.authentication_data(),
+            client_id,
+            self.client_addr,
+        );
+        let result = timeout(AUTH_EXCHANGE_TIMEOUT, exchange)
+            .await
+            .map_err(|_| MqttError::Timeout)??;
 
         match result.status {
             EnhancedAuthStatus::Success => {
@@ -193,16 +197,16 @@ impl ClientHandler {
         auth: &AuthPacket,
         client_id: &str,
     ) -> Result<()> {
-        let result = self
-            .auth_provider
-            .reauthenticate_from(
-                auth_method,
-                auth.authentication_data(),
-                client_id,
-                self.user_id.as_deref(),
-                self.client_addr,
-            )
-            .await?;
+        let exchange = self.auth_provider.reauthenticate_from(
+            auth_method,
+            auth.authentication_data(),
+            client_id,
+            self.user_id.as_deref(),
+            self.client_addr,
+        );
+        let result = timeout(AUTH_EXCHANGE_TIMEOUT, exchange)
+            .await
+            .map_err(|_| MqttError::Timeout)??;
 
         match result.status {
             EnhancedAuthStatus::Success => {

@@ -7,6 +7,7 @@ use mqtt5::broker::auth::{
 use mqtt5::broker::config::{AuthConfig, RateLimitConfig, StorageBackend, StorageConfig};
 use mqtt5::broker::{BrokerConfig, MqttBroker};
 use mqtt5::error::Result;
+use mqtt5::packet::auth::AuthPacket;
 use mqtt5::packet::connect::ConnectPacket;
 use mqtt5::packet::{MqttPacket, Packet};
 use mqtt5::protocol::v5::reason_codes::ReasonCode;
@@ -89,6 +90,16 @@ impl AuthProvider for HangingProvider {
                 }
             }
         })
+    }
+
+    fn reauthenticate<'a>(
+        &'a self,
+        auth_method: &'a str,
+        auth_data: Option<&'a [u8]>,
+        client_id: &'a str,
+        _user_id: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<EnhancedAuthResult>> + Send + 'a>> {
+        self.authenticate_enhanced(auth_method, auth_data, client_id)
     }
 }
 
@@ -291,4 +302,56 @@ async fn control_completed_steps_leave_the_address_usable_and_a_failure_counts()
     );
     let locked = step(&provider, b"ok").await;
     assert_eq!(locked.reason_code, ReasonCode::ConnectionRateExceeded);
+}
+
+async fn connected_with_enhanced_auth(addr: SocketAddr, client_id: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut buffer = bytes::BytesMut::new();
+    send(&mut stream, &enhanced_connect(client_id, b"ok")).await;
+    match read_next(&mut stream, &mut buffer).await {
+        Some(Packet::ConnAck(connack)) => assert_eq!(
+            connack.reason_code,
+            ReasonCode::Success,
+            "{client_id} enhanced CONNECT"
+        ),
+        other => panic!("{client_id}: expected CONNACK, got {other:?}"),
+    }
+    stream
+}
+
+#[tokio::test]
+async fn a_reauthentication_the_provider_never_answers_does_not_hold_the_address() {
+    let (addr, handle) = start_broker().await;
+    let mut hanging = connected_with_enhanced_auth(addr, "reauth-hanging").await;
+    let mut waiting = connected_with_enhanced_auth(addr, "reauth-waiting").await;
+
+    send(
+        &mut hanging,
+        &AuthPacket::re_authenticate(METHOD.to_string(), Some(b"hang".to_vec())).unwrap(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    send(
+        &mut waiting,
+        &AuthPacket::re_authenticate(METHOD.to_string(), Some(b"ok".to_vec())).unwrap(),
+    )
+    .await;
+
+    let mut buffer = bytes::BytesMut::new();
+    match read_next(&mut waiting, &mut buffer).await {
+        Some(Packet::Auth(auth)) => assert_eq!(
+            auth.reason_code,
+            ReasonCode::Success,
+            "the waiting client's re-authentication"
+        ),
+        other => panic!(
+            "a re-authentication the provider never answered kept the address's only attempt; the next one from that address got {other:?}"
+        ),
+    }
+    let mut buffer = bytes::BytesMut::new();
+    assert!(
+        read_next(&mut hanging, &mut buffer).await.is_none(),
+        "the broker kept the connection whose re-authentication never finished"
+    );
+    handle.abort();
 }
