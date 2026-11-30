@@ -7,11 +7,13 @@ use mqtt5::transport::tls::TlsConfig;
 use mqtt5::{ConnectOptions, MqttClient};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use ulid::Ulid;
 
-const PASSWORD: &[u8] = b"given-to-connect-with-tls";
+static PASSWORD: LazyLock<Vec<u8>> = LazyLock::new(|| Ulid::new().to_string().into_bytes());
 
 async fn unused_address() -> SocketAddr {
     TcpListener::bind("127.0.0.1:0")
@@ -62,7 +64,7 @@ async fn plain_then_tls(disconnect_between: bool) -> Arc<Mutex<Vec<u8>>> {
     client
         .connect_with_tls_and_options(
             TlsConfig::new(unused_address().await, "localhost"),
-            options().with_credentials("user", PASSWORD),
+            options().with_credentials("user", PASSWORD.clone()),
         )
         .await
         .expect_err("nothing listens there");
@@ -74,7 +76,7 @@ async fn plain_then_tls(disconnect_between: bool) -> Arc<Mutex<Vec<u8>>> {
 fn contains_password(received: &[u8]) -> bool {
     received
         .windows(PASSWORD.len())
-        .any(|window| window == PASSWORD)
+        .any(|window| window == PASSWORD.as_slice())
 }
 
 #[tokio::test]

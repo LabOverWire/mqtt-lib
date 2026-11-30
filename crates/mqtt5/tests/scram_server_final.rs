@@ -8,6 +8,7 @@ use mqtt5::MqttClient;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use ulid::Ulid;
 
 const METHOD: &str = "SCRAM-SHA-256";
 
@@ -97,7 +98,10 @@ async fn run(server_final: ServerFinal) -> mqtt5::Result<()> {
         ConnectOptions::new("scram-probe").with_authentication_method(METHOD),
     );
     client
-        .set_auth_handler(ScramSha256AuthHandler::new("alice", "secret"))
+        .set_auth_handler(ScramSha256AuthHandler::new(
+            "alice",
+            Ulid::new().to_string(),
+        ))
         .await;
     let result = client.connect(&format!("mqtt://{addr}")).await;
     server.abort();
