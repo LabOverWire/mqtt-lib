@@ -292,6 +292,7 @@ fn build_example_config() -> BrokerConfig {
             "[::]:1883".parse().unwrap(),
         ],
         max_clients: 10000,
+        max_pending_connections: None,
         session_expiry_interval: BrokerConfig::default().session_expiry_interval,
         max_packet_size: 268_435_456,
         topic_alias_maximum: 65535,

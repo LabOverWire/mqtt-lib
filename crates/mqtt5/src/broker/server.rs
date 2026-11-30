@@ -6,6 +6,7 @@ use crate::broker::bridge::BridgeManager;
 use crate::broker::client_handler::ClientHandler;
 use crate::broker::config::{BrokerConfig, StorageBackend as StorageBackendType};
 use crate::broker::hot_reload::HotReloadManager;
+use crate::broker::pending_connections::{PendingConnection, PendingConnections};
 use crate::broker::resource_monitor::{ResourceLimits, ResourceMonitor};
 use crate::broker::router::MessageRouter;
 use crate::broker::storage::{
@@ -24,13 +25,12 @@ use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[cfg(feature = "transport-quic")]
 use crate::broker::quic_acceptor::{
-    run_quic_cluster_connection_handler, run_quic_connection_handler, QuicAcceptorConfig,
-    QuicHandlerContext,
+    run_pending_quic_connection_handler, QuicAcceptorConfig, QuicHandlerContext,
 };
 #[cfg(feature = "opentelemetry")]
 use crate::telemetry;
@@ -38,6 +38,13 @@ use crate::telemetry;
 use opentelemetry::metrics::MeterProvider;
 #[cfg(feature = "transport-quic")]
 use quinn::Endpoint;
+
+#[cfg(feature = "transport-quic")]
+enum QuicAdmission {
+    Admitted(Box<quinn::Incoming>, PendingConnection),
+    Retried,
+    ShuttingDown,
+}
 
 fn disable_nagle(stream: &TcpStream, addr: std::net::SocketAddr) {
     if let Err(e) = stream.set_nodelay(true) {
@@ -111,9 +118,85 @@ struct AcceptLoopState {
     resource_monitor: Arc<ResourceMonitor>,
     shutdown_tx: tokio::sync::broadcast::Sender<()>,
     connections: mpsc::Sender<()>,
+    pending: PendingConnections,
 }
 
 impl AcceptLoopState {
+    async fn wait_for_pending_room(
+        &self,
+        shutdown_rx: &mut tokio::sync::broadcast::Receiver<()>,
+        listener: &str,
+    ) -> Option<()> {
+        self.wait_for_pending_slot(shutdown_rx, listener, |pending, limit| {
+            pending.has_room(limit).then_some(())
+        })
+        .await
+    }
+
+    async fn admit_pending(
+        &self,
+        shutdown_rx: &mut tokio::sync::broadcast::Receiver<()>,
+        listener: &str,
+    ) -> Option<PendingConnection> {
+        self.wait_for_pending_slot(shutdown_rx, listener, PendingConnections::try_admit)
+            .await
+    }
+
+    async fn wait_for_pending_slot<T>(
+        &self,
+        shutdown_rx: &mut tokio::sync::broadcast::Receiver<()>,
+        listener: &str,
+        attempt: impl Fn(&PendingConnections, usize) -> Option<T>,
+    ) -> Option<T> {
+        let mut config_rx = self.config_rx.clone();
+        let mut waiting = false;
+        loop {
+            let released = self.pending.released();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            let limit = config_rx.borrow_and_update().pending_connection_limit();
+            if let Some(admitted) = attempt(&self.pending, limit) {
+                return Some(admitted);
+            }
+            if !waiting {
+                waiting = true;
+                debug!(
+                    "{listener} accept waits: {limit} connections are already waiting for CONNECT"
+                );
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.recv() => return None,
+                () = &mut released => {}
+                Ok(()) = config_rx.changed() => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "transport-quic")]
+    async fn admit_quic(
+        &self,
+        incoming: quinn::Incoming,
+        shutdown_rx: &mut tokio::sync::broadcast::Receiver<()>,
+        listener: &str,
+    ) -> QuicAdmission {
+        if !incoming.remote_address_validated() {
+            let limit = self.config_rx.borrow().pending_connection_limit();
+            if let Some(pending) = self.pending.try_admit_within_half(limit) {
+                return QuicAdmission::Admitted(Box::new(incoming), pending);
+            }
+            if let Err(refused) = incoming.retry() {
+                refused.into_incoming().ignore();
+            }
+            return QuicAdmission::Retried;
+        }
+        if let Some(pending) = self.admit_pending(shutdown_rx, listener).await {
+            return QuicAdmission::Admitted(Box::new(incoming), pending);
+        }
+        incoming.refuse();
+        QuicAdmission::ShuttingDown
+    }
+
     fn snapshot_config(&self) -> Arc<BrokerConfig> {
         Arc::clone(&self.config_rx.borrow())
     }
@@ -778,10 +861,10 @@ impl MqttBroker {
             }
             bind_result.warn_partial_failures("Cluster");
 
-            let acceptor = if cluster_config.uses_tls() {
-                let cert_file = cluster_config.cert_file.as_ref().unwrap();
-                let key_file = cluster_config.key_file.as_ref().unwrap();
-
+            let acceptor = if let (Some(cert_file), Some(key_file)) = (
+                cluster_config.cert_file.as_ref(),
+                cluster_config.key_file.as_ref(),
+            ) {
                 let cert_chain = TlsAcceptorConfig::load_cert_chain_from_file(cert_file).await?;
                 let private_key = TlsAcceptorConfig::load_private_key_from_file(key_file).await?;
 
@@ -833,10 +916,10 @@ impl MqttBroker {
             }
             bind_result.warn_partial_failures("Cluster");
 
-            let acceptor = if cluster_config.uses_tls() {
-                let cert_file = cluster_config.cert_file.as_ref().unwrap();
-                let key_file = cluster_config.key_file.as_ref().unwrap();
-
+            let acceptor = if let (Some(cert_file), Some(key_file)) = (
+                cluster_config.cert_file.as_ref(),
+                cluster_config.key_file.as_ref(),
+            ) {
                 let cert_chain = TlsAcceptorConfig::load_cert_chain_from_file(cert_file).await?;
                 let private_key = TlsAcceptorConfig::load_private_key_from_file(key_file).await?;
 
@@ -1076,6 +1159,9 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let Some(()) = state.wait_for_pending_room(&mut shutdown_rx_ws, "WebSocket").await else {
+                        break;
+                    };
                     let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
                         biased;
@@ -1088,6 +1174,10 @@ impl MqttBroker {
                             match accept_result {
                                 Ok((tcp_stream, addr)) => {
                                     debug!("New WebSocket connection from {}", addr);
+
+                                    let Some(pending) = state.admit_pending(&mut shutdown_rx_ws, "WebSocket").await else {
+                                        break;
+                                    };
 
                                     if !state.resource_monitor.can_accept_connection(addr.ip()).await {
                                         warn!("WebSocket connection rejected from {}: resource limits exceeded", addr);
@@ -1130,7 +1220,8 @@ impl MqttBroker {
                                             Arc::clone(&state.stats),
                                             Arc::clone(&state.resource_monitor),
                                             shutdown_rx,
-                                        );
+                                        )
+                                        .with_pending_connection(pending);
                                         let outcome = handler.run().await;
                                         drop(connection);
                                         if let Err(e) = outcome {
@@ -1174,6 +1265,9 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let Some(()) = state.wait_for_pending_room(&mut shutdown_rx_wss, "WebSocket TLS").await else {
+                        break;
+                    };
                     let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
                         biased;
@@ -1186,6 +1280,10 @@ impl MqttBroker {
                             match accept_result {
                                 Ok((tcp_stream, addr)) => {
                                     debug!("New WebSocket TLS connection from {}", addr);
+
+                                    let Some(pending) = state.admit_pending(&mut shutdown_rx_wss, "WebSocket TLS").await else {
+                                        break;
+                                    };
 
                                     if !state.resource_monitor.can_accept_connection(addr.ip()).await {
                                         warn!("WebSocket TLS connection rejected from {}: resource limits exceeded", addr);
@@ -1228,7 +1326,8 @@ impl MqttBroker {
                                                     state_clone.stats,
                                                     state_clone.resource_monitor,
                                                     shutdown_rx,
-                                                );
+                                                )
+                                                .with_pending_connection(pending);
                                                 let outcome = handler.run().await;
                                                 drop(connection);
                                                 if let Err(e) = outcome {
@@ -1273,6 +1372,9 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let Some(()) = state.wait_for_pending_room(&mut shutdown_rx_tls, "TLS").await else {
+                        break;
+                    };
                     let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
                         biased;
@@ -1285,6 +1387,10 @@ impl MqttBroker {
                             match accept_result {
                                 Ok((tcp_stream, addr)) => {
                                     debug!("New TLS connection from {}", addr);
+
+                                    let Some(pending) = state.admit_pending(&mut shutdown_rx_tls, "TLS").await else {
+                                        break;
+                                    };
 
                                     if !state.resource_monitor.can_accept_connection(addr.ip()).await {
                                         warn!("TLS connection rejected from {}: resource limits exceeded", addr);
@@ -1327,7 +1433,8 @@ impl MqttBroker {
                                             Arc::clone(&state.stats),
                                             Arc::clone(&state.resource_monitor),
                                             shutdown_rx,
-                                        );
+                                        )
+                                        .with_pending_connection(pending);
                                         let outcome = handler.run().await;
                                         drop(connection);
                                         if let Err(e) = outcome {
@@ -1369,19 +1476,31 @@ impl MqttBroker {
             task_handles.push(tokio::spawn(async move {
                 debug!("QUIC accept loop starting for {:?}", local_addr);
                 loop {
+                    let Some(()) = state.wait_for_pending_room(&mut shutdown_rx_quic, "QUIC").await else {
+                        break;
+                    };
                     tokio::select! {
                         incoming = quic_endpoint.accept() => {
                             let Some(incoming) = incoming else {
                                 debug!("QUIC endpoint closed");
                                 break;
                             };
+                            let (incoming, pending) = match state.admit_quic(incoming, &mut shutdown_rx_quic, "QUIC").await {
+                                QuicAdmission::Admitted(incoming, pending) => (*incoming, pending),
+                                QuicAdmission::Retried => continue,
+                                QuicAdmission::ShuttingDown => break,
+                            };
                             let peer_addr = incoming.remote_address();
                             let state = state.clone();
                             tokio::spawn(async move {
-                                let connection = match incoming.await {
-                                    Ok(conn) => conn,
-                                    Err(e) => {
+                                let connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+                                    Ok(Ok(conn)) => conn,
+                                    Ok(Err(e)) => {
                                         debug!("QUIC handshake failed from {peer_addr}: {e}");
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        debug!("QUIC handshake from {peer_addr} timed out");
                                         return;
                                     }
                                 };
@@ -1399,7 +1518,7 @@ impl MqttBroker {
                                 let conn = Arc::new(connection);
                                 let cfg = state.snapshot_config();
                                 let auth = state.snapshot_auth();
-                                run_quic_connection_handler(
+                                run_pending_quic_connection_handler(
                                     conn,
                                     peer_addr,
                                     QuicHandlerContext {
@@ -1412,6 +1531,8 @@ impl MqttBroker {
                                         shutdown_rx: state.shutdown_tx.subscribe(),
                                         connection_alive: state.connections,
                                     },
+                                    pending,
+                                    false,
                                 )
                                 .await;
                             });
@@ -1437,6 +1558,7 @@ impl MqttBroker {
         addr: std::net::SocketAddr,
         state: AcceptLoopState,
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+        pending: PendingConnection,
     ) {
         let connection = state.connections.clone();
         let handshake = tokio::select! {
@@ -1469,7 +1591,8 @@ impl MqttBroker {
             Arc::clone(&state.resource_monitor),
             shutdown_rx,
         )
-        .with_skip_bridge_forwarding(true);
+        .with_skip_bridge_forwarding(true)
+        .with_pending_connection(pending);
         let outcome = handler.run().await;
         drop(connection);
         if let Err(e) = outcome {
@@ -1502,6 +1625,9 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let Some(()) = state.wait_for_pending_room(&mut shutdown_rx_cluster, "Cluster").await else {
+                        break;
+                    };
                     let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
                         biased;
@@ -1514,6 +1640,10 @@ impl MqttBroker {
                             match accept_result {
                                 Ok((tcp_stream, addr)) => {
                                     debug!(addr = %addr, "New Cluster connection");
+
+                                    let Some(pending) = state.admit_pending(&mut shutdown_rx_cluster, "Cluster").await else {
+                                        break;
+                                    };
 
                                     if !state.resource_monitor.can_accept_connection(addr.ip()).await {
                                         warn!("Cluster connection rejected from {}: resource limits exceeded", addr);
@@ -1529,6 +1659,7 @@ impl MqttBroker {
                                             addr,
                                             state.clone(),
                                             next_shutdown_rx,
+                                            pending,
                                         ));
                                     } else {
                                         let transport = BrokerTransport::tcp(tcp_stream);
@@ -1544,7 +1675,8 @@ impl MqttBroker {
                                             Arc::clone(&state.resource_monitor),
                                             next_shutdown_rx,
                                         )
-                                        .with_skip_bridge_forwarding(true);
+                                        .with_skip_bridge_forwarding(true)
+                                        .with_pending_connection(pending);
 
                                         let connection = state.connections.clone();
                                         tokio::spawn(async move {
@@ -1593,19 +1725,31 @@ impl MqttBroker {
             task_handles.push(tokio::spawn(async move {
                 debug!("Cluster QUIC accept loop starting for {:?}", local_addr);
                 loop {
+                    let Some(()) = state.wait_for_pending_room(&mut shutdown_rx_quic_cluster, "Cluster QUIC").await else {
+                        break;
+                    };
                     tokio::select! {
                         incoming = cluster_quic_endpoint.accept() => {
                             let Some(incoming) = incoming else {
                                 debug!("Cluster QUIC endpoint closed");
                                 break;
                             };
+                            let (incoming, pending) = match state.admit_quic(incoming, &mut shutdown_rx_quic_cluster, "Cluster QUIC").await {
+                                QuicAdmission::Admitted(incoming, pending) => (*incoming, pending),
+                                QuicAdmission::Retried => continue,
+                                QuicAdmission::ShuttingDown => break,
+                            };
                             let peer_addr = incoming.remote_address();
                             let state = state.clone();
                             tokio::spawn(async move {
-                                let connection = match incoming.await {
-                                    Ok(conn) => conn,
-                                    Err(e) => {
+                                let connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+                                    Ok(Ok(conn)) => conn,
+                                    Ok(Err(e)) => {
                                         debug!("Cluster QUIC handshake failed from {peer_addr}: {e}");
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        debug!("Cluster QUIC handshake from {peer_addr} timed out");
                                         return;
                                     }
                                 };
@@ -1623,7 +1767,7 @@ impl MqttBroker {
                                 let conn = Arc::new(connection);
                                 let cfg = state.snapshot_config();
                                 let auth = state.snapshot_auth();
-                                run_quic_cluster_connection_handler(
+                                run_pending_quic_connection_handler(
                                     conn,
                                     peer_addr,
                                     QuicHandlerContext {
@@ -1636,6 +1780,8 @@ impl MqttBroker {
                                         shutdown_rx: state.shutdown_tx.subscribe(),
                                         connection_alive: state.connections,
                                     },
+                                    pending,
+                                    true,
                                 )
                                 .await;
                             });
@@ -1746,11 +1892,18 @@ impl MqttBroker {
 
             task_handles.push(tokio::spawn(async move {
                 loop {
+                    let Some(()) = state.wait_for_pending_room(&mut shutdown_rx_tcp, "TCP").await else {
+                        break;
+                    };
                     tokio::select! {
                         accept_result = listener.accept() => {
                             match accept_result {
                                 Ok((stream, addr)) => {
                                     debug!(addr = %addr, "New TCP connection");
+
+                                    let Some(pending) = state.admit_pending(&mut shutdown_rx_tcp, "TCP").await else {
+                                        break;
+                                    };
 
                                     if !state.resource_monitor.can_accept_connection(addr.ip()).await {
                                         warn!("Connection rejected from {}: resource limits exceeded", addr);
@@ -1771,7 +1924,8 @@ impl MqttBroker {
                                         Arc::clone(&state.stats),
                                         Arc::clone(&state.resource_monitor),
                                         state.shutdown_tx.subscribe(),
-                                    );
+                                    )
+                                    .with_pending_connection(pending);
 
                                     let connection = state.connections.clone();
                                     tokio::spawn(async move {
@@ -1978,6 +2132,7 @@ impl MqttBroker {
             resource_monitor: Arc::clone(&self.resource_monitor),
             shutdown_tx: shutdown_tx.clone(),
             connections: connections_open,
+            pending: PendingConnections::default(),
         };
 
         Self::spawn_accept_tasks(listeners, &accept_state, &mut task_handles);

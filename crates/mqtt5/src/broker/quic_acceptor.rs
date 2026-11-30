@@ -1,9 +1,11 @@
 use crate::broker::auth::AuthProvider;
 use crate::broker::client_handler::{ClientHandler, ExternalInput};
 use crate::broker::config::BrokerConfig;
+use crate::broker::pending_connections::PendingConnection;
 use crate::broker::quic_flows::{FlowAnswer, FlowInput, FlowOpening};
 use crate::broker::resource_monitor::ResourceMonitor;
 use crate::broker::router::MessageRouter;
+use crate::broker::server::HANDSHAKE_TIMEOUT;
 use crate::broker::storage::DynamicStorage;
 use crate::broker::sys_topics::BrokerStats;
 use crate::broker::transport::BrokerTransport;
@@ -475,7 +477,7 @@ pub async fn run_quic_connection_handler(
     peer_addr: SocketAddr,
     context: QuicHandlerContext,
 ) {
-    run_quic_handler_inner(connection, peer_addr, context, false, "QUIC").await;
+    run_quic_handler_inner(connection, peer_addr, context, None, false, "QUIC").await;
 }
 
 pub async fn run_quic_cluster_connection_handler(
@@ -483,24 +485,64 @@ pub async fn run_quic_cluster_connection_handler(
     peer_addr: SocketAddr,
     context: QuicHandlerContext,
 ) {
-    run_quic_handler_inner(connection, peer_addr, context, true, "Cluster QUIC").await;
+    run_quic_handler_inner(connection, peer_addr, context, None, true, "Cluster QUIC").await;
+}
+
+#[instrument(skip(connection, context, pending), fields(peer_addr = %peer_addr))]
+pub(crate) async fn run_pending_quic_connection_handler(
+    connection: Arc<Connection>,
+    peer_addr: SocketAddr,
+    context: QuicHandlerContext,
+    pending: PendingConnection,
+    cluster: bool,
+) {
+    let label = if cluster { "Cluster QUIC" } else { "QUIC" };
+    run_quic_handler_inner(
+        connection,
+        peer_addr,
+        context,
+        Some(pending),
+        cluster,
+        label,
+    )
+    .await;
 }
 
 async fn run_quic_handler_inner(
     connection: Arc<Connection>,
     peer_addr: SocketAddr,
-    context: QuicHandlerContext,
+    mut context: QuicHandlerContext,
+    pending: Option<PendingConnection>,
     skip_bridge_forwarding: bool,
     label: &'static str,
 ) {
     let (packet_tx, packet_rx) = mpsc::channel::<ExternalInput>(100);
     let (protocol_version_tx, protocol_version_rx) = watch::channel(None);
 
-    let (send, recv) = match connection.accept_bi().await {
-        Ok(streams) => streams,
-        Err(e) => {
+    let control_stream = tokio::select! {
+        biased;
+        _ = context.shutdown_rx.recv() => {
+            connection.close(
+                quinn::VarInt::from_u32(mqtt5_protocol::QuicConnectionCode::NoError.code()),
+                b"broker shutdown",
+            );
+            return;
+        }
+        control_stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.accept_bi()) => control_stream,
+    };
+    let (send, recv) = match control_stream {
+        Ok(Ok(streams)) => streams,
+        Ok(Err(e)) => {
             let reason = crate::transport::quic_error::parse_connection_error(&e);
             error!("Failed to accept control stream from {peer_addr}: {reason}");
+            return;
+        }
+        Err(_) => {
+            warn!("{label} peer {peer_addr} opened no control stream within {HANDSHAKE_TIMEOUT:?}");
+            connection.close(
+                quinn::VarInt::from_u32(mqtt5_protocol::QuicConnectionCode::Unspecified.code()),
+                b"no control stream",
+            );
             return;
         }
     };
@@ -532,6 +574,10 @@ async fn run_quic_handler_inner(
     .with_read_budget(&read_budget)
     .with_quic_protocol_version_tx(protocol_version_tx)
     .with_skip_bridge_forwarding(skip_bridge_forwarding);
+    let handler = match pending {
+        Some(pending) => handler.with_pending_connection(pending),
+        None => handler,
+    };
 
     let handler_label = label;
     let handler_connection = connection.clone();

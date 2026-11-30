@@ -77,6 +77,7 @@ impl LoadBalancerConfig {
 pub struct BrokerConfig {
     pub bind_addresses: Vec<SocketAddr>,
     pub max_clients: usize,
+    pub max_pending_connections: Option<usize>,
     #[cfg_attr(not(target_arch = "wasm32"), serde(with = "humantime_serde"))]
     #[serde(skip_serializing_if = "is_unlimited_session_expiry")]
     pub session_expiry_interval: Duration,
@@ -143,6 +144,7 @@ impl std::fmt::Debug for BrokerConfig {
         let mut d = f.debug_struct("BrokerConfig");
         d.field("bind_addresses", &self.bind_addresses)
             .field("max_clients", &self.max_clients)
+            .field("max_pending_connections", &self.max_pending_connections)
             .field("session_expiry_interval", &self.session_expiry_interval)
             .field("max_packet_size", &self.max_packet_size)
             .field("topic_alias_maximum", &self.topic_alias_maximum)
@@ -214,6 +216,7 @@ impl Default for BrokerConfig {
                 "[::]:1883".parse().unwrap(),
             ],
             max_clients: 10000,
+            max_pending_connections: None,
             session_expiry_interval: Duration::from_secs(u64::from(u32::MAX)),
             max_packet_size: 268_435_456,
             topic_alias_maximum: 65535,
@@ -284,6 +287,18 @@ impl BrokerConfig {
     pub fn with_max_clients(mut self, max: usize) -> Self {
         self.max_clients = max;
         self
+    }
+
+    #[must_use]
+    pub fn with_max_pending_connections(mut self, max: usize) -> Self {
+        self.max_pending_connections = Some(max);
+        self
+    }
+
+    #[must_use]
+    pub fn pending_connection_limit(&self) -> usize {
+        self.max_pending_connections
+            .unwrap_or_else(|| (self.max_clients / 4).max(1))
     }
 
     #[must_use]
@@ -461,6 +476,12 @@ impl BrokerConfig {
             ));
         }
 
+        if self.max_pending_connections == Some(0) {
+            return Err(crate::error::MqttError::Configuration(
+                "max_pending_connections must be greater than 0".to_string(),
+            ));
+        }
+
         if self.max_packet_size < 1024 {
             return Err(crate::error::MqttError::Configuration(
                 "max_packet_size must be at least 1024 bytes".to_string(),
@@ -568,6 +589,35 @@ mod tests {
         assert_eq!(config.max_clients, 5000);
         assert_eq!(config.maximum_qos, 1);
         assert!(!config.retain_available);
+    }
+
+    #[test]
+    fn pending_connection_limit_defaults_to_a_quarter_of_max_clients() {
+        assert_eq!(BrokerConfig::default().pending_connection_limit(), 2500);
+        assert_eq!(
+            BrokerConfig::default()
+                .with_max_clients(3)
+                .pending_connection_limit(),
+            1
+        );
+        assert_eq!(
+            BrokerConfig::default()
+                .with_max_clients(3)
+                .with_max_pending_connections(7)
+                .pending_connection_limit(),
+            7
+        );
+        let parsed: BrokerConfig =
+            serde_json::from_str(r#"{"max_pending_connections": 9}"#).unwrap();
+        assert_eq!(parsed.pending_connection_limit(), 9);
+    }
+
+    #[test]
+    fn zero_max_pending_connections_is_rejected() {
+        assert!(BrokerConfig::default()
+            .with_max_pending_connections(0)
+            .validate()
+            .is_err());
     }
 
     #[test]
