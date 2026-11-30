@@ -146,7 +146,7 @@ impl ClientHandler {
                     Some(self.generation),
                     MessageRouter::stored_subscription_request(client_id, &filter.filter, &stored),
                     |retained| {
-                        self.offer_retained_snapshot(retained, filter.options.qos, subscription_id);
+                        self.offer_retained_snapshot(retained, stored.qos, subscription_id);
                     },
                 )
                 .await?;
@@ -314,7 +314,7 @@ impl ClientHandler {
     fn offer_retained_snapshot(
         &self,
         retained: Vec<crate::packet::publish::PublishPacket>,
-        requested_qos: QoS,
+        granted_qos: QoS,
         subscription_id: Option<u32>,
     ) {
         debug!(
@@ -330,7 +330,7 @@ impl ClientHandler {
                 "Queuing retained message for delivery"
             );
             msg.retain = true;
-            msg.qos = MessageRouter::effective_qos(msg.qos, requested_qos);
+            msg.qos = MessageRouter::effective_qos(msg.qos, granted_qos);
             if let Some(id) = subscription_id {
                 msg.properties.set_subscription_identifier(id);
             }

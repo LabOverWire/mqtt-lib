@@ -307,6 +307,14 @@ impl RetainedStore {
         self.messages.insert(topic, message);
     }
 
+    fn matching(&self, topic_filter: &str) -> Vec<PublishPacket> {
+        self.messages
+            .iter()
+            .filter(|(topic, msg)| topic_matches_filter(topic, topic_filter) && !msg.is_expired())
+            .map(|(_, msg)| msg.to_publish_packet())
+            .collect()
+    }
+
     fn remove(&mut self, topic: &str) {
         self.messages.remove(topic);
         self.broker_topics.remove(topic);
@@ -1308,8 +1316,10 @@ impl MessageRouter {
     }
 
     /// Adds a subscription like [`Self::subscribe_as`] and, when its Retain Handling asks for
-    /// them, hands the matching retained messages to `offer` before any later publish is
-    /// routed to the subscription.
+    /// them, hands the matching retained messages to `offer`. Retained changes wait from before
+    /// the registration until `offer` returns, so each one either is in the snapshot and not
+    /// routed to the subscription, or is routed to it after the snapshot. Shared subscriptions
+    /// get no snapshot.
     ///
     /// # Errors
     /// Returns an error when `retain_handling` is invalid.
@@ -1376,6 +1386,11 @@ impl MessageRouter {
         } else {
             &self.exact_subscriptions
         };
+        let offer = offer.filter(|_| share_group.is_none() && retain_handling < 2);
+        let retained = match offer {
+            Some(_) => Some(self.retained_messages.read().await),
+            None => None,
+        };
         let mut subs_map = subscriptions.write().await;
         if !self.generation_is_current(generation, &client_id).await {
             return Ok(Subscribed::Fenced);
@@ -1396,15 +1411,14 @@ impl MessageRouter {
             debug!("Client {} subscribed to {}", client_id, topic_filter);
             Subscribed::New
         };
-        let wants_retained = match retain_handling {
-            0 => true,
-            1 => outcome == Subscribed::New,
-            _ => false,
-        };
-        if let Some(offer) = offer.filter(|_| wants_retained) {
-            offer(self.get_retained_messages(&topic_filter).await);
-        }
         drop(subs_map);
+
+        let wants_retained = retain_handling == 0 || outcome == Subscribed::New;
+        if let (Some(offer), Some(retained)) = (offer, retained) {
+            if wants_retained {
+                offer(retained.matching(actual_filter));
+            }
+        }
 
         if let Some(group) = share_group {
             let mut counters = self.share_group_counters.write().await;
@@ -1687,14 +1701,17 @@ impl MessageRouter {
         }
 
         let (plans, retained_change) = {
-            let exact = self.exact_subscriptions.read().await;
-            let wildcard = self.wildcard_subscriptions.read().await;
-            let clients = self.clients.read().await;
-            let retained_change = if publish.retain {
-                self.apply_retained(publish, retained_limits_apply).await
+            let retained = if publish.retain {
+                Some(self.retained_messages.write().await)
             } else {
                 None
             };
+            let exact = self.exact_subscriptions.read().await;
+            let wildcard = self.wildcard_subscriptions.read().await;
+            let retained_change = retained.and_then(|mut retained| {
+                self.apply_retained(&mut retained, publish, retained_limits_apply)
+            });
+            let clients = self.clients.read().await;
 
             let (mut share_groups, regular_subs) =
                 Self::collect_matching_subscriptions(&exact, &wildcard, &publish.topic_name);
@@ -1739,12 +1756,12 @@ impl MessageRouter {
         }
     }
 
-    async fn apply_retained(
+    fn apply_retained(
         &self,
+        retained: &mut RetainedStore,
         publish: &PublishPacket,
         retained_limits_apply: bool,
     ) -> Option<RetainedChange> {
-        let mut retained = self.retained_messages.write().await;
         if publish.payload.is_empty() {
             retained.remove(&publish.topic_name);
             debug!("Deleted retained message for topic: {}", publish.topic_name);
@@ -2130,13 +2147,7 @@ impl MessageRouter {
     }
 
     pub async fn get_retained_messages(&self, topic_filter: &str) -> Vec<PublishPacket> {
-        let retained = self.retained_messages.read().await;
-        retained
-            .messages
-            .iter()
-            .filter(|(topic, msg)| topic_matches_filter(topic, topic_filter) && !msg.is_expired())
-            .map(|(_, msg)| msg.to_publish_packet())
-            .collect()
+        self.retained_messages.read().await.matching(topic_filter)
     }
 
     pub async fn client_count(&self) -> usize {
@@ -3219,6 +3230,59 @@ mod tests {
         )
         .await;
         assert!(offered.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_offered_snapshot_and_registration_exclude_retained_changes() {
+        let router = Arc::new(MessageRouter::new());
+        router
+            .route_message(&retained_publish("seq/kept", b"before"), None)
+            .await;
+        router
+            .route_message(&retained_publish("seq/changed", b"before"), None)
+            .await;
+
+        let mut store = router.retained_messages.write().await;
+        let scanner = Arc::clone(&router);
+        let scan = tokio::spawn(async move {
+            let mut offered = Vec::new();
+            scanner
+                .subscribe_offering_retained(
+                    None,
+                    SubscriptionRequest::new("c", "seq/#", QoS::AtMostOnce),
+                    |retained| offered = retained,
+                )
+                .await
+                .unwrap();
+            offered
+        });
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !router.has_subscription("c", "seq/#").await,
+            "the subscription was registered while a retained change was in progress"
+        );
+        router.apply_retained(&mut store, &retained_publish("seq/changed", b"after"), true);
+        router.apply_retained(&mut store, &retained_publish("seq/new", b"after"), true);
+        drop(store);
+
+        let mut offered: Vec<(String, Vec<u8>)> = scan
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.topic_name, p.payload.to_vec()))
+            .collect();
+        offered.sort();
+        assert_eq!(
+            offered,
+            [
+                ("seq/changed".to_string(), b"after".to_vec()),
+                ("seq/kept".to_string(), b"before".to_vec()),
+                ("seq/new".to_string(), b"after".to_vec()),
+            ]
+        );
+        assert!(router.has_subscription("c", "seq/#").await);
     }
 
     #[tokio::test]
