@@ -281,41 +281,100 @@ enum RetainedChange {
 
 #[derive(Default)]
 struct RetainedWrites {
-    next_sequence: u64,
-    topics: HashMap<String, RetainedTopicWrites>,
+    topics: HashMap<Box<str>, RetainedTopicWrites>,
 }
 
 struct RetainedTopicWrites {
-    pending: usize,
-    last_written: Arc<tokio::sync::Mutex<u64>>,
+    tickets: usize,
+    order: Arc<RetainedWriteOrder>,
+}
+
+#[derive(Default)]
+struct RetainedWriteOrder {
+    queued: parking_lot::Mutex<QueuedRetainedChange>,
+    written_through: tokio::sync::Mutex<u64>,
+}
+
+#[derive(Default)]
+struct QueuedRetainedChange {
+    sequence: u64,
+    change: Option<RetainedChange>,
 }
 
 struct RetainedWriteTicket<'a> {
     writes: &'a parking_lot::Mutex<RetainedWrites>,
-    topic: String,
+    topic: &'a str,
     sequence: u64,
-    last_written: Arc<tokio::sync::Mutex<u64>>,
+    order: Arc<RetainedWriteOrder>,
 }
 
 impl<'a> RetainedWriteTicket<'a> {
-    fn issue(writes: &'a parking_lot::Mutex<RetainedWrites>, topic: &str) -> Self {
+    fn issue(
+        writes: &'a parking_lot::Mutex<RetainedWrites>,
+        topic: &'a str,
+        change: RetainedChange,
+    ) -> Self {
         let mut state = writes.lock();
-        state.next_sequence += 1;
-        let sequence = state.next_sequence;
-        let entry = state
-            .topics
-            .entry(topic.to_owned())
-            .or_insert_with(|| RetainedTopicWrites {
-                pending: 0,
-                last_written: Arc::new(tokio::sync::Mutex::new(0)),
-            });
-        entry.pending += 1;
-        let last_written = Arc::clone(&entry.last_written);
+        let entry = match state.topics.get_mut(topic) {
+            Some(entry) => entry,
+            None => state
+                .topics
+                .entry(Box::from(topic))
+                .or_insert_with(|| RetainedTopicWrites {
+                    tickets: 0,
+                    order: Arc::default(),
+                }),
+        };
+        entry.tickets += 1;
+        let sequence = {
+            let mut queued = entry.order.queued.lock();
+            queued.sequence += 1;
+            queued.change = Some(change);
+            queued.sequence
+        };
         Self {
             writes,
-            topic: topic.to_owned(),
+            topic,
             sequence,
-            last_written,
+            order: Arc::clone(&entry.order),
+        }
+    }
+
+    async fn write(self, storage: &DynamicStorage) {
+        let mut written_through = self.order.written_through.lock().await;
+        if *written_through >= self.sequence {
+            trace!(
+                topic = %self.topic,
+                sequence = self.sequence,
+                written_through = *written_through,
+                "Retained change already written to storage by a later write"
+            );
+            return;
+        }
+        let (sequence, change) = {
+            let mut queued = self.order.queued.lock();
+            (queued.sequence, queued.change.take())
+        };
+        let outcome = match change {
+            Some(RetainedChange::Removed) => storage.remove_retained_message(self.topic).await,
+            Some(RetainedChange::Stored(msg)) => {
+                storage.store_retained_message(self.topic, msg).await
+            }
+            None => {
+                debug!(
+                    topic = %self.topic,
+                    sequence = self.sequence,
+                    "Retained change was taken by a cancelled storage write"
+                );
+                return;
+            }
+        };
+        *written_through = sequence;
+        if let Err(e) = outcome {
+            error!(
+                topic = %self.topic,
+                "Failed to update retained message in storage: {e}"
+            );
         }
     }
 }
@@ -323,12 +382,11 @@ impl<'a> RetainedWriteTicket<'a> {
 impl Drop for RetainedWriteTicket<'_> {
     fn drop(&mut self) {
         let mut state = self.writes.lock();
-        let settled = state.topics.get_mut(&self.topic).is_some_and(|entry| {
-            entry.pending -= 1;
-            entry.pending == 0
-        });
-        if settled {
-            state.topics.remove(&self.topic);
+        if let Some((topic, mut entry)) = state.topics.remove_entry(self.topic) {
+            entry.tickets -= 1;
+            if entry.tickets > 0 {
+                state.topics.insert(topic, entry);
+            }
         }
     }
 }
@@ -1757,7 +1815,7 @@ impl MessageRouter {
             );
         }
 
-        let (plans, retained_change) = {
+        let (plans, retained_write) = {
             let retained = if publish.retain {
                 Some(self.retained_messages.write().await)
             } else {
@@ -1765,12 +1823,11 @@ impl MessageRouter {
             };
             let exact = self.exact_subscriptions.read().await;
             let wildcard = self.wildcard_subscriptions.read().await;
-            let retained_change = retained.and_then(|mut retained| {
+            let retained_write = retained.and_then(|mut retained| {
                 let change = self.apply_retained(&mut retained, publish, retained_limits_apply)?;
-                let ticket = self.storage.as_ref().map(|_| {
-                    RetainedWriteTicket::issue(&self.retained_writes, &publish.topic_name)
-                });
-                Some((change, ticket))
+                Some(self.storage.as_ref().map(|_| {
+                    RetainedWriteTicket::issue(&self.retained_writes, &publish.topic_name, change)
+                }))
             });
             let clients = self.clients.read().await;
 
@@ -1791,11 +1848,11 @@ impl MessageRouter {
                     plans.push(plan);
                 }
             }
-            (plans, retained_change)
+            (plans, retained_write)
         };
 
-        if let Some((change, ticket)) = retained_change {
-            self.persist_retained(publish, change, ticket).await;
+        if let Some(ticket) = retained_write {
+            self.persist_retained(publish, ticket).await;
         }
 
         for plan in plans {
@@ -1855,37 +1912,10 @@ impl MessageRouter {
     async fn persist_retained(
         &self,
         publish: &PublishPacket,
-        change: RetainedChange,
         ticket: Option<RetainedWriteTicket<'_>>,
     ) {
         if let (Some(storage), Some(ticket)) = (&self.storage, ticket) {
-            let mut last_written = ticket.last_written.lock().await;
-            if ticket.sequence > *last_written {
-                let outcome = match change {
-                    RetainedChange::Removed => {
-                        storage.remove_retained_message(&publish.topic_name).await
-                    }
-                    RetainedChange::Stored(msg) => {
-                        storage
-                            .store_retained_message(&publish.topic_name, msg)
-                            .await
-                    }
-                };
-                *last_written = ticket.sequence;
-                if let Err(e) = outcome {
-                    error!(
-                        topic = %publish.topic_name,
-                        "Failed to update retained message in storage: {e}"
-                    );
-                }
-            } else {
-                trace!(
-                    topic = %publish.topic_name,
-                    sequence = ticket.sequence,
-                    last_written = *last_written,
-                    "Skipping retained storage write superseded by a newer change"
-                );
-            }
+            ticket.write(storage).await;
         }
 
         if let Some(ref handler) = self.event_handler {
@@ -3274,32 +3304,83 @@ mod tests {
             .map(|message| message.to_publish_packet().payload.to_vec())
     }
 
+    fn issue_stored<'a>(
+        router: &'a MessageRouter,
+        publish: &'a PublishPacket,
+    ) -> RetainedWriteTicket<'a> {
+        RetainedWriteTicket::issue(
+            &router.retained_writes,
+            &publish.topic_name,
+            RetainedChange::Stored(RetainedMessage::new(publish.clone())),
+        )
+    }
+
     #[tokio::test]
     async fn test_older_retained_write_landing_last_is_skipped() {
         let (router, storage) = memory_storage_router();
         let older = retained_publish("order/topic", b"older");
         let newer = retained_publish("order/topic", b"newer");
-        let older_ticket = RetainedWriteTicket::issue(&router.retained_writes, "order/topic");
-        let newer_ticket = RetainedWriteTicket::issue(&router.retained_writes, "order/topic");
+        let older_ticket = issue_stored(&router, &older);
+        let newer_ticket = issue_stored(&router, &newer);
 
-        router
-            .persist_retained(
-                &newer,
-                RetainedChange::Stored(RetainedMessage::new(newer.clone())),
-                Some(newer_ticket),
-            )
-            .await;
-        router
-            .persist_retained(
-                &older,
-                RetainedChange::Stored(RetainedMessage::new(older.clone())),
-                Some(older_ticket),
-            )
-            .await;
+        router.persist_retained(&newer, Some(newer_ticket)).await;
+        router.persist_retained(&older, Some(older_ticket)).await;
 
         assert_eq!(
             stored_retained_payload(&storage, "order/topic").await,
             Some(b"newer".to_vec())
+        );
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_queued_retained_write_carries_the_newest_change() {
+        let (router, storage) = memory_storage_router();
+        let older = retained_publish("order/carry", b"older");
+        let newer = retained_publish("order/carry", b"newer");
+        let older_ticket = issue_stored(&router, &older);
+        let newer_ticket = issue_stored(&router, &newer);
+
+        router.persist_retained(&older, Some(older_ticket)).await;
+        assert_eq!(
+            stored_retained_payload(&storage, "order/carry").await,
+            Some(b"newer".to_vec())
+        );
+
+        router.persist_retained(&newer, Some(newer_ticket)).await;
+        assert_eq!(
+            stored_retained_payload(&storage, "order/carry").await,
+            Some(b"newer".to_vec())
+        );
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_queued_retained_writes_collapse_into_the_write_that_covered_them() {
+        let (router, storage) = memory_storage_router();
+        let first = retained_publish("order/collapse", b"first");
+        let second = retained_publish("order/collapse", b"second");
+        let third = retained_publish("order/collapse", b"third");
+        let first_ticket = issue_stored(&router, &first);
+        let second_ticket = issue_stored(&router, &second);
+
+        router.persist_retained(&first, Some(first_ticket)).await;
+        assert_eq!(
+            stored_retained_payload(&storage, "order/collapse").await,
+            Some(b"second".to_vec())
+        );
+
+        let third_ticket = issue_stored(&router, &third);
+        router.persist_retained(&second, Some(second_ticket)).await;
+        assert_eq!(
+            stored_retained_payload(&storage, "order/collapse").await,
+            Some(b"second".to_vec())
+        );
+
+        router.persist_retained(&third, Some(third_ticket)).await;
+        assert_eq!(
+            stored_retained_payload(&storage, "order/collapse").await,
+            Some(b"third".to_vec())
         );
         assert!(router.retained_writes.lock().topics.is_empty());
     }
@@ -3312,19 +3393,17 @@ mod tests {
             .await;
         let older = retained_publish("order/removed", b"second");
         let removal = retained_publish("order/removed", b"");
-        let older_ticket = RetainedWriteTicket::issue(&router.retained_writes, "order/removed");
-        let removal_ticket = RetainedWriteTicket::issue(&router.retained_writes, "order/removed");
+        let older_ticket = issue_stored(&router, &older);
+        let removal_ticket = RetainedWriteTicket::issue(
+            &router.retained_writes,
+            &removal.topic_name,
+            RetainedChange::Removed,
+        );
 
         router
-            .persist_retained(&removal, RetainedChange::Removed, Some(removal_ticket))
+            .persist_retained(&removal, Some(removal_ticket))
             .await;
-        router
-            .persist_retained(
-                &older,
-                RetainedChange::Stored(RetainedMessage::new(older.clone())),
-                Some(older_ticket),
-            )
-            .await;
+        router.persist_retained(&older, Some(older_ticket)).await;
 
         assert_eq!(
             stored_retained_payload(&storage, "order/removed").await,
