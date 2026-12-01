@@ -249,7 +249,7 @@ async fn file_backend_holds_the_directory_until_its_queued_writes_land() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_with_a_reading_subscriber_delivers_and_returns_promptly() {
+async fn control_shutdown_with_a_reading_subscriber_delivers_and_returns_promptly() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (addr, shutdown, run) = start(dir.path()).await.expect("broker");
     let (mut sub, mut sub_buf) = connect(addr, "sub", true).await;
