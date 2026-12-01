@@ -1102,6 +1102,7 @@ Every field is optional. Any field omitted from the file falls back to the defau
   "max_clients": number,
   "session_expiry_interval": duration,
   "max_packet_size": number,
+  "max_connect_packet_size": number,
   "topic_alias_maximum": number,
   "retain_available": boolean,
   "maximum_qos": 0 | 1 | 2,
@@ -1128,6 +1129,7 @@ Every field is optional. Any field omitted from the file falls back to the defau
 | `max_clients` | `number` | Maximum concurrent client connections | `10000` |
 | `session_expiry_interval` | `duration` | Optional maximum session expiry granted to clients; larger requests, and MQTT 3.1.1 persistent sessions, are capped to it. MQTT 5 clients are told the granted value in CONNACK; an MQTT 3.1.1 CONNACK carries no properties. Omitted by `generate-config` | no limit |
 | `max_packet_size` | `number` | Maximum MQTT packet size in bytes | `268435456` (256 MB) |
+| `max_connect_packet_size` | `number` | Maximum size in bytes of a packet the broker reads before it sends a successful CONNACK: the CONNECT and any AUTH packets of an enhanced authentication exchange. The smaller of this and `max_packet_size` applies. A larger packet closes the connection without a CONNACK, as one over `max_packet_size` does. Must be greater than 0 | `65536` (64 KiB) |
 | `topic_alias_maximum` | `number` | Maximum number of topic aliases | `65535` |
 | `retain_available` | `boolean` | Enable retained messages | `true` |
 | `maximum_qos` | `0\|1\|2` | Maximum QoS level supported | `2` |

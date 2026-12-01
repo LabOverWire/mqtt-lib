@@ -296,6 +296,7 @@ fn build_example_config() -> BrokerConfig {
         max_pending_connections: None,
         session_expiry_interval: BrokerConfig::default().session_expiry_interval,
         max_packet_size: 268_435_456,
+        max_connect_packet_size: 65_536,
         topic_alias_maximum: 65535,
         retain_available: true,
         maximum_qos: 2,
