@@ -163,7 +163,7 @@ impl HotReloadManager {
                                         continue;
                                     }
 
-                                    *current_config.write().await = new_config;
+                                    Self::store_parsed_config(&current_config, new_config).await;
                                     *config_hash.write().await = new_hash;
 
                                     let event = ConfigChangeEvent {
@@ -307,6 +307,11 @@ impl HotReloadManager {
         Ok(config)
     }
 
+    async fn store_parsed_config(current_config: &RwLock<BrokerConfig>, parsed: BrokerConfig) {
+        let mut config = current_config.write().await;
+        *config = parsed.with_code_only_fields_from(&config);
+    }
+
     fn calculate_config_hash(config: &BrokerConfig) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -344,7 +349,7 @@ impl HotReloadManager {
         } else {
             new_config.validate()?;
 
-            *self.current_config.write().await = new_config;
+            Self::store_parsed_config(&self.current_config, new_config).await;
             *self.config_hash.write().await = new_hash;
             Self::check_linked_files_changed(&self.current_config, &self.linked_hashes).await;
             ConfigChangeType::FullReload
@@ -660,6 +665,44 @@ mod tests {
 
         assert!(HotReloadManager::check_linked_files_changed(&current, &hashes).await);
         assert!(!HotReloadManager::check_linked_files_changed(&current, &hashes).await);
+    }
+
+    struct NoopHandler;
+
+    impl crate::broker::events::BrokerEventHandler for NoopHandler {}
+
+    #[tokio::test]
+    async fn reload_now_keeps_fields_set_in_code() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let changed = BrokerConfig::default().with_max_clients(4321);
+        tokio::fs::write(temp_file.path(), serde_json::to_string(&changed).unwrap())
+            .await
+            .unwrap();
+
+        let handler: Arc<dyn crate::broker::events::BrokerEventHandler> = Arc::new(NoopHandler);
+        let initial = BrokerConfig::default().with_event_handler(Arc::clone(&handler));
+        #[cfg(feature = "opentelemetry")]
+        let initial = initial.with_opentelemetry(crate::telemetry::TelemetryConfig::new(
+            "reload-test-service",
+        ));
+
+        let manager = HotReloadManager::new(initial, temp_file.path().to_path_buf()).unwrap();
+        assert!(manager.reload_now().await.unwrap());
+
+        let reloaded = manager.get_config().await;
+        assert_eq!(reloaded.max_clients, 4321);
+        assert!(reloaded
+            .event_handler
+            .as_ref()
+            .is_some_and(|kept| Arc::ptr_eq(kept, &handler)));
+        #[cfg(feature = "opentelemetry")]
+        assert_eq!(
+            reloaded
+                .opentelemetry_config
+                .as_ref()
+                .map(|telemetry| telemetry.service_name.as_str()),
+            Some("reload-test-service")
+        );
     }
 
     #[tokio::test]
