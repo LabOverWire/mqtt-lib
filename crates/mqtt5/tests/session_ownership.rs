@@ -864,6 +864,7 @@ async fn session_from_a_previous_run_expires_after_restart() {
         let backend = FileBackend::new(dir.path()).await.expect("file backend");
         let session = ClientSession::new("stale", true, Some(1));
         backend.store_session(session).await.expect("store");
+        backend.shutdown().await.expect("shutdown");
     }
     let broker = Broker::start(file(dir.path(), SWEEP), Duration::ZERO).await;
     sleep(Duration::from_millis(2500)).await;
@@ -1164,6 +1165,7 @@ async fn seed(dir: &Path, sessions: Vec<ClientSession>) {
     .await
     .into_iter()
     .for_each(|stored| stored.expect("store"));
+    backend.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1279,7 +1281,7 @@ async fn seed_unacked(dir: &Path, client_id: &str) {
         ))
         .await
         .expect("store inflight");
-    backend.flush_queue_writes().await;
+    backend.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1630,7 +1632,7 @@ async fn seed_legacy_session_and_queue(dir: &Path, client_id: &str) {
             None,
         ));
     }
-    backend.flush_queue_writes().await;
+    backend.shutdown().await.expect("shutdown");
     drop(backend);
     let queue_dir = dir.join("queues").join(client_id);
     let mut rewritten = 0;

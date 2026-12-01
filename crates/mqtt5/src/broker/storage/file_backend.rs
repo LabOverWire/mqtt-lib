@@ -1141,7 +1141,7 @@ mod tests {
             let taken = queue.take(2).await;
             assert_eq!(topics(&taken), ["q/a", "q/b"]);
             queue.requeue_front(vec![queued("persist", "r1"), queued("persist", "r2")]);
-            backend.flush_queue_writes().await;
+            backend.shutdown().await.unwrap();
         }
         let reopened = FileBackend::new(dir.path()).await.unwrap();
         let queue = reopened.queue_handle("persist");
@@ -1219,7 +1219,7 @@ mod tests {
                 queue.push(message(tag));
             }
             assert_eq!(queue.count(), 5);
-            backend.flush_queue_writes().await;
+            backend.shutdown().await.unwrap();
         }
         let reopened = FileBackend::with_queue_limits(dir.path(), limits)
             .await

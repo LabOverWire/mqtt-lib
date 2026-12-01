@@ -4096,6 +4096,7 @@ mod tests {
                     .expiry_interval,
                 Some(60)
             );
+            storage.shutdown().await.unwrap();
         }
         let reopened = crate::broker::storage::FileBackend::new(dir.path())
             .await
@@ -4232,7 +4233,7 @@ mod tests {
                         .unwrap();
                 }
             }
-            backend.flush_queue_writes().await;
+            backend.shutdown().await.unwrap();
         }
         for client_id in queued_clients {
             assert_eq!(
