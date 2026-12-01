@@ -120,6 +120,7 @@ async fn restarted_router_serves_last_retained_value_from_before_restart() {
         before_restart.push(memory_payload(&router, topic).await);
     }
     drop(router);
+    storage.shutdown().await.unwrap();
     drop(storage);
 
     let (restarted, restarted_storage) = open_router(dir.path()).await;
