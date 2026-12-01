@@ -18,7 +18,7 @@ Full-featured MQTT v5.0 and v3.1.1 client and broker for native platforms (Linux
 
 ```toml
 [dependencies]
-mqtt5 = "0.54"
+mqtt5 = "0.55"
 ```
 
 ### Client-only builds
@@ -27,7 +27,7 @@ The broker is enabled by default via the `broker` feature. If you only need the 
 
 ```toml
 [dependencies]
-mqtt5 = { version = "0.54", default-features = false }
+mqtt5 = { version = "0.55", default-features = false }
 ```
 
 ## Quick Start
@@ -492,7 +492,7 @@ Distributed tracing with OpenTelemetry support:
 
 ```toml
 [dependencies]
-mqtt5 = { version = "0.54", features = ["opentelemetry"] }
+mqtt5 = { version = "0.55", features = ["opentelemetry"] }
 ```
 
 - W3C trace context propagation via MQTT user properties
