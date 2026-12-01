@@ -29,7 +29,27 @@ text keeps the readability gained so far.
 3. Restructuring the text is allowed where it makes the paper better. Numbers
    and claims must stay verified.
 
-## Decisions I need from you
+## Decisions taken on 2026-12-01
+
+D1 yes (per-packet loss everywhere), D2 yes (rerun the QoS 1 tail, timeout and
+EMQX arms), D3 yes (done: commits b81b4822 and c510cb3c), D4 four weeks. The
+current due date is Dec 05, 2026; the request asks for Jan 02, 2027.
+
+## Standing authorizations (2026-12-01)
+
+Given so the work can proceed unattended until the paper is ready:
+
+- Start the 12 benchmark VMs once the harness passes its offline checks and a
+  smoke test, run the campaign, and stop them at the end.
+- Commit at each finished step on `comnet-revision` and push to origin.
+- If a headline finding reverses, rewrite the affected text and report the
+  list of what held, moved and reversed at the end.
+- The extension request was sent on 2026-12-01 as a reply to the reminder.
+
+Still yours: submitting through the editorial system, and publishing the
+updated Zenodo deposit.
+
+## Decisions as they were put
 
 | # | Question | My recommendation |
 |---|---|---|
@@ -102,6 +122,53 @@ current due date.
    writes every number the paper quotes into one file.
 6. Add the new figure scripts to `generate_all.py`.
 
+### Phase 1 results so far (2026-12-01)
+
+**Pacing.** Verified at tag v0.51.1: the benchmark tool's `--rate` option paces
+the publishers in throughput mode. The pacing build is not needed.
+
+**Harness.** `parallel/03e_single_segment.sh` with `03e_plan.py` already runs
+throughput and head-of-line cells with per-packet loss on the forwarding VM,
+randomized plans, three groups, paced rates, payload sizes and QoS 1. The
+rerun therefore adds phases to that runner instead of porting the old scripts.
+Missing in the runner today: head-of-line cells at QoS 1, topic-count and rate
+sweeps, the timeout floor, the EMQX arms, the single-connection cells of
+Experiment 4, connection latency, and the broker delivery window for I1.
+
+**Analysis scripts.** The ad hoc scripts and summaries from the session
+scratchpad are copied to `experiments/analysis/revision_adhoc/` (untracked,
+not yet cleaned). They are replaced by the single numbers command in step 5.
+
+**Campaign matrix.** Seconds per run are measured from the existing result
+folders. Hours are wall time with the three groups running in parallel.
+
+| Step | Cells | Runs | s/run | Hours |
+|---|---|---|---|---|
+| 2.1 Reference cell | 4 arms x 4 losses x QoS 0 and 1 x 15, broker statistics in every run | 480 | 85 | 3.8 |
+| 2.2 Topic and rate sweeps | 4 arms x 8 cells x 2 losses x 12 | 768 | 123 | 8.7 |
+| 2.3a Timeout floor | 2 floors x 2 losses x 15 | 60 | 85 | 0.5 |
+| 2.3b EMQX | 5 arms x 4 losses x 15, EMQX installed on all three brokers | 300 | 92 | 2.6 |
+| 2.4 Throughput loss sweep | 8 configurations x 5 losses x 15 | 600 | 105 | 5.8 |
+| 2.5 Paced checks and delivery strategies | as the existing paced and fixed-rate plans | 432 | 70 | 8.5 |
+| 2.6 Loss-method comparison | per-buffer and two per-packet placements, TCP+TLS and QUIC | 270 | 105 | 2.7 |
+| 2.7 Single-connection limits | stream limit, window, delay and topic sweeps, 10 runs | 480 | 56 | 6.2 |
+| 2.8 Connection latency | 3 transports x 5 delays x 15 | 225 | 46 | 1.0 |
+| I1 Delivery window | 3 transports x 3 windows x 3 losses x 15, with QoS 0 controls | 540 | 105 | 5.3 |
+| I2 Clean-link limits | inside 2.4, plus one profiled run per transport | 3 | 105 | 0.1 |
+| Total | | about 4,160 | | about 45 |
+
+- With smoke tests and a quarter of margin for reruns: about 60 hours, two and
+  a half days of continuous testbed time.
+- Already on the 0.51 build with per-packet loss, and kept: the payload sweep
+  (720 runs) and the QoS 1 throughput runs (450 runs).
+- Dropped from the rerun because the paper does not report them: the delay
+  sweeps of the head-of-line experiment, datagram against stream, resource
+  overhead, the build comparison, and the offload ablation. The paper's one
+  sentence on the single-connection ablation either goes or is rerun as a
+  small arm; decided when Experiment 3's text is rewritten.
+- Sweeps use 12 runs per cell (4 per group) where the old plan had 9 to 15.
+- Cost: twelve n2-standard-4 VMs for about 60 hours. Not priced yet.
+
 ## Phase 2: campaign
 
 Order chosen so that the headline results come first.
@@ -160,8 +227,20 @@ Both come from Table 4, where the numbers are correct but not explained.
 ## Phase 3: numbers and presentation
 
 1. Regenerate every figure and the numbers file from the new data.
-2. Compare each headline finding with the current paper and list what held,
-   what moved and what reversed. You review that list before any text changes.
+2. Read the new results as a whole before any number goes into the text:
+   - For each experiment, state in one or two sentences what the data shows,
+     from the figures and per-run spreads, not from the old text.
+   - Check the experiments against one another. The reference cell must agree
+     with the same cell inside the sweeps, the payload sweep, the timeout arms
+     and the EMQX arms; QoS 0 controls must agree across plans; the throughput
+     ratios must agree between the loss sweep, the paced runs and the QoS 1
+     plan. Any disagreement is investigated and explained, or reported as
+     unexplained, before it is written up.
+   - Check each mechanism the text offers (packet counts, congestion window,
+     stream limit, delivery window, timeout floor) against the new statistics.
+   - Write the list of what held, what moved and what reversed, and the story
+     the results tell together. The text is then written from that story, not
+     by replacing numbers in the old sentences.
 3. Tables and figures:
    - Table 4: loss rows only, with QoS 0, QoS 1 and their ratio per transport;
      the clean-link row shown separately and marked as capped by the broker's
@@ -207,9 +286,9 @@ Both come from Table 4, where the numbers are correct but not explained.
 
 ## Status
 
-- [ ] D1 to D4 decided
-- [ ] Phase 0: extension requested
-- [ ] Phase 1: sizing and harness
+- [x] D1 to D4 decided
+- [x] Phase 0: extension requested (sent 2026-12-01, asks for Jan 02, 2027)
+- [ ] Phase 1: sizing and harness (sizing, pacing check and script rescue done; runner phases open)
 - [ ] Phase 2: campaign
 - [ ] Investigations I1 and I2
 - [ ] Phase 3: numbers and presentation
