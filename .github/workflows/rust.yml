@@ -197,7 +197,7 @@ jobs:
         run: |
           cargo test -p mqtt5-wasm --target wasm32-unknown-unknown
           cargo test -p mqtt5-wasm --target wasm32-unknown-unknown --features broker
-          cargo test --release -p mqtt5-wasm --target wasm32-unknown-unknown --features codec --lib
+          cargo test -p mqtt5-wasm --target wasm32-unknown-unknown --features codec --lib
 
       - name: Build WASM package
         run: |
