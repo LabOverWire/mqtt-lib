@@ -50,6 +50,22 @@ fn handler_finished_normally(error: &MqttError) -> bool {
     error.is_normal_disconnect() || matches!(error, MqttError::ServerShuttingDown)
 }
 
+#[cfg(feature = "transport-websocket")]
+fn websocket_server_config(
+    config: &crate::broker::config::WebSocketConfig,
+) -> WebSocketServerConfig {
+    let server_config = WebSocketServerConfig {
+        health_path: config.health_path.clone(),
+        ..WebSocketServerConfig::new()
+            .with_path(config.path.clone())
+            .with_subprotocol(config.subprotocol.clone())
+    };
+    match &config.allowed_origins {
+        Some(origins) => server_config.with_allowed_origins(origins.clone()),
+        None => server_config,
+    }
+}
+
 fn disable_nagle(stream: &TcpStream, addr: std::net::SocketAddr) {
     if let Err(e) = stream.set_nodelay(true) {
         warn!(addr = %addr, "failed to set TCP_NODELAY on accepted socket: {e}");
@@ -685,12 +701,7 @@ impl MqttBroker {
                 return Ok((Vec::new(), None));
             }
             bind_result.warn_partial_failures("WebSocket");
-            let server_config = WebSocketServerConfig {
-                health_path: ws_config.health_path.clone(),
-                ..WebSocketServerConfig::new()
-                    .with_path(ws_config.path.clone())
-                    .with_subprotocol(ws_config.subprotocol.clone())
-            };
+            let server_config = websocket_server_config(ws_config);
             Ok((bind_result.successful, Some(server_config)))
         } else {
             Ok((Vec::new(), None))
@@ -737,12 +748,7 @@ impl MqttBroker {
                 }
                 bind_result.warn_partial_failures("WebSocket TLS");
 
-                let server_config = WebSocketServerConfig {
-                    health_path: ws_tls_config.health_path.clone(),
-                    ..WebSocketServerConfig::new()
-                        .with_path(ws_tls_config.path.clone())
-                        .with_subprotocol(ws_tls_config.subprotocol.clone())
-                };
+                let server_config = websocket_server_config(ws_tls_config);
 
                 Ok((bind_result.successful, Some(server_config), Some(acceptor)))
             } else {

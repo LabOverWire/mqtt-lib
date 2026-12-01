@@ -483,6 +483,16 @@ impl BrokerConfig {
         self
     }
 
+    #[must_use]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_code_only_fields_from(mut self, current: &Self) -> Self {
+        self.event_handler.clone_from(&current.event_handler);
+        #[cfg(feature = "opentelemetry")]
+        self.opentelemetry_config
+            .clone_from(&current.opentelemetry_config);
+        self
+    }
+
     /// Validates the configuration
     ///
     /// # Errors
