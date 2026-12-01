@@ -280,6 +280,60 @@ enum RetainedChange {
 }
 
 #[derive(Default)]
+struct RetainedWrites {
+    next_sequence: u64,
+    topics: HashMap<String, RetainedTopicWrites>,
+}
+
+struct RetainedTopicWrites {
+    pending: usize,
+    last_written: Arc<tokio::sync::Mutex<u64>>,
+}
+
+struct RetainedWriteTicket<'a> {
+    writes: &'a parking_lot::Mutex<RetainedWrites>,
+    topic: String,
+    sequence: u64,
+    last_written: Arc<tokio::sync::Mutex<u64>>,
+}
+
+impl<'a> RetainedWriteTicket<'a> {
+    fn issue(writes: &'a parking_lot::Mutex<RetainedWrites>, topic: &str) -> Self {
+        let mut state = writes.lock();
+        state.next_sequence += 1;
+        let sequence = state.next_sequence;
+        let entry = state
+            .topics
+            .entry(topic.to_owned())
+            .or_insert_with(|| RetainedTopicWrites {
+                pending: 0,
+                last_written: Arc::new(tokio::sync::Mutex::new(0)),
+            });
+        entry.pending += 1;
+        let last_written = Arc::clone(&entry.last_written);
+        Self {
+            writes,
+            topic: topic.to_owned(),
+            sequence,
+            last_written,
+        }
+    }
+}
+
+impl Drop for RetainedWriteTicket<'_> {
+    fn drop(&mut self) {
+        let mut state = self.writes.lock();
+        let settled = state.topics.get_mut(&self.topic).is_some_and(|entry| {
+            entry.pending -= 1;
+            entry.pending == 0
+        });
+        if settled {
+            state.topics.remove(&self.topic);
+        }
+    }
+}
+
+#[derive(Default)]
 struct RetainedStore {
     messages: HashMap<String, RetainedMessage>,
     broker_topics: HashSet<String>,
@@ -326,6 +380,7 @@ pub struct MessageRouter {
     exact_subscriptions: Arc<RwLock<HashMap<String, Vec<Subscription>>>>,
     wildcard_subscriptions: Arc<RwLock<HashMap<String, Vec<Subscription>>>>,
     retained_messages: RwLock<RetainedStore>,
+    retained_writes: parking_lot::Mutex<RetainedWrites>,
     clients: Arc<RwLock<HashMap<String, ClientInfo>>>,
     storage: Option<Arc<DynamicStorage>>,
     share_group_counters: Arc<RwLock<ShareGroupCounters>>,
@@ -513,6 +568,7 @@ impl MessageRouter {
             exact_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             wildcard_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             retained_messages: RwLock::new(RetainedStore::default()),
+            retained_writes: parking_lot::Mutex::new(RetainedWrites::default()),
             clients: Arc::new(RwLock::new(HashMap::new())),
             storage: None,
             share_group_counters: Arc::new(RwLock::new(HashMap::new())),
@@ -552,6 +608,7 @@ impl MessageRouter {
             exact_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             wildcard_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             retained_messages: RwLock::new(RetainedStore::default()),
+            retained_writes: parking_lot::Mutex::new(RetainedWrites::default()),
             clients: Arc::new(RwLock::new(HashMap::new())),
             storage: Some(storage),
             share_group_counters: Arc::new(RwLock::new(HashMap::new())),
@@ -1709,7 +1766,11 @@ impl MessageRouter {
             let exact = self.exact_subscriptions.read().await;
             let wildcard = self.wildcard_subscriptions.read().await;
             let retained_change = retained.and_then(|mut retained| {
-                self.apply_retained(&mut retained, publish, retained_limits_apply)
+                let change = self.apply_retained(&mut retained, publish, retained_limits_apply)?;
+                let ticket = self.storage.as_ref().map(|_| {
+                    RetainedWriteTicket::issue(&self.retained_writes, &publish.topic_name)
+                });
+                Some((change, ticket))
             });
             let clients = self.clients.read().await;
 
@@ -1733,8 +1794,8 @@ impl MessageRouter {
             (plans, retained_change)
         };
 
-        if let Some(change) = retained_change {
-            self.persist_retained(publish, change).await;
+        if let Some((change, ticket)) = retained_change {
+            self.persist_retained(publish, change, ticket).await;
         }
 
         for plan in plans {
@@ -1791,22 +1852,38 @@ impl MessageRouter {
         Some(RetainedChange::Stored(retained_msg))
     }
 
-    async fn persist_retained(&self, publish: &PublishPacket, change: RetainedChange) {
-        if let Some(ref storage) = self.storage {
-            let outcome = match change {
-                RetainedChange::Removed => {
-                    storage.remove_retained_message(&publish.topic_name).await
+    async fn persist_retained(
+        &self,
+        publish: &PublishPacket,
+        change: RetainedChange,
+        ticket: Option<RetainedWriteTicket<'_>>,
+    ) {
+        if let (Some(storage), Some(ticket)) = (&self.storage, ticket) {
+            let mut last_written = ticket.last_written.lock().await;
+            if ticket.sequence > *last_written {
+                let outcome = match change {
+                    RetainedChange::Removed => {
+                        storage.remove_retained_message(&publish.topic_name).await
+                    }
+                    RetainedChange::Stored(msg) => {
+                        storage
+                            .store_retained_message(&publish.topic_name, msg)
+                            .await
+                    }
+                };
+                *last_written = ticket.sequence;
+                if let Err(e) = outcome {
+                    error!(
+                        topic = %publish.topic_name,
+                        "Failed to update retained message in storage: {e}"
+                    );
                 }
-                RetainedChange::Stored(msg) => {
-                    storage
-                        .store_retained_message(&publish.topic_name, msg)
-                        .await
-                }
-            };
-            if let Err(e) = outcome {
-                error!(
+            } else {
+                trace!(
                     topic = %publish.topic_name,
-                    "Failed to update retained message in storage: {e}"
+                    sequence = ticket.sequence,
+                    last_written = *last_written,
+                    "Skipping retained storage write superseded by a newer change"
                 );
             }
         }
@@ -3180,6 +3257,107 @@ mod tests {
         let mut publish = PublishPacket::new(topic, payload, QoS::AtMostOnce);
         publish.retain = true;
         publish
+    }
+
+    fn memory_storage_router() -> (MessageRouter, Arc<DynamicStorage>) {
+        let storage = Arc::new(DynamicStorage::Memory(
+            crate::broker::storage::MemoryBackend::new(),
+        ));
+        (MessageRouter::with_storage(Arc::clone(&storage)), storage)
+    }
+
+    async fn stored_retained_payload(storage: &DynamicStorage, topic: &str) -> Option<Vec<u8>> {
+        storage
+            .get_retained_message(topic)
+            .await
+            .unwrap()
+            .map(|message| message.to_publish_packet().payload.to_vec())
+    }
+
+    #[tokio::test]
+    async fn test_older_retained_write_landing_last_is_skipped() {
+        let (router, storage) = memory_storage_router();
+        let older = retained_publish("order/topic", b"older");
+        let newer = retained_publish("order/topic", b"newer");
+        let older_ticket = RetainedWriteTicket::issue(&router.retained_writes, "order/topic");
+        let newer_ticket = RetainedWriteTicket::issue(&router.retained_writes, "order/topic");
+
+        router
+            .persist_retained(
+                &newer,
+                RetainedChange::Stored(RetainedMessage::new(newer.clone())),
+                Some(newer_ticket),
+            )
+            .await;
+        router
+            .persist_retained(
+                &older,
+                RetainedChange::Stored(RetainedMessage::new(older.clone())),
+                Some(older_ticket),
+            )
+            .await;
+
+        assert_eq!(
+            stored_retained_payload(&storage, "order/topic").await,
+            Some(b"newer".to_vec())
+        );
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_older_retained_store_does_not_undo_newer_removal() {
+        let (router, storage) = memory_storage_router();
+        router
+            .route_message(&retained_publish("order/removed", b"first"), None)
+            .await;
+        let older = retained_publish("order/removed", b"second");
+        let removal = retained_publish("order/removed", b"");
+        let older_ticket = RetainedWriteTicket::issue(&router.retained_writes, "order/removed");
+        let removal_ticket = RetainedWriteTicket::issue(&router.retained_writes, "order/removed");
+
+        router
+            .persist_retained(&removal, RetainedChange::Removed, Some(removal_ticket))
+            .await;
+        router
+            .persist_retained(
+                &older,
+                RetainedChange::Stored(RetainedMessage::new(older.clone())),
+                Some(older_ticket),
+            )
+            .await;
+
+        assert_eq!(
+            stored_retained_payload(&storage, "order/removed").await,
+            None
+        );
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_retained_write_bookkeeping_is_released_after_writes_settle() {
+        let router = Arc::new(memory_storage_router().0);
+        let tasks: Vec<_> = (0..4u8)
+            .map(|writer| {
+                let router = Arc::clone(&router);
+                tokio::spawn(async move {
+                    for n in 0..50u8 {
+                        let payload: &'static [u8] = if (writer + n).is_multiple_of(3) {
+                            b""
+                        } else {
+                            b"v"
+                        };
+                        let topic = format!("settle/{}", n % 5);
+                        router
+                            .route_message(&retained_publish(&topic, payload), None)
+                            .await;
+                    }
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert!(router.retained_writes.lock().topics.is_empty());
     }
 
     async fn subscribe_collecting(
