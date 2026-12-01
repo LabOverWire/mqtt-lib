@@ -510,6 +510,14 @@ impl BrokerConfig {
                         "WebSocket health_path '{health_path}' must start with '/'"
                     )));
                 }
+                if health_path
+                    .chars()
+                    .any(|c| c == '?' || c == '#' || c.is_whitespace() || c.is_control())
+                {
+                    return Err(crate::error::MqttError::Configuration(format!(
+                        "WebSocket health_path '{health_path}' must be a plain path without a query, fragment or whitespace"
+                    )));
+                }
                 if *health_path == ws.path {
                     return Err(crate::error::MqttError::Configuration(format!(
                         "WebSocket health_path '{health_path}' must differ from the WebSocket path"
@@ -784,6 +792,15 @@ mod tests {
         let config = BrokerConfig::default()
             .with_websocket_tls(WebSocketConfig::new().with_health_path("/mqtt"));
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn websocket_health_path_must_be_a_plain_path() {
+        for health_path in ["/health?x", "/health#x", "/he alth"] {
+            let config = BrokerConfig::default()
+                .with_websocket(WebSocketConfig::new().with_health_path(health_path));
+            assert!(config.validate().is_err(), "{health_path} was accepted");
+        }
     }
 
     #[test]

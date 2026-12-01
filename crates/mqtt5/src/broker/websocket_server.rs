@@ -212,15 +212,10 @@ where
 {
     let mut head = Vec::with_capacity(REQUEST_HEAD_CHUNK);
     let mut chunk = [0u8; REQUEST_HEAD_CHUNK];
-    while head.len() < MAX_REQUEST_HEAD && head_end(&head).is_none() {
-        if let Some(line_end) = head.iter().position(|&byte| byte == b'\n') {
-            let candidate = std::str::from_utf8(&head[..line_end])
-                .ok()
-                .and_then(|line| health_request_line(line.trim_end_matches('\r'), health_path));
-            if candidate.is_none() {
-                break;
-            }
-        }
+    while head.len() < MAX_REQUEST_HEAD
+        && head_end(&head).is_none()
+        && may_be_health_request(&head, health_path)
+    {
         let room = (MAX_REQUEST_HEAD - head.len()).min(REQUEST_HEAD_CHUNK);
         let read = stream.read(&mut chunk[..room]).await?;
         if read == 0 {
@@ -243,6 +238,44 @@ fn head_end(bytes: &[u8]) -> Option<usize> {
         })
 }
 
+fn may_be_health_request(head: &[u8], health_path: &str) -> bool {
+    if let Some(line_end) = head.iter().position(|&byte| byte == b'\n') {
+        return request_line(&head[..line_end])
+            .and_then(|line| health_request_line(line, health_path))
+            .is_some();
+    }
+    let partial = head.strip_suffix(b"\r").unwrap_or(head);
+    if partial.iter().any(u8::is_ascii_control) {
+        return false;
+    }
+    let Ok(partial) = std::str::from_utf8(partial) else {
+        return false;
+    };
+    let mut parts = partial.splitn(3, ' ');
+    let method = parts.next().unwrap_or_default();
+    let Some(target) = parts.next() else {
+        return "GET".starts_with(method) || "HEAD".starts_with(method);
+    };
+    if method != "GET" && method != "HEAD" {
+        return false;
+    }
+    let target_complete = parts.next().is_some();
+    if target.starts_with('/') {
+        return match target.split_once('?') {
+            Some((path, _)) => path == health_path,
+            None if target_complete => target == health_path,
+            None => health_path.starts_with(target),
+        };
+    }
+    ["http://", "https://"]
+        .iter()
+        .any(|scheme| scheme.starts_with(target) || target.starts_with(scheme))
+}
+
+fn request_line(line: &[u8]) -> Option<&str> {
+    std::str::from_utf8(line.strip_suffix(b"\r").unwrap_or(line)).ok()
+}
+
 fn health_request_line(line: &str, health_path: &str) -> Option<HealthCheckRequest> {
     let mut parts = line.split(' ');
     let request = match parts.next()? {
@@ -252,28 +285,40 @@ fn health_request_line(line: &str, health_path: &str) -> Option<HealthCheckReque
     };
     let target = parts.next()?;
     let version = parts.next()?;
-    if !version.starts_with("HTTP/1.") || parts.next().is_some() {
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") || parts.next().is_some() {
         return None;
     }
-    let origin_form = match target.split_once("://") {
-        Some((_, rest)) => rest.find('/').map_or("/", |index| &rest[index..]),
-        None => target,
+    let origin_form = if target.starts_with('/') {
+        target
+    } else {
+        let authority_and_path = target
+            .strip_prefix("http://")
+            .or_else(|| target.strip_prefix("https://"))?;
+        match authority_and_path.find(['/', '?', '#']) {
+            Some(index) if authority_and_path[index..].starts_with('/') => {
+                &authority_and_path[index..]
+            }
+            _ => "/",
+        }
     };
-    let path = origin_form.split('?').next()?;
+    let path = origin_form.split(['?', '#']).next()?;
     (path == health_path).then_some(request)
 }
 
 fn health_check_request(head: &[u8], health_path: &str) -> Option<HealthCheckRequest> {
-    let end = head_end(head)?;
-    let text = std::str::from_utf8(&head[..end]).ok()?;
-    let mut lines = text.lines();
-    let request = health_request_line(lines.next()?, health_path)?;
-    let requests_upgrade = lines.take_while(|line| !line.is_empty()).any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.trim().eq_ignore_ascii_case("upgrade")
-                && value.to_ascii_lowercase().contains("websocket")
-        })
-    });
+    let head = &head[..head_end(head)?];
+    let line_end = head.iter().position(|&byte| byte == b'\n')?;
+    let request = health_request_line(request_line(&head[..line_end])?, health_path)?;
+    let headers = String::from_utf8_lossy(&head[line_end + 1..]);
+    let requests_upgrade = headers
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.trim().eq_ignore_ascii_case("upgrade")
+                    && value.to_ascii_lowercase().contains("websocket")
+            })
+        });
     (!requests_upgrade).then_some(request)
 }
 
@@ -593,6 +638,59 @@ mod tests {
                 b"GET /health HTTP/1.1\r\nconnection: upgrade\r\nupgrade: WebSocket\r\n\r\n",
                 health
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn reading_stops_once_the_bytes_cannot_be_a_health_request() {
+        let health = "/health";
+        assert!(may_be_health_request(b"", health));
+        assert!(may_be_health_request(b"GE", health));
+        assert!(may_be_health_request(b"HEAD /hea", health));
+        assert!(may_be_health_request(b"GET /health?probe=1 HT", health));
+        assert!(may_be_health_request(b"GET http", health));
+        assert!(may_be_health_request(b"GET /health HTTP/1.1\r", health));
+        assert!(!may_be_health_request(b"\x16\x03\x01\x02", health));
+        assert!(!may_be_health_request(b"POST ", health));
+        assert!(!may_be_health_request(b"GET /mq", health));
+        assert!(!may_be_health_request(b"GET /healthz ", health));
+        assert!(!may_be_health_request(
+            b"GET /mqtt HTTP/1.1\rHost: a\r",
+            health
+        ));
+        assert!(!may_be_health_request(b"GET /mqtt HTTP/1.1\r\n", health));
+    }
+
+    #[test]
+    fn only_a_real_absolute_form_target_is_matched_by_its_path() {
+        let health = "/health";
+        assert_eq!(
+            health_check_request(b"GET /mqtt?next=http://x/health HTTP/1.1\r\n\r\n", health),
+            None
+        );
+        assert_eq!(
+            health_check_request(b"GET http://host?a=/health HTTP/1.1\r\n\r\n", health),
+            None
+        );
+        assert_eq!(
+            health_check_request(b"GET https://u:p@h:8/health?q HTTP/1.1\r\n\r\n", health),
+            Some(HealthCheckRequest::Get)
+        );
+    }
+
+    #[test]
+    fn a_non_utf8_header_does_not_block_the_answer_and_a_doubled_cr_does() {
+        let health = "/health";
+        assert_eq!(
+            health_check_request(
+                b"GET /health HTTP/1.1\r\nUser-Agent: caf\xe9\r\n\r\n",
+                health
+            ),
+            Some(HealthCheckRequest::Get)
+        );
+        assert_eq!(
+            health_check_request(b"GET /health HTTP/1.1\r\r\n\r\n", health),
             None
         );
     }
