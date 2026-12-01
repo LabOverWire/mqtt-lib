@@ -53,8 +53,19 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 const STORAGE_VERSION: &str = "2";
 const LEGACY_STORAGE_VERSION: &str = "1";
 
+struct DirectoryLock(std::fs::File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.unlock() {
+            warn!("Failed to release storage directory lock: {e}");
+        }
+    }
+}
+
 /// File-based storage backend; session writes are group-committed to one log
 pub struct FileBackend {
+    directory_lock: Option<Arc<DirectoryLock>>,
     retained_dir: PathBuf,
     queues_dir: PathBuf,
     inflight_dir: PathBuf,
@@ -62,6 +73,18 @@ pub struct FileBackend {
     queues: QueueRegistry,
     write_behind: Arc<WriteBehind>,
     queue_flush: mpsc::Sender<oneshot::Sender<()>>,
+}
+
+impl Drop for FileBackend {
+    fn drop(&mut self) {
+        if self
+            .directory_lock
+            .as_ref()
+            .is_some_and(|lock| Arc::strong_count(lock) > 1)
+        {
+            debug!("Storage directory stays locked until the queue writer finishes");
+        }
+    }
 }
 
 impl FileBackend {
@@ -82,7 +105,9 @@ impl FileBackend {
         limits: QueueLimits,
     ) -> Result<Self> {
         let base_dir = base_dir.as_ref().to_path_buf();
-        let directory_lock = Self::lock_storage_dir(&base_dir).await?;
+        let directory_lock = Self::lock_storage_dir(&base_dir)
+            .await?
+            .map(|lock| Arc::new(DirectoryLock(lock)));
         let retained_dir = base_dir.join("retained");
         let sessions_dir = base_dir.join("sessions");
         let queues_dir = base_dir.join("queues");
@@ -107,10 +132,11 @@ impl FileBackend {
             inflight_dir.clone(),
             Arc::clone(&write_behind),
             flush_rx,
-            directory_lock,
+            directory_lock.clone(),
         ));
 
         let backend = Self {
+            directory_lock,
             retained_dir,
             queues_dir,
             inflight_dir,
@@ -228,7 +254,7 @@ impl FileBackend {
         inflight_dir: PathBuf,
         write_behind: Arc<WriteBehind>,
         mut flushes: mpsc::Receiver<oneshot::Sender<()>>,
-        directory_lock: Option<std::fs::File>,
+        directory_lock: Option<Arc<DirectoryLock>>,
     ) {
         let mut settle = tokio::time::interval(INFLIGHT_SETTLE);
         settle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -249,11 +275,7 @@ impl FileBackend {
             }
         }
         Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
-        if let Some(lock) = directory_lock {
-            if let Err(e) = lock.unlock() {
-                warn!("Failed to release storage directory lock: {e}");
-            }
-        }
+        drop(directory_lock);
     }
 
     async fn write_out(queues_dir: &Path, inflight_dir: &Path, batch: WriteBatch) {
@@ -374,7 +396,11 @@ impl FileBackend {
     /// Never fails; session writes are durable before they are acknowledged.
     pub async fn shutdown(&self) -> Result<()> {
         let (done_tx, done_rx) = oneshot::channel();
-        if self.queue_flush.send(done_tx).await.is_ok() && done_rx.await.is_err() {
+        if self.queue_flush.send(done_tx).await.is_err() {
+            warn!(
+                "Queue writer is gone; queued writes not yet on disk are not flushed at shutdown"
+            );
+        } else if done_rx.await.is_err() {
             warn!("Queue writer stopped before the shutdown flush finished");
         }
         Ok(())

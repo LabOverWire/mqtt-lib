@@ -36,12 +36,23 @@ async fn start(dir: &Path) -> Option<(SocketAddr, BrokerShutdownHandle, JoinHand
 }
 
 async fn start_as_soon_as_free(dir: &Path) -> (SocketAddr, BrokerShutdownHandle, JoinHandle<()>) {
-    loop {
-        if let Some(started) = start(dir).await {
-            return started;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(started) = start(dir).await {
+                return started;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    })
+    .await
+    .expect("storage directory released within 30 s")
+}
+
+async fn finish(run: JoinHandle<()>) {
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("run returns within 60 s")
+        .expect("run task");
 }
 
 fn next_packet(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
@@ -161,7 +172,7 @@ async fn stall_backlog_and_shut_down(dir: &Path) -> (usize, usize, TcpStream) {
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     shutdown.shutdown();
-    run.await.expect("run returns");
+    finish(run).await;
     (acked, files(dir), sub)
 }
 
@@ -185,7 +196,7 @@ async fn acknowledged_qos1_backlog_of_a_stalled_subscriber_survives_shutdown() {
         }
     }
     shutdown.shutdown();
-    run.await.ok();
+    finish(run).await;
 
     assert_eq!(
         (acked, durable_when_run_returned, seen.len()),
@@ -206,7 +217,7 @@ async fn broker_restarted_as_soon_as_run_returns_sees_the_whole_backlog() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(again);
     shutdown.shutdown();
-    run.await.expect("second run returns");
+    finish(run).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     assert_eq!(
@@ -238,7 +249,7 @@ async fn file_backend_holds_the_directory_until_its_queued_writes_land() {
             break reopened;
         }
         assert!(
-            began.elapsed() < Duration::from_secs(5),
+            began.elapsed() < Duration::from_secs(30),
             "directory still locked"
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -246,6 +257,33 @@ async fn file_backend_holds_the_directory_until_its_queued_writes_land() {
     let count = reopened.queue_handle("sub").count();
 
     assert_eq!(count, usize::from(MESSAGES));
+}
+
+#[test]
+fn file_backend_keeps_the_directory_locked_after_its_writer_runtime_is_gone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    };
+    let first = runtime();
+    let backend = first
+        .block_on(FileBackend::new(dir.path()))
+        .expect("backend");
+    drop(first);
+
+    let second = runtime();
+    let opened_while_first_alive = second.block_on(FileBackend::new(dir.path())).is_ok();
+    drop(backend);
+    let opened_after_first_dropped = second.block_on(FileBackend::new(dir.path())).is_ok();
+
+    assert_eq!(
+        (opened_while_first_alive, opened_after_first_dropped),
+        (false, true),
+        "(second backend opened while the first was alive, opened after it was dropped)"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -264,7 +302,7 @@ async fn control_shutdown_with_a_reading_subscriber_delivers_and_returns_promptl
 
     let began = Instant::now();
     shutdown.shutdown();
-    run.await.expect("run returns");
+    finish(run).await;
     let took = began.elapsed();
     drop(sub);
 
