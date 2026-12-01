@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+    echo "bash 4 or newer is required for associative arrays (found ${BASH_VERSION}); on macOS put a Homebrew bash first in PATH" >&2
+    exit 1
+fi
+DRY_RUN="${DRY_RUN:-0}"
+if [ "$DRY_RUN" = "1" ]; then
+    GCP_PROJECT="${GCP_PROJECT:-dry-run}"
+    GCP_ACCOUNT="${GCP_ACCOUNT:-dry-run}"
+fi
 source "$(dirname "${BASH_SOURCE[0]}")/common_parallel.sh"
 
-: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|bcfleet|bclater|qos1|payload}"
+: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|tput|tputmethod|tputwindow|limits|connlat}"
 : "${ROUTER_IP:?Set ROUTER_IP in group${GROUP}.env}"
 : "${ROUTER_HOP_US:?Set ROUTER_HOP_US (measured router one-way delay, microseconds) in group${GROUP}.env}"
 : "${PUB_INTERNAL_IP:?Set PUB_INTERNAL_IP in group${GROUP}.env}"
@@ -15,30 +24,45 @@ fi
 
 RESULTS_DIR="${ROOT_DIR}/results-v5"
 PLAN_RUNS=""
-revision_phase() {
+param_phase() {
     case "$1" in
-        qos1|payload) return 0 ;;
+        holref|holsweep|holrto|holemqx|holpayload|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
         *) return 1 ;;
     esac
 }
+revision_phase() {
+    case "$1" in
+        qos1|payload) return 0 ;;
+        capped|paced) [ "${REVISION:-0}" = "1" ] ;;
+        *) param_phase "$1" ;;
+    esac
+}
 if revision_phase "$PHASE"; then
+    if [ "$DRY_RUN" = "1" ]; then
+        REVISION_BUILD_SHA="${REVISION_BUILD_SHA:-dry-run}"
+    fi
     : "${REVISION_BUILD_SHA:?Set REVISION_BUILD_SHA to the sha256 of the revision mqttv5 build installed on broker, pub and sub}"
     RESULTS_DIR="${RESULTS_OVERRIDE:-${ROOT_DIR}/results-revision}"
-    PLAN_RUNS="${RUNS_OVERRIDE:-5}"
+    PLAN_RUNS="${RUNS_OVERRIDE:-$(python3 "${SCRIPT_DIR}/03e_plan.py" --group "$GROUP" --phase "$PHASE" --default-runs)}"
 fi
-if [ "$PHASE" = "qos1" ]; then
-    EXPERIMENT="03i_qos1_g${GROUP}"
-elif [ "$PHASE" = "payload" ]; then
-    EXPERIMENT="03j_payload_g${GROUP}"
-elif [ "$PHASE" = "capped" ]; then
-    EXPERIMENT="03f_capped_g${GROUP}"
-elif [ "$PHASE" = "paced" ]; then
-    EXPERIMENT="03g_paced_g${GROUP}"
-elif [ "$PHASE" = "bcfleet" ] || [ "$PHASE" = "bclater" ]; then
-    EXPERIMENT="03h_buildcheck_g${GROUP}"
-else
-    EXPERIMENT="03e_single_segment_g${GROUP}"
-fi
+case "$PHASE" in
+    qos1) EXPERIMENT="03i_qos1_g${GROUP}" ;;
+    payload) EXPERIMENT="03j_payload_g${GROUP}" ;;
+    capped) EXPERIMENT="03f_capped_g${GROUP}" ;;
+    paced) EXPERIMENT="03g_paced_g${GROUP}" ;;
+    bcfleet|bclater) EXPERIMENT="03h_buildcheck_g${GROUP}" ;;
+    holref) EXPERIMENT="02j_holref_g${GROUP}" ;;
+    holsweep) EXPERIMENT="02k_holsweep_g${GROUP}" ;;
+    holrto) EXPERIMENT="02l_holrto_g${GROUP}" ;;
+    holemqx) EXPERIMENT="02m_holemqx_g${GROUP}" ;;
+    holpayload) EXPERIMENT="02n_holpayload_g${GROUP}" ;;
+    tput) EXPERIMENT="03k_tput_g${GROUP}" ;;
+    tputmethod) EXPERIMENT="03l_tputmethod_g${GROUP}" ;;
+    tputwindow) EXPERIMENT="03m_tputwindow_g${GROUP}" ;;
+    limits) EXPERIMENT="04c_limits_g${GROUP}" ;;
+    connlat) EXPERIMENT="01b_connlat_g${GROUP}" ;;
+    *) EXPERIMENT="03e_single_segment_g${GROUP}" ;;
+esac
 if revision_phase "$PHASE"; then
     python3 -I "${SCRIPT_DIR}/results_guard.py" "$RESULTS_DIR" "${ROOT_DIR}/results-v5"
 fi
@@ -46,7 +70,15 @@ OUTPUT_DIR="${RESULTS_DIR}/${EXPERIMENT}"
 PLAN="${OUTPUT_DIR}/plan_${PHASE}${BLOCK:+_b${BLOCK}}${PLAN_RUNS:+_n${PLAN_RUNS}}.csv"
 MANIFEST="${OUTPUT_DIR}/manifest.csv"
 REMOTE_DIR="$REMOTE_EXPERIMENTS_DIR"
-mkdir -p "$OUTPUT_DIR"
+CONFIG_DIR="$OUTPUT_DIR"
+if [ "$DRY_RUN" = "1" ]; then
+    CONFIG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/03e_dry_${PHASE}_g${GROUP}.XXXXXX")
+    if [ ! -f "$PLAN" ]; then
+        PLAN="${CONFIG_DIR}/$(basename "$PLAN")"
+    fi
+else
+    mkdir -p "$OUTPUT_DIR"
+fi
 
 if [ "$PHASE" = "calib-direct" ]; then
     EXPECTED_PATH="off"
@@ -57,10 +89,16 @@ else
 fi
 
 CA="--ca-cert /opt/mqtt-certs/ca.pem"
-BROKER_BASE="--tls-cert /opt/mqtt-certs/server.pem --tls-key /opt/mqtt-certs/server.key --quic-host 0.0.0.0:14567"
+BROKER_FIXED="--allow-anonymous --host 0.0.0.0:1883 --storage-backend memory --max-clients 50000"
+BROKER_TLS="--tls-cert /opt/mqtt-certs/server.pem --tls-key /opt/mqtt-certs/server.key"
+BROKER_BASE="${BROKER_TLS} --quic-host 0.0.0.0:14567"
 TPUT_ARGS="--mode throughput --duration 60 --warmup 5 --payload-size 256 --qos 0 --publishers 16 --subscribers 8 --inflight 64"
+TPUT1C_ARGS="--mode throughput --duration 60 --warmup 5 --payload-size 256 --publishers 1 --topics 8 --subscribers 1 --inflight 64"
+CONN_ARGS="--mode connections --concurrency 1 --duration 30"
 PAYLOAD_BYTES_PER_SEC=$((500 * 256))
-HOL_ARGS="--mode hol-blocking --topics 8 --duration 60 --warmup 5 --payload-size 256 --rate 500 --trace-dir /tmp/hol-traces"
+HOL_TOPICS=8
+HOL_ARGS="--mode hol-blocking --topics ${HOL_TOPICS} --duration 60 --warmup 5 --payload-size 256 --rate 500 --trace-dir /tmp/hol-traces"
+HOL_QOS1_INFLIGHT=32
 QUIC_URL="--url quic://${BROKER_IP}:14567 ${CA}"
 
 declare -A CLIENT_ARGS=(
@@ -75,6 +113,14 @@ declare -A CLIENT_ARGS=(
     [tcp-q1]="--url mqtt://${BROKER_IP}:1883"
     [tls-q1]="--url mqtts://${BROKER_IP}:8883 ${CA}"
     [quic-main-q1]="${QUIC_URL} --quic-stream-strategy control-only"
+    [emqx-control]="${QUIC_URL} --quic-stream-strategy control-only"
+    [emqx-substreams]="${QUIC_URL} --quic-stream-strategy control-only --hol-subscription-streams"
+    [emqx-substreams-wildcard]="${QUIC_URL} --quic-stream-strategy control-only --hol-subscription-streams --hol-wildcard"
+    [mqtt5-control]="${QUIC_URL} --quic-stream-strategy control-only"
+    [mqtt5-pertopic]="${QUIC_URL} --quic-stream-strategy control-only"
+    [conn-tcp]="--url mqtt://${BROKER_IP}:1883 ${CA}"
+    [conn-tls]="--url mqtts://${BROKER_IP}:8883 ${CA}"
+    [conn-quic]="${QUIC_URL}"
 )
 declare -A BROKER_EXTRA=(
     [tcp]=""
@@ -88,8 +134,24 @@ declare -A BROKER_EXTRA=(
     [tcp-q1]=""
     [tls-q1]=""
     [quic-main-q1]=""
+    [emqx-control]=""
+    [emqx-substreams]=""
+    [emqx-substreams-wildcard]=""
+    [mqtt5-control]="--quic-delivery-strategy control-only"
+    [mqtt5-pertopic]="--quic-delivery-strategy per-topic"
+    [conn-tcp]=""
+    [conn-tls]=""
+    [conn-quic]=""
 )
-declare -A BASE_DELAY_US=([tput]=10000 [hol]=25000)
+declare -A BROKER_LISTENERS=(
+    [conn-tcp]=""
+    [conn-tls]="$BROKER_TLS"
+)
+declare -A BASE_DELAY_US=([tput]=10000 [hol]=25000 [tput1c]=25000 [conn]=0)
+declare -A PARAM=()
+declare -A DRY_CELLS=()
+DRY_ROWS=0
+DRY_SECONDS=0
 RERUN_SHA="7c65659d5e768d8a38f251bfbdb96c0ee9bdcaa79e2fd5eda36ac4f644377a07"
 FOLLOWUP_SHA="f7f2afe469b3328b0b4929dfc14031c47d889b655c9c04f9956bc86912f734d7"
 rated_phase() {
@@ -105,7 +167,9 @@ elif [ "$PHASE" = "bcfleet" ] || ! rated_phase "$PHASE"; then
 else
     EXPECTED_SHA="$FOLLOWUP_SHA"
 fi
-if rated_phase "$PHASE"; then
+if param_phase "$PHASE"; then
+    MANIFEST_HEADER="label,order,phase,mode,config,loss,run,workload,router_probe,broker_probe,rate,payload,params,delay_us,router_hop_us,router_guard,path_state,ilb_health,ilb_health_after,started,finished,binary_sha,broker_kind,quic_stats,tcp_info,broker_config_sha,broker_flags,bench_args"
+elif rated_phase "$PHASE"; then
     MANIFEST_HEADER="label,order,phase,mode,config,loss,run,workload,router_probe,broker_probe,rate,delay_us,router_hop_us,router_guard,path_state,ilb_health,ilb_health_after,started,finished,binary_sha,broker_flags,bench_args"
 else
     MANIFEST_HEADER="label,order,phase,mode,config,loss,run,workload,router_probe,broker_probe,delay_us,router_hop_us,router_guard,path_state,ilb_health,ilb_health_after,started,finished,broker_flags,bench_args"
@@ -173,6 +237,126 @@ binary_check() {
     done
 }
 
+parse_params() {
+    PARAM=()
+    local pair pairs
+    IFS=';' read -ra pairs <<< "$1"
+    for pair in "${pairs[@]}"; do
+        case "${pair%%=*}" in
+            qos|topics|holrate|rto|streams|window|delay|inflight)
+                PARAM[${pair%%=*}]="${pair#*=}"
+                ;;
+            *)
+                echo "unknown plan parameter '${pair}'" >&2
+                return 1
+                ;;
+        esac
+    done
+}
+
+emqx_ctl() {
+    ssh_broker "sudo runuser -u emqx -- env HOME=/var/lib/emqx /usr/bin/emqx ctl $*"
+}
+
+stop_emqx() {
+    ssh_broker "sudo systemctl stop emqx" 2>/dev/null || true
+}
+
+start_emqx() {
+    local attempt waited
+    for attempt in 1 2 3; do
+        echo "starting emqx on ${BROKER_IP} (group ${GROUP}) [attempt ${attempt}]..."
+        ssh_broker "sudo systemctl start emqx" || true
+        for waited in $(seq 1 60); do
+            if emqx_ctl status 2>/dev/null | grep -q "is started" \
+                && emqx_ctl listeners 2>/dev/null | grep -A5 '^quic:default' | grep -q 'running *: true'; then
+                BROKER_PID=$(ssh_broker "pgrep -o -u emqx beam.smp") || BROKER_PID=""
+                echo "emqx ready after ${waited}s, beam pid: ${BROKER_PID}"
+                return 0
+            fi
+            sleep 1
+        done
+        echo "WARN: emqx not ready after attempt ${attempt}" >&2
+        stop_emqx
+    done
+    echo "ERROR: emqx failed to start on ${BROKER_IP}" >&2
+    return 1
+}
+
+emqx_installed() {
+    ssh_broker "dpkg-query -W -f='\${Package} \${Version}' emqx-enterprise"
+}
+
+bench_has_subscription_streams() {
+    ssh_pub "mqttv5 bench --help" | grep -- '--hol-subscription-streams'
+}
+
+check_stream_mapping() {
+    local config="$1" trace="$2" pairs streams
+    [ -s "$trace" ] || return 0
+    pairs=$(awk -F, 'NR > 1 { print $1 "," $6 }' "$trace" | sort -u | wc -l | tr -d ' ')
+    streams=$(awk -F, 'NR > 1 && $6 != 0 { print $6 }' "$trace" | sort -u | wc -l | tr -d ' ')
+    case "$config" in
+        emqx-control|mqtt5-control)
+            if [ "$streams" != "0" ] || [ "$pairs" != "$HOL_TOPICS" ]; then
+                echo "WARN: ${trace}: expected all topics on the control stream, found ${streams} data streams" >&2
+            fi
+            ;;
+        emqx-substreams|mqtt5-pertopic)
+            if [ "$streams" != "$HOL_TOPICS" ] || [ "$pairs" != "$HOL_TOPICS" ]; then
+                echo "WARN: ${trace}: expected one data stream per topic, found ${streams} streams over ${pairs} topic/stream pairs" >&2
+            fi
+            ;;
+        emqx-substreams-wildcard)
+            if [ "$streams" != "1" ] || [ "$pairs" != "$HOL_TOPICS" ]; then
+                echo "WARN: ${trace}: expected every topic on one wildcard data stream, found ${streams} streams over ${pairs} topic/stream pairs" >&2
+            fi
+            ;;
+    esac
+}
+
+RTO_ACTIVE=0
+
+rto_apply() {
+    RTO_ACTIVE=1
+    ssh_broker "sudo bash ${REMOTE_DIR}/netem/rto_min.sh apply ${PUB_INTERNAL_IP} $1"
+}
+
+rto_restore() {
+    ssh_broker "sudo bash ${REMOTE_DIR}/netem/rto_min.sh restore ${PUB_INTERNAL_IP}"
+    RTO_ACTIVE=0
+}
+
+SAMPLER_PID=""
+
+start_sampler() {
+    SAMPLER_PID=$(ssh_broker "nohup bash ${REMOTE_DIR}/monitor/tcp_info_sampler.sh 1883 0.1 \
+        > /tmp/tcp_info.csv 2>/tmp/tcp_info.err & echo \$!") || SAMPLER_PID=""
+}
+
+stop_sampler() {
+    local label="$1"
+    if [ -n "$SAMPLER_PID" ]; then
+        ssh_broker "kill ${SAMPLER_PID}" 2>/dev/null || true
+        if [ -n "$label" ]; then
+            scp_broker /tmp/tcp_info.csv "${OUTPUT_DIR}/${label}_tcp_info.csv" 2>/dev/null || true
+            warn_if_empty "${OUTPUT_DIR}/${label}_tcp_info.csv"
+        fi
+    fi
+    SAMPLER_PID=""
+}
+
+collect_quic_stats() {
+    local label="$1" index=0 remote
+    for remote in $(ssh_broker "ls /tmp/quic-stats/*.csv 2>/dev/null" || true); do
+        index=$((index + 1))
+        scp_broker "$remote" "${OUTPUT_DIR}/${label}_broker_quic_${index}.csv" || true
+    done
+    if [ "$index" = "0" ]; then
+        echo "WARN: no broker QUIC stats for ${label}" >&2
+    fi
+}
+
 manifest_check() {
     if [ -f "$MANIFEST" ] && [ "$(head -1 "$MANIFEST")" != "$MANIFEST_HEADER" ]; then
         echo "manifest header mismatch in ${MANIFEST}" >&2
@@ -194,6 +378,14 @@ preflight() {
     preflight_step "$report" "router" ssh_router "uname -r; sha256sum ${REMOTE_DIR}/netem/* ${REMOTE_DIR}/monitor/*; ethtool -k ens4; command -v bpftrace; cat /sys/class/net/ens4/device/features"
     preflight_step "$report" "router setup" ssh_router "sudo bash ${REMOTE_DIR}/netem/router_setup.sh ${BROKER_IP} ${PUB_INTERNAL_IP} ${SUB_INTERNAL_IP} ${ROUTER_GUARD}"
     preflight_step "$report" "impairment reset" reset_impairment
+    if [ "$PHASE" = "holrto" ]; then
+        preflight_step "$report" "rto_min restore" rto_restore
+    fi
+    if [ "$PHASE" = "holemqx" ]; then
+        preflight_step "$report" "emqx installed" emqx_installed
+        preflight_step "$report" "bench subscription streams" bench_has_subscription_streams
+        preflight_step "$report" "emqx stopped" stop_emqx
+    fi
     preflight_step "$report" "ilb health" ilb_healthy
     path=$(router_path_state)
     echo "=== router path: ${path} (expected ${EXPECTED_PATH}) ===" >> "$report"
@@ -301,8 +493,15 @@ cleanup() {
     trap - EXIT INT TERM
     stop_run_probes ""
     stop_side_monitors ""
+    stop_sampler ""
     stop_stale_monitors
     stop_broker || true
+    if [ "$PHASE" = "holemqx" ]; then
+        stop_emqx
+    fi
+    if [ "$RTO_ACTIVE" = "1" ]; then
+        rto_restore >/dev/null 2>&1 || true
+    fi
     ssh_broker "sudo bash ${REMOTE_DIR}/netem/clear.sh" >/dev/null 2>&1 || true
     ssh_router "sudo bash ${REMOTE_DIR}/netem/router_loss.sh 0" >/dev/null 2>&1 || true
 }
@@ -325,7 +524,8 @@ json_complete() {
 import json
 import sys
 results = json.load(open(sys.argv[1])).get("results", {})
-sys.exit(0 if (results.get("throughput_avg") or results.get("measured_rate") or 0) > 0 else 1)
+rate = results.get("throughput_avg") or results.get("measured_rate") or results.get("connections_per_sec") or 0
+sys.exit(0 if rate > 0 else 1)
 PY
 }
 
@@ -334,27 +534,70 @@ run_recorded() {
 }
 
 run_line() {
-    local order="$1" phase="$2" mode="$3" config="$4" loss="$5" run="$6" workload="$7" router_probe="$8" broker_probe="$9" rate="${10:-0}" payload="${11:-}"
+    local order="$1" phase="$2" mode="$3" config="$4" loss="$5" run="$6" workload="$7" router_probe="$8" broker_probe="$9" rate="${10:-0}" payload="${11:-}" params="${12:-}"
+    parse_params "$params"
     local label="${phase}_${mode}_${config}_loss${loss}pct_run${run}"
+    if param_phase "$phase"; then
+        local tag="${params//=/}"
+        label="${phase}_${mode}_${config}${tag:+_${tag//;/_}}_loss${loss}pct_run${run}"
+    fi
     if [ -n "$payload" ]; then
         label="${phase}_${mode}_${config}_p${payload}_loss${loss}pct_run${run}"
     fi
     if rated_phase "$phase"; then
         label="${phase}_${mode}_${config}_r${rate}_loss${loss}pct_run${run}"
     fi
+    local recorded=0
     if run_recorded "$label"; then
+        recorded=1
+    fi
+    if [ "$recorded" = "1" ] && [ "$DRY_RUN" != "1" ]; then
         echo "  skip (complete): ${label}"
         return 0
     fi
     local delay_us=$((BASE_DELAY_US[$workload] - HOP_US))
-    local broker_flags="${BROKER_BASE} ${BROKER_EXTRA[$config]}"
+    if [ -n "${PARAM[delay]:-}" ]; then
+        delay_us=$((PARAM[delay] * 1000 - HOP_US))
+    fi
+    if [ "$delay_us" -lt 0 ]; then
+        delay_us=0
+    fi
+    local broker_flags="${BROKER_LISTENERS[$config]-$BROKER_BASE} ${BROKER_EXTRA[$config]}"
+    local client_args="${CLIENT_ARGS[$config]}"
+    if [ -n "${PARAM[streams]:-}" ]; then
+        broker_flags="${broker_flags} --quic-max-streams ${PARAM[streams]}"
+        client_args="${client_args} --quic-max-streams ${PARAM[streams]}"
+    fi
+    if [ -n "${PARAM[window]:-}" ]; then
+        broker_flags="${broker_flags} --quic-stream-window ${PARAM[window]}"
+    fi
     local bench_args
-    if [ "$workload" = "hol" ]; then
-        bench_args="${CLIENT_ARGS[$config]} ${HOL_ARGS}"
-    elif [[ "$config" == *-q1 ]]; then
-        bench_args="${CLIENT_ARGS[$config]} ${TPUT_ARGS/--qos 0/--qos 1}"
-    else
-        bench_args="${CLIENT_ARGS[$config]} ${TPUT_ARGS}"
+    case "$workload" in
+        hol) bench_args="${client_args} ${HOL_ARGS}" ;;
+        tput1c) bench_args="${client_args} ${TPUT1C_ARGS}" ;;
+        conn) bench_args="${client_args} ${CONN_ARGS}" ;;
+        *)
+            if [[ "$config" == *-q1 ]]; then
+                bench_args="${client_args} ${TPUT_ARGS/--qos 0/--qos 1}"
+            else
+                bench_args="${client_args} ${TPUT_ARGS}"
+            fi
+            ;;
+    esac
+    if [ -n "${PARAM[topics]:-}" ]; then
+        bench_args="${bench_args/--topics ${HOL_TOPICS}/--topics ${PARAM[topics]}}"
+    fi
+    if [ -n "${PARAM[holrate]:-}" ]; then
+        bench_args="${bench_args/--rate 500/--rate ${PARAM[holrate]}}"
+    fi
+    if [ -n "${PARAM[qos]:-}" ]; then
+        if [ "$workload" != "hol" ]; then
+            bench_args="${bench_args/--qos 0/--qos ${PARAM[qos]}}"
+        elif [ "${PARAM[qos]}" = "0" ]; then
+            bench_args="${bench_args} --qos 0"
+        else
+            bench_args="${bench_args} --qos ${PARAM[qos]} --inflight ${HOL_QOS1_INFLIGHT}"
+        fi
     fi
     if [ "$rate" -gt 0 ]; then
         bench_args="${bench_args} --rate ${rate}"
@@ -363,10 +606,44 @@ run_line() {
         bench_args="${bench_args/--payload-size 256/--payload-size ${payload}}"
         bench_args="${bench_args/--rate 500/--rate $((PAYLOAD_BYTES_PER_SEC / payload))}"
     fi
+    local broker_kind="mqtt5" quic_stats=0 tcp_info=0 rto="${PARAM[rto]:-default}"
+    if [[ "$config" == emqx-* ]]; then
+        broker_kind="emqx"
+        broker_flags="emqx"
+    fi
+    if [[ "$config" == quic-* ]] && { [ "$phase" = "holref" ] || [ "$phase" = "limits" ]; }; then
+        quic_stats=1
+    fi
+    if [ "$phase" = "holrto" ]; then
+        tcp_info=1
+    fi
+    local broker_config="" broker_config_sha=""
+    if [ -n "${PARAM[inflight]:-}" ]; then
+        local config_flags
+        read -ra config_flags <<< "${BROKER_FIXED} ${broker_flags}"
+        broker_config="broker_${config}_inflight${PARAM[inflight]}.json"
+        broker_config_sha=$(python3 "${SCRIPT_DIR}/broker_config.py" --max-outbound-inflight "${PARAM[inflight]}" \
+            --out "${CONFIG_DIR}/${broker_config}" "${config_flags[@]}")
+        broker_flags="--config /tmp/${broker_config}"
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "DRY #${order} label=${label} recorded=${recorded} mode=${mode} loss=${loss} delay_us=${delay_us} broker_kind=${broker_kind} rto_min=${rto} quic_stats=${quic_stats} tcp_info=${tcp_info} broker=[${broker_flags}]${broker_config:+ broker_config=${CONFIG_DIR}/${broker_config} sha256=${broker_config_sha}} bench=[${bench_args}]"
+        DRY_CELLS[${label%_run*}]=1
+        DRY_ROWS=$((DRY_ROWS + 1))
+        if [ "$workload" = "conn" ]; then
+            DRY_SECONDS=$((DRY_SECONDS + 30 + 15))
+        else
+            DRY_SECONDS=$((DRY_SECONDS + 60 + 5 + 25))
+        fi
+        return 0
+    fi
     echo "[${EXPERIMENT}] #${order} ${label} delay=${delay_us}us"
 
     rm -f "${OUTPUT_DIR}/${label}.json" "${OUTPUT_DIR}/${label}_pub.json"
     stop_broker
+    if [ "$phase" = "holemqx" ]; then
+        stop_emqx
+    fi
     reset_impairment
     local path health health_after
     path=$(router_path_state)
@@ -376,9 +653,25 @@ run_line() {
         SKIPPED=$((SKIPPED + 1))
         return 0
     fi
+    if [ "$rto" != "default" ]; then
+        rto_apply "$rto"
+    fi
     set_impairment "$mode" "$loss" "$delay_us"
-    if ! start_broker "$broker_flags"; then
+    if [ -n "$broker_config" ]; then
+        ssh_broker "cat > /tmp/${broker_config}" < "${CONFIG_DIR}/${broker_config}"
+    fi
+    COLLECT_QUIC_STATS="$quic_stats"
+    local broker_started=1
+    if [ "$broker_kind" = "emqx" ]; then
+        start_emqx || broker_started=0
+    else
+        start_broker "$broker_flags" || broker_started=0
+    fi
+    if [ "$broker_started" = "0" ]; then
         echo "WARN: broker start failed, skipping ${label}" >&2
+        if [ "$RTO_ACTIVE" = "1" ]; then
+            rto_restore
+        fi
         SKIPPED=$((SKIPPED + 1))
         return 0
     fi
@@ -400,18 +693,31 @@ run_line() {
     fi
     start_monitors
     start_side_monitors
-
-    if [ "$workload" = "hol" ]; then
-        run_hol "$label" "$bench_args"
-    else
-        run_bench_split "$EXPERIMENT" "$label" "$bench_args"
+    if [ "$tcp_info" = "1" ]; then
+        start_sampler
     fi
 
+    case "$workload" in
+        hol) run_hol "$label" "$bench_args" ;;
+        conn) run_bench_pub_only "$EXPERIMENT" "$label" "$bench_args" ;;
+        *) run_bench_split "$EXPERIMENT" "$label" "$bench_args" ;;
+    esac
+
+    stop_sampler "$label"
     stop_side_monitors "$label"
     stop_monitors "$OUTPUT_DIR" "$label"
     stop_run_probes "$label"
+    if [ "$quic_stats" = "1" ]; then
+        collect_quic_stats "$label"
+    fi
     snapshot "$label" after
     health_after=$(ilb_health)
+    if [ "$RTO_ACTIVE" = "1" ]; then
+        rto_restore
+    fi
+    if [ "$phase" = "holemqx" ]; then
+        check_stream_mapping "$config" "${OUTPUT_DIR}/${label}_messages.csv"
+    fi
 
     if ! json_complete "$label"; then
         echo "WARN: no usable result for ${label}; not recorded, will retry on resume" >&2
@@ -420,7 +726,9 @@ run_line() {
         return 0
     fi
     [ -f "$MANIFEST" ] || echo "$MANIFEST_HEADER" > "$MANIFEST"
-    if rated_phase "$phase"; then
+    if param_phase "$phase"; then
+        echo "${label},${order},${phase},${mode},${config},${loss},${run},${workload},${router_probe},${broker_probe},${rate},${payload},${params},${delay_us},${HOP_US},${ROUTER_GUARD},${path},\"${health}\",\"${health_after}\",${started},$(date +%s),${EXPECTED_SHA},${broker_kind},${quic_stats},${tcp_info},${broker_config_sha},\"${broker_flags}\",\"${bench_args}\"" >> "$MANIFEST"
+    elif rated_phase "$phase"; then
         echo "${label},${order},${phase},${mode},${config},${loss},${run},${workload},${router_probe},${broker_probe},${rate},${delay_us},${HOP_US},${ROUTER_GUARD},${path},\"${health}\",\"${health_after}\",${started},$(date +%s),${EXPECTED_SHA},\"${broker_flags}\",\"${bench_args}\"" >> "$MANIFEST"
     else
         echo "${label},${order},${phase},${mode},${config},${loss},${run},${workload},${router_probe},${broker_probe},${delay_us},${HOP_US},${ROUTER_GUARD},${path},\"${health}\",\"${health_after}\",${started},$(date +%s),\"${broker_flags}\",\"${bench_args}\"" >> "$MANIFEST"
@@ -428,12 +736,14 @@ run_line() {
     sleep 5
 }
 
-trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
+if [ "$DRY_RUN" != "1" ]; then
+    trap cleanup EXIT
+    trap 'cleanup; exit 130' INT
+    trap 'cleanup; exit 143' TERM
+fi
 
-case "$PHASE" in
-    main|crosscheck|hol)
+case "${PHASE}:${DRY_RUN}" in
+    main:0|crosscheck:0|hol:0)
         if ! python3 "${ROOT_DIR}/analysis/single_segment_accept.py" "$OUTPUT_DIR"; then
             if [ -z "${ACCEPT_OVERRIDE:-}" ]; then
                 echo "pilot acceptance has not passed for ${EXPERIMENT}; refusing PHASE=${PHASE} (set ACCEPT_OVERRIDE=<reason> to proceed)" >&2
@@ -445,14 +755,23 @@ case "$PHASE" in
 esac
 
 python3 "${SCRIPT_DIR}/03e_plan.py" --group "$GROUP" --phase "$PHASE" ${BLOCK:+--block "$BLOCK"} ${PLAN_RUNS:+--runs "$PLAN_RUNS"} --out "$PLAN"
-deploy_scripts
-preflight
+if [ "$DRY_RUN" = "1" ]; then
+    echo "DRY RUN phase=${PHASE} group=${GROUP} experiment=${EXPERIMENT} results=${OUTPUT_DIR} plan=${PLAN} binary_sha=${EXPECTED_SHA}"
+else
+    deploy_scripts
+    preflight
+fi
 
-while IFS=, read -r order phase mode config loss run workload router_probe broker_probe rate payload; do
+while IFS=, read -r order phase mode config loss run workload router_probe broker_probe rate payload params; do
     [ "$order" = "order" ] && continue
-    run_line "$order" "$phase" "$mode" "$config" "$loss" "$run" "$workload" "$router_probe" "$broker_probe" "${rate%$'\r'}" "${payload%$'\r'}" < /dev/null
+    run_line "$order" "$phase" "$mode" "$config" "$loss" "$run" "$workload" "$router_probe" "$broker_probe" "${rate%$'\r'}" "${payload%$'\r'}" "${params%$'\r'}" < /dev/null
 done < "$PLAN"
 
+if [ "$DRY_RUN" = "1" ]; then
+    echo "DRY SUMMARY phase=${PHASE} group=${GROUP} rows=${DRY_ROWS} cells=${#DRY_CELLS[@]} estimated_seconds=${DRY_SECONDS} estimated_hours=$(awk -v s="$DRY_SECONDS" 'BEGIN { printf "%.1f", s / 3600 }')"
+    echo "DRY RUN complete: nothing was executed; generated files are in ${CONFIG_DIR}"
+    exit 0
+fi
 if [ "$SKIPPED" -gt 0 ]; then
     echo "experiment ${EXPERIMENT} phase ${PHASE} INCOMPLETE: ${SKIPPED} runs skipped or unusable; rerun to retry them" >&2
     exit 2
