@@ -77,6 +77,12 @@ pub struct BridgeConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fallback_tcp: bool,
 
+    /// Allow the password to be sent over a plain TCP fallback (`fallback_tcp`, or `tcp` in
+    /// `fallback_protocols`) when the primary protocol is encrypted. Without it such a bridge
+    /// is refused by `validate` and never attempts the plain TCP fallback
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_fallback_credentials_without_tls: bool,
+
     /// ALPN protocols (e.g., `["x-amzn-mqtt-ca"]` for AWS `IoT`)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alpn_protocols: Option<Vec<String>>,
@@ -326,6 +332,7 @@ impl BridgeConfig {
             quic_max_streams: None,
             fallback_protocols: Vec::new(),
             fallback_tcp: false,
+            allow_fallback_credentials_without_tls: false,
             alpn_protocols: None,
             try_private: true,
             clean_start: false,
@@ -374,13 +381,29 @@ impl BridgeConfig {
         self
     }
 
+    /// Whether the password would be sent unencrypted: the primary protocol is encrypted, a
+    /// fallback reaches plain TCP, `use_tls` does not turn that fallback into TLS, a password is
+    /// set and `allow_fallback_credentials_without_tls` is not.
+    #[must_use]
+    fn password_reaches_plain_fallback(&self) -> bool {
+        let falls_back_to_plain_tcp =
+            self.fallback_tcp || self.fallback_protocols.contains(&BridgeProtocol::Tcp);
+        !self.use_tls
+            && self.protocol != BridgeProtocol::Tcp
+            && falls_back_to_plain_tcp
+            && self.password.is_some()
+            && !self.allow_fallback_credentials_without_tls
+    }
+
     /// Validates the configuration.
     ///
     /// # Errors
     /// Returns an error for an empty name, client ID or topic list, an empty topic pattern,
     /// `clean_start` set, a protocol version other than MQTT 5.0, a negative or non-finite
-    /// `backoff_multiplier`, a zero `outbound_queue_capacity`, or a zero
-    /// `primary_health_check_interval` with failback enabled and backup brokers configured.
+    /// `backoff_multiplier`, a zero `outbound_queue_capacity`, a zero
+    /// `primary_health_check_interval` with failback enabled and backup brokers configured,
+    /// or a password that a plain TCP fallback from an encrypted protocol would send
+    /// unencrypted without `allow_fallback_credentials_without_tls`.
     pub fn validate(&self) -> crate::Result<()> {
         use crate::error::MqttError;
 
@@ -432,6 +455,13 @@ impl BridgeConfig {
                 "primary_health_check_interval must be greater than zero when failback to the primary is enabled with backup brokers"
                     .into(),
             ));
+        }
+
+        if self.password_reaches_plain_fallback() {
+            return Err(MqttError::Configuration(format!(
+                "Bridge '{}' falls back from {:?} to plain TCP and would send its password unencrypted: remove the TCP fallback or the password, set use_tls, or set allow_fallback_credentials_without_tls to true",
+                self.name, self.protocol
+            )));
         }
 
         for topic in &self.topics {
