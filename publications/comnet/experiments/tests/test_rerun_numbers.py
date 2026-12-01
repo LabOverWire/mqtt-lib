@@ -1,0 +1,451 @@
+import csv
+import importlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+EXPERIMENTS = Path(__file__).resolve().parent.parent
+ANALYSIS = EXPERIMENTS / "analysis"
+SMOKE = EXPERIMENTS / "results-revision" / "smoke-rerun"
+sys.path.insert(0, str(ANALYSIS))
+
+rerun_numbers = importlib.import_module("rerun_numbers")
+rerun_consistency = importlib.import_module("rerun_consistency")
+
+PARAM_HEADER = [
+    "label",
+    "phase",
+    "mode",
+    "config",
+    "loss",
+    "run",
+    "workload",
+    "rate",
+    "payload",
+    "params",
+]
+OLD_HEADER = ["label", "phase", "mode", "config", "loss", "run", "workload"]
+TOPICS = 2
+RATE = 4
+WARMUP_S = 5
+LATENCY_US = 26_000
+T0 = 1_800_000_000_000_000_000
+
+
+def tag(params):
+    return "".join(f"_{pair.replace('=', '')}" for pair in params.split(";") if pair)
+
+
+class Fixture:
+    def __init__(self, root):
+        self.root = root
+        self.manifests = {}
+
+    def record(self, directory, header, row):
+        path = self.root / directory
+        path.mkdir(parents=True, exist_ok=True)
+        self.manifests.setdefault((directory, tuple(header)), []).append(row)
+        return path
+
+    def label(self, phase, mode, config, loss, run, params="", payload=""):
+        size = f"_p{payload}" if payload else ""
+        return f"{phase}_{mode}_{config}{tag(params)}{size}_loss{loss}pct_run{run}"
+
+    def hol(self, directory, phase, config, loss, run, p99_ms, params="", payload=""):
+        label = self.label(phase, "router", config, loss, run, params, payload)
+        path = self.record(
+            directory,
+            PARAM_HEADER,
+            [label, phase, "router", config, loss, run, "hol", 0, payload, params],
+        )
+        topics = [
+            {"topic": f"bench/hol/{index}", "messages": 100, "p99_us": value * 1000}
+            for index, value in enumerate(p99_ms)
+        ]
+        document = {
+            "config": {
+                "rate": RATE,
+                "warmup_secs": WARMUP_S,
+                "topics": TOPICS,
+                "qos": 0,
+                "payload_size": int(payload or 256),
+            },
+            "results": {"topics": topics, "measured_rate": RATE * 0.75},
+        }
+        (path / f"{label}.json").write_text(json.dumps(document))
+        return path, label
+
+    def messages(self, path, label, swaps):
+        rows = []
+        for topic in range(TOPICS):
+            order = list(range(20))
+            for first, second in swaps.get(topic, []):
+                order[first], order[second] = order[second], order[first]
+            for position, seq in enumerate(order):
+                publish = T0 + seq * 1_000_000_000
+                receive = T0 + position * 1_000_000_000 + topic + LATENCY_US * 1000
+                rows.append([topic, seq, publish, receive, LATENCY_US, 0, 0])
+        with open(path / f"{label}_messages.csv", "w", newline="") as handle:
+            writer = csv.writer(handle, lineterminator="\n")
+            writer.writerow(
+                [
+                    "topic_idx",
+                    "seq",
+                    "publish_ns",
+                    "receive_ns",
+                    "latency_us",
+                    "stream_id",
+                    "conn_idx",
+                ]
+            )
+            writer.writerows(rows)
+
+    def throughput(
+        self,
+        directory,
+        phase,
+        config,
+        loss,
+        run,
+        delivered,
+        offered,
+        params="",
+        old=False,
+    ):
+        label = self.label(phase, "router", config, loss, run, params)
+        row = [label, phase, "router", config, loss, run, "tput"]
+        header = OLD_HEADER if old else PARAM_HEADER
+        path = self.record(directory, header, row if old else row + [0, "", params])
+        subscriber = {
+            "config": {"subscribers": 8, "qos": 0},
+            "results": {"throughput_avg": delivered},
+        }
+        publisher = {
+            "config": {"rate": 0},
+            "results": {
+                "offered_rate": offered,
+                "published": offered * 60,
+                "elapsed_secs": 60,
+            },
+        }
+        (path / f"{label}.json").write_text(json.dumps(subscriber))
+        (path / f"{label}_pub.json").write_text(json.dumps(publisher))
+        return path, label
+
+    def connection(self, directory, config, run, p50_us, p95_us):
+        label = self.label("connlat", "router", config, 0, run, "delay=25")
+        path = self.record(
+            directory,
+            PARAM_HEADER,
+            [label, "connlat", "router", config, 0, run, "conn", 0, "", "delay=25"],
+        )
+        results = {
+            "p50_connect_us": p50_us,
+            "p95_connect_us": p95_us,
+            "p99_connect_us": p95_us,
+            "connections_per_sec": 19.0,
+            "failed": 0,
+        }
+        (path / f"{label}.json").write_text(json.dumps({"results": results}))
+
+    def finish(self):
+        for (directory, header), rows in self.manifests.items():
+            with open(
+                self.root / directory / "manifest.csv", "w", newline=""
+            ) as handle:
+                writer = csv.writer(handle, lineterminator="\n")
+                writer.writerow(header)
+                writer.writerows(rows)
+
+
+@pytest.fixture(scope="module")
+def synthetic(tmp_path_factory):
+    root = tmp_path_factory.mktemp("results")
+    fixture = Fixture(root)
+    arms = {
+        "tcp": [(40, 80), (41, 81), (42, 82)],
+        "quic-ctl": [(10, 12), (11, 13), (12, 14)],
+    }
+    for config, runs in arms.items():
+        for index, p99 in enumerate(runs):
+            directory = "02j_holref_g1" if index < 2 else "02j_holref_g2"
+            run = index + 1 if index < 2 else 1
+            path, label = fixture.hol(directory, "holref", config, 1, run, p99, "qos=0")
+            if config == "tcp" and index == 0:
+                fixture.messages(path, label, {0: [(2, 3), (5, 6), (14, 15)]})
+    for run, p99 in enumerate([(41, 81), (40, 82)], start=1):
+        fixture.hol(
+            "02n_holpayload_g1", "holpayload", "tcp", 1, run, p99, payload="256"
+        )
+    for run, p99 in enumerate([(100, 100), (110, 110)], start=1):
+        fixture.hol("02l_holrto_g1", "holrto", "tcp", 1, run, p99, "rto=default")
+    fixture.record(
+        "02j_holref_g1",
+        PARAM_HEADER,
+        [
+            "holref_router_quic-ppub_qos0_loss1pct_run1",
+            "holref",
+            "router",
+            "quic-ppub",
+            1,
+            1,
+            "hol",
+            0,
+            "",
+            "qos=0",
+        ],
+    )
+    for config, loss, delivered in (
+        ("tls", 1, 8000),
+        ("tls", 10, 2000),
+        ("quic-main", 1, 16000),
+        ("quic-main", 10, 8000),
+    ):
+        path, label = fixture.throughput(
+            "03k_tput_g1", "tput", config, loss, 1, delivered, 4000
+        )
+        if config == "tls" and loss == 1:
+            with open(path / f"{label}_sub_resources.csv", "w") as handle:
+                handle.write("timestamp,cpu_idle,cpu_busy\n" + "1,1.0,99.0\n" * 20)
+    fixture.throughput(
+        "03m_tputwindow_g1", "tputwindow", "tls", 1, 1, 8000, 4000, "qos=0;inflight=64"
+    )
+    fixture.throughput(
+        "03m_tputwindow_g1", "tputwindow", "tls", 1, 1, 4000, 4000, "qos=1;inflight=256"
+    )
+    fixture.throughput("03i_qos1_g1", "qos1", "tls", 1, 1, 16000, 4000, old=True)
+    fixture.connection("01b_connlat_g1", "conn-tcp", 1, 50_000, 52_000)
+    fixture.connection("01b_connlat_g1", "conn-tcp", 2, 54_000, 56_000)
+    fixture.finish()
+    return root, rerun_numbers.collect(root)
+
+
+def cell(numbers, phase, cell_id):
+    return numbers["phases"][phase]["cells"][cell_id]
+
+
+def test_tail_metric_is_the_mean_per_topic_p99_per_run(synthetic):
+    _, numbers = synthetic
+    tcp = cell(numbers, "holref", "holref_router_tcp_qos0_loss1pct")
+    assert [run["p99_ms"] for run in tcp["runs"]] == [60.0, 61.0, 62.0]
+    assert tcp["n"] == 3 and tcp["n_by_group"] == {"g1": 2, "g2": 1}
+    summary = tcp["summary"]["p99_ms"]
+    assert summary["median"] == 61.0 and summary["mean"] == 61.0
+    assert summary["min"] == 60.0 and summary["max"] == 62.0
+    assert summary["p90"] == pytest.approx(61.8)
+    assert tcp["summary"]["p99_ms_group_median"] == {"g1": 60.5, "g2": 62.0}
+    assert tcp["runs"][0]["delivered"] == 0.75
+
+
+def test_out_of_order_share_ignores_warmup_messages(synthetic):
+    _, numbers = synthetic
+    tcp = cell(numbers, "holref", "holref_router_tcp_qos0_loss1pct")
+    traced = tcp["runs"][0]
+    assert traced["ooo"] == pytest.approx(1 / 20)
+    assert traced["emulation_applied"] is True
+    assert traced["R"] == 0.0 and traced["R0"] == 0.0 and traced["E"] == 0.0
+    assert tcp["runs"][1]["ooo"] is None
+    assert tcp["summary"]["E"] == {"n": 1, "mean": 0.0, "half": None}
+
+
+def test_pairwise_mann_whitney_between_arms(synthetic):
+    _, numbers = synthetic
+    rows = numbers["phases"]["holref"]["pairwise"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row["a"], row["b"]) == ("quic-ctl", "tcp")
+    assert (row["n_a"], row["n_b"]) == (3, 3)
+    assert (row["median_a"], row["median_b"]) == (12.0, 61.0)
+    assert row["u"] == 0.0 and row["p"] == pytest.approx(0.1)
+    assert row["context"]["loss"] == 1 and row["context"]["params"] == {"qos": "0"}
+
+
+def test_missing_run_is_reported_and_does_not_fail(synthetic):
+    _, numbers = synthetic
+    broken = cell(numbers, "holref", "holref_router_quic-ppub_qos0_loss1pct")
+    assert broken["n"] == 0 and broken["summary"] == {}
+    assert broken["errors"][0]["label"] == "holref_router_quic-ppub_qos0_loss1pct_run1"
+    assert "FileNotFoundError" in broken["errors"][0]["error"]
+    assert "could not be read" in rerun_numbers.markdown(numbers)
+
+
+def test_unique_throughput_ratio_and_degradation(synthetic):
+    _, numbers = synthetic
+    tls = cell(numbers, "tput", "tput_router_tls_loss1pct")
+    run = tls["runs"][0]
+    assert run["unique"] == 1000.0 and run["offered"] == 4000
+    assert run["delivered_fraction"] == 0.25 and run["publish_rate"] == 4000
+    assert run["sub_busy_p95"] == 99.0 and run["sub_saturated"] is True
+    assert tls["summary"]["sub_saturated"] == ["tput_router_tls_loss1pct_run1"]
+    assert tls["summary"]["unique"]["mean"] == 1000.0
+    assert tls["summary"]["unique_unsaturated"]["n"] == 0
+    quic = cell(numbers, "tput", "tput_router_quic-main_loss1pct")
+    assert quic["runs"][0]["sub_saturated"] is False
+    derived = numbers["phases"]["tput"]["derived"]
+    ratios = {
+        (row["numerator"], row["denominator"], row["loss"]): row
+        for row in derived["same_loss_ratio"]
+    }
+    assert ratios[("quic-main", "tls", 1)]["ratio"] == 2.0
+    assert ratios[("quic-main", "tls", 10)]["ratio"] == 4.0
+    assert ratios[("quic-main", "tls", 1)]["low"] == 2.0
+    degradation = {row["arm"]: row["ratio"] for row in derived["degradation_1_to_10"]}
+    assert degradation == {"quic-main": 2.0, "tls": 4.0}
+    assert [(r["reference"], r["quic"], r["ratio"]) for r in derived["fold_ratio"]] == [
+        ("tls", "quic-main", 2.0)
+    ]
+    window = numbers["phases"]["tputwindow"]["derived"]["qos1_over_qos0"]
+    assert [(r["numerator"], r["denominator"], r["ratio"]) for r in window] == [
+        ("tls qos=1 inflight=256", "tls qos=0 inflight=64", 0.5)
+    ]
+    saturated = "Runs the subscriber-saturation rule would exclude (1)"
+    assert saturated in rerun_numbers.markdown(numbers)
+
+
+def test_connection_latency_per_cell(synthetic):
+    _, numbers = synthetic
+    summary = cell(numbers, "connlat", "connlat_router_conn-tcp_delay25_loss0pct")[
+        "summary"
+    ]
+    assert summary["p50_ms"]["mean"] == 52.0 and summary["p50_ms"]["n"] == 2
+    assert summary["p50_ms"]["half"] == pytest.approx(12.706 * 2.0, rel=1e-3)
+    assert summary["p95_ms"]["median"] == 54.0
+
+
+def test_consistency_lines_on_known_differences(synthetic):
+    _, numbers = synthetic
+    lines = rerun_consistency.report(numbers)
+    text = "\n".join(lines)
+    payload = next(
+        line for line in lines if "holpayload 256 B" in line and " tcp " in line
+    )
+    assert payload.startswith("PASS reference cell p99 tcp loss 1%")
+    assert "holref QoS 0 n=3 median=61.0 ms" in payload
+    assert "holpayload 256 B n=2 median=61.0 ms" in payload
+    assert "difference +0.0%" in payload and "Mann-Whitney p=1" in payload
+    floor = next(line for line in lines if "holrto default floor" in line)
+    assert floor.startswith("DIFF") and "n=2 median=105.0 ms" in floor
+    assert "difference +72.1%" in floor
+    control = next(line for line in lines if "tputwindow QoS 0 control" in line)
+    assert control.startswith("PASS QoS 0 unique throughput tls loss 1%")
+    assert "tput n=1 mean=1000.0 msg/s" in control and "not computed (n < 2)" in control
+    kept = next(
+        line for line in lines if "kept qos1 phase" in line and "loss 1%" in line
+    )
+    assert kept.startswith("DIFF") and "difference +100.0%" in kept
+    assert "MISSING reference cell p99 quic-ctl loss 1%" in text
+    assert lines[-1].startswith("SUMMARY PASS=2 DIFF=2 MISSING=")
+
+
+def run_script(name, *args):
+    return subprocess.run(
+        [sys.executable, str(ANALYSIS / name), *map(str, args)],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+
+
+def test_command_line_writes_both_files(synthetic, tmp_path):
+    root, numbers = synthetic
+    result = run_script(
+        "rerun_numbers.py", "--results", root, "--out", tmp_path, "--jobs", 2
+    )
+    assert result.returncode == 0, result.stderr
+    written = json.loads((tmp_path / "numbers.json").read_text())
+    assert written["phases"].keys() == numbers["phases"].keys()
+    assert written["phases"]["tput"] == numbers["phases"]["tput"]
+    text = (tmp_path / "numbers.md").read_text()
+    for title, _ in rerun_numbers.SECTIONS:
+        assert f"## {title}" in text
+    assert "## Experiment 4: single-connection limits\n\nNo data yet." in text
+    assert (
+        "| router tcp qos=0 | 1 | 3 | g1:2 g2:1 | 61.0 | 61.0 | 60.0 | 62.0 | 61.8 |"
+        in text
+    )
+    checked = run_script("rerun_consistency.py", "--numbers", tmp_path / "numbers.json")
+    assert checked.returncode == 0, checked.stderr
+    assert checked.stdout.splitlines() == rerun_consistency.report(numbers)
+
+
+@pytest.mark.skipif(not SMOKE.exists(), reason="smoke data is not in this checkout")
+def test_smoke_data_covers_every_cell_type(tmp_path):
+    result = run_script("rerun_numbers.py", "--results", SMOKE, "--out", tmp_path)
+    assert result.returncode == 0, result.stderr
+    numbers = json.loads((tmp_path / "numbers.json").read_text())
+    manifests = {
+        row["label"]
+        for directory in SMOKE.iterdir()
+        if (directory / "manifest.csv").exists()
+        for row in csv.DictReader(open(directory / "manifest.csv", newline=""))
+    }
+    runs = [
+        run
+        for data in numbers["phases"].values()
+        for entry in data["cells"].values()
+        for run in entry["runs"]
+    ]
+    assert {run["label"] for run in runs} == manifests
+    assert not [run for run in runs if "error" in run]
+    assert set(numbers["phases"]) == {
+        "connlat",
+        "holref",
+        "holsweep",
+        "holrto",
+        "holemqx",
+        "holpayload",
+        "tput",
+        "tputmethod",
+        "tputwindow",
+        "capped",
+        "paced",
+        "limits",
+    }
+    for phase in ("holref", "holsweep", "holrto", "holemqx", "holpayload"):
+        for entry in numbers["phases"][phase]["cells"].values():
+            run = entry["runs"][0]
+            assert run["p99_ms"] > 25 and 0 < run["delivered"] <= 1.01
+            assert run["ooo"] is not None and run["emulation_applied"] is True
+            assert -1 <= run["E"] <= 1 and 0 <= run["R0"] <= 1
+    quic = [r for r in runs if r["label"].startswith("holref_router_quic")]
+    assert quic and all(
+        r["quic"]["sent_packets"] > r["quic"]["lost_packets"] > 0 for r in quic
+    )
+    floors = numbers["phases"]["holrto"]["cells"]
+    sampled = {
+        entry["key"]["params"]["rto"]: entry["runs"][0]["tcp_info"]
+        for entry in floors.values()
+    }
+    assert sampled["default"]["rto_ms_median"] > sampled["50"]["rto_ms_median"] > 50
+    assert all(info["host_timeouts"] >= 0 for info in sampled.values())
+    for entry in numbers["phases"]["holemqx"]["cells"].values():
+        assert entry["summary"]["layout"] == {
+            "expected": rerun_numbers.EMQX_LAYOUT[entry["key"]["config"]],
+            "ok": 1,
+            "checked": 1,
+        }
+    for phase in ("tput", "tputmethod", "tputwindow", "capped", "paced"):
+        for entry in numbers["phases"][phase]["cells"].values():
+            run = entry["runs"][0]
+            assert run["unique"] > 0 and run["offered"] > 0
+            assert run["broker_cpu"] > 0 and run["sub_busy_p95"] is not None
+            assert run["pacing_problem"] is None
+    limits = numbers["phases"]["limits"]["cells"].values()
+    modelled = [entry for entry in limits if entry["summary"].get("model")]
+    assert len(modelled) == 20
+    assert all(entry["summary"]["model"]["predicted"] > 0 for entry in modelled)
+    latency = numbers["phases"]["connlat"]["cells"].values()
+    assert all(
+        entry["summary"]["p95_ms"]["mean"] >= entry["summary"]["p50_ms"]["mean"]
+        for entry in latency
+    )
+    text = (tmp_path / "numbers.md").read_text()
+    assert text.count("\n### ") == 12
+    checked = run_script("rerun_consistency.py", "--numbers", tmp_path / "numbers.json")
+    assert checked.returncode == 0, checked.stderr
+    assert checked.stdout.splitlines()[-1].startswith("SUMMARY PASS=")
+    assert "NOTE tputmethod has no router mode" in checked.stdout

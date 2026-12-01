@@ -74,6 +74,15 @@ def load_plan_module():
 
 
 PLAN = load_plan_module()
+HOP_US = int(
+    found(r'^ROUTER_HOP_US="(\d+)"$', (PARALLEL / "group1.env").read_text(), re.M)[1]
+)
+
+
+def delay_us(milliseconds):
+    return str(max(milliseconds * 1000 - HOP_US, 0))
+
+
 BROKER_IP = found(
     r'^BROKER_IP="([^"]+)"$', (PARALLEL / "group1.env").read_text(), re.M
 )[1]
@@ -387,7 +396,7 @@ def test_dry_run_holref_flags(tmp_path):
     assert qos1["bench"].endswith("--trace-dir /tmp/hol-traces --qos 1 --inflight 32")
     assert "--quic-delivery-strategy per-topic" in qos1["broker"]
     assert "--quic-stream-strategy per-topic" in qos1["bench"]
-    assert qos1["quic_stats"] == "1" and qos1["delay_us"] == "24927"
+    assert qos1["quic_stats"] == "1" and qos1["delay_us"] == delay_us(25)
     qos0 = seen["holref_router_tcp_qos0_loss0pct"]
     assert qos0["bench"].endswith("--rate 500 --trace-dir /tmp/hol-traces --qos 0")
     assert qos0["quic_stats"] == "0" and "--inflight" not in qos0["bench"]
@@ -432,7 +441,7 @@ def test_dry_run_holsweep_holrto_holemqx_flags(tmp_path):
 def test_dry_run_throughput_flags(tmp_path):
     _, tput = dry_run(tmp_path, "tput")
     for line in tput:
-        assert line["mode"] == "router" and line["delay_us"] == "9927"
+        assert line["mode"] == "router" and line["delay_us"] == delay_us(10)
         assert "--qos 0 --publishers 16 --subscribers 8" in line["bench"]
         assert "--rate" not in line["bench"]
     _, method = dry_run(tmp_path, "tputmethod")
@@ -523,7 +532,7 @@ def test_dry_run_limits_and_connlat_flags(tmp_path):
     assert cell["broker"].endswith("per-topic --quic-stream-window 1048576")
     assert "--quic-max-streams" not in cell["bench"] and "--topics 1 " in cell["bench"]
     cell = seen["limits_router_quic-ctl_topics8_streams100_delay50_loss2pct"]
-    assert cell["delay_us"] == "49927"
+    assert cell["delay_us"] == delay_us(50)
     cell = seen[
         "limits_router_quic-ctl_topics8_streams250_delay25_holrate2000_loss5pct"
     ]
@@ -535,7 +544,7 @@ def test_dry_run_limits_and_connlat_flags(tmp_path):
     assert seen["connlat_router_conn-tcp_delay0_loss0pct"]["delay_us"] == "0"
     assert seen["connlat_router_conn-tcp_delay0_loss0pct"]["broker"].strip() == ""
     tls = seen["connlat_router_conn-tls_delay200_loss0pct"]
-    assert tls["delay_us"] == "199927" and "--quic-host" not in tls["broker"]
+    assert tls["delay_us"] == delay_us(200) and "--quic-host" not in tls["broker"]
     assert "--tls-cert" in tls["broker"]
     quic = seen["connlat_router_conn-quic_delay25_loss0pct"]
     assert "--quic-host 0.0.0.0:14567" in quic["broker"]
@@ -687,10 +696,10 @@ def test_limits_collects_broker_quic_stats_and_connlat_runs_pub_only(mock):
     assert len(rows) == 15
     assert {row["delay_us"] for row in rows} == {
         "0",
-        "24927",
-        "49927",
-        "99927",
-        "199927",
+        delay_us(25),
+        delay_us(50),
+        delay_us(100),
+        delay_us(200),
     }
     events = harness.events(tmp_path)
     assert sum(1 for event in events if event[0] == "subbench") == 41
@@ -701,7 +710,7 @@ def test_limits_collects_broker_quic_stats_and_connlat_runs_pub_only(mock):
     ]
     assert len(connects) == 15
     delays = {event[2] for event in events if event[0] == "router" and event[2]}
-    assert {"0", "24927", "49927", "99927", "199927"} <= delays
+    assert {"0", delay_us(25), delay_us(50), delay_us(100), delay_us(200)} <= delays
 
 
 def test_revision_capped_writes_rated_manifest_under_revision_results(mock):
@@ -755,7 +764,7 @@ def test_dry_run_holpayload_keeps_the_byte_rate(tmp_path):
     for label, line in seen.items():
         size = int(found(r"_p(\d+)_", label)[1])
         assert f"--payload-size {size} --rate {128000 // size} " in line["bench"]
-        assert line["mode"] == "router" and line["delay_us"] == "24927"
+        assert line["mode"] == "router" and line["delay_us"] == delay_us(25)
     assert "holpayload_router_quic-ppub_p4096_loss5pct" in seen
     assert "experiment=02n_holpayload_g1 " in result.stdout
 

@@ -9,14 +9,13 @@ import pytest
 EXPERIMENTS = Path(__file__).resolve().parent.parent
 PARALLEL = EXPERIMENTS / "parallel"
 GROUP_ENV = dict(
-    re.match(r'^([A-Z_]+)="([^"]*)"$', line).groups()
-    for line in (PARALLEL / "group1.env").read_text().splitlines()
-    if re.match(r'^[A-Z_]+="[^"]*"$', line)
+    re.findall(r'^([A-Z_]+)="([^"]*)"$', (PARALLEL / "group1.env").read_text(), re.M)
 )
 BROKER_HOST = GROUP_ENV["BROKER_SSH_IP"]
 PUB_HOST = GROUP_ENV["PUB_IP"]
 SUB_HOST = GROUP_ENV["SUB_IP"]
 ROUTER_HOST = GROUP_ENV["ROUTER_IP"]
+TPUT_DELAY_US = str(10_000 - int(GROUP_ENV["ROUTER_HOP_US"]))
 SHA = "f" * 64
 
 SSH_STUB = r"""#!/usr/bin/env bash
@@ -226,7 +225,9 @@ def test_payload_phase_runs_per_packet_cells_with_each_payload(mock):
     assert len(rows) == 48
     seen = set()
     for row in rows:
-        size = re.search(r"--payload-size (\d+)", row["bench_args"])[1]
+        match = re.search(r"--payload-size (\d+)", row["bench_args"])
+        assert match is not None
+        size = match[1]
         assert row["bench_args"].count("--payload-size") == 1
         assert row["bench_args"].count("--rate") == 1
         assert f"--rate {500 * 256 // int(size)}" in row["bench_args"]
@@ -326,7 +327,7 @@ def test_exp3_qos1_phase_plans_controls_and_sets_qos(mock):
         rows = list(csv.DictReader(handle))
     assert len(rows) == 30
     for row in rows:
-        assert row["mode"] == "router" and row["delay_us"] == "9927"
+        assert row["mode"] == "router" and row["delay_us"] == TPUT_DELAY_US
         want = "--qos 1" if row["config"].endswith("-q1") else "--qos 0"
         assert want in row["bench_args"]
         assert ("--qos 0" in row["bench_args"]) != ("--qos 1" in row["bench_args"])
@@ -337,7 +338,7 @@ def test_exp3_qos1_phase_plans_controls_and_sets_qos(mock):
         if evt[0] == "start":
             before = [e for e in evts[:i] if e[0] in ("router", "netem")][-2:]
             assert before[0] == ("netem", None)
-            assert before[1][0] == "router" and before[1][2] == "9927"
+            assert before[1][0] == "router" and before[1][2] == TPUT_DELAY_US
     assert (out / "plan_qos1_n1.csv").exists()
 
 
