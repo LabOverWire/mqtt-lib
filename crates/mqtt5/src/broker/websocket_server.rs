@@ -19,7 +19,7 @@ use tokio_tungstenite::{
 use tracing::{debug, error};
 
 const MAX_REQUEST_HEAD: usize = 8 * 1024;
-const REQUEST_HEAD_END: &[u8] = b"\r\n\r\n";
+const REQUEST_HEAD_CHUNK: usize = 512;
 const HEALTH_RESPONSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n";
 const HEALTH_RESPONSE_BODY: &[u8] = b"OK";
 
@@ -177,7 +177,7 @@ where
 {
     let head = match config.health_path.as_deref() {
         Some(health_path) => {
-            let head = read_request_head(&mut stream).await?;
+            let head = read_request_head(&mut stream, health_path).await?;
             if let Some(request) = health_check_request(&head, health_path) {
                 answer_health_check(&mut stream, request).await?;
                 debug!(%peer_addr, "answered HTTP health check on the WebSocket listener");
@@ -206,50 +206,69 @@ enum HealthCheckRequest {
     Head,
 }
 
-async fn read_request_head<S>(stream: &mut S) -> Result<Box<[u8]>>
+async fn read_request_head<S>(stream: &mut S, health_path: &str) -> Result<Box<[u8]>>
 where
     S: AsyncRead + Unpin,
 {
-    let mut head = vec![0u8; MAX_REQUEST_HEAD].into_boxed_slice();
-    let mut filled = 0;
-    while filled < MAX_REQUEST_HEAD && !contains_head_end(&head[..filled]) {
-        let read = stream.read(&mut head[filled..]).await?;
+    let mut head = Vec::with_capacity(REQUEST_HEAD_CHUNK);
+    let mut chunk = [0u8; REQUEST_HEAD_CHUNK];
+    while head.len() < MAX_REQUEST_HEAD && head_end(&head).is_none() {
+        if let Some(line_end) = head.iter().position(|&byte| byte == b'\n') {
+            let candidate = std::str::from_utf8(&head[..line_end])
+                .ok()
+                .and_then(|line| health_request_line(line.trim_end_matches('\r'), health_path));
+            if candidate.is_none() {
+                break;
+            }
+        }
+        let room = (MAX_REQUEST_HEAD - head.len()).min(REQUEST_HEAD_CHUNK);
+        let read = stream.read(&mut chunk[..room]).await?;
         if read == 0 {
             break;
         }
-        filled += read;
+        head.extend_from_slice(&chunk[..read]);
     }
-    Ok(head[..filled].into())
+    Ok(head.into_boxed_slice())
 }
 
-fn contains_head_end(bytes: &[u8]) -> bool {
+fn head_end(bytes: &[u8]) -> Option<usize> {
     bytes
-        .windows(REQUEST_HEAD_END.len())
-        .any(|window| window == REQUEST_HEAD_END)
+        .iter()
+        .enumerate()
+        .filter(|(_, &byte)| byte == b'\n')
+        .find_map(|(index, _)| match bytes.get(index + 1..) {
+            Some([b'\n', ..]) => Some(index + 2),
+            Some([b'\r', b'\n', ..]) => Some(index + 3),
+            _ => None,
+        })
 }
 
-fn health_check_request(head: &[u8], health_path: &str) -> Option<HealthCheckRequest> {
-    let end = head
-        .windows(REQUEST_HEAD_END.len())
-        .position(|window| window == REQUEST_HEAD_END)?;
-    let text = std::str::from_utf8(&head[..end]).ok()?;
-    let mut lines = text.split("\r\n");
-    let mut request_line = lines.next()?.split(' ');
-    let request = match request_line.next()? {
+fn health_request_line(line: &str, health_path: &str) -> Option<HealthCheckRequest> {
+    let mut parts = line.split(' ');
+    let request = match parts.next()? {
         "GET" => HealthCheckRequest::Get,
         "HEAD" => HealthCheckRequest::Head,
         _ => return None,
     };
-    let target = request_line.next()?;
-    let version = request_line.next()?;
-    if !version.starts_with("HTTP/1.") || request_line.next().is_some() {
+    let target = parts.next()?;
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/1.") || parts.next().is_some() {
         return None;
     }
-    let path = target.split('?').next()?;
-    if path != health_path {
-        return None;
-    }
-    let requests_upgrade = lines.any(|line| {
+    let origin_form = match target.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("/", |index| &rest[index..]),
+        None => target,
+    };
+    let path = origin_form.split('?').next()?;
+    (path == health_path).then_some(request)
+}
+
+fn health_check_request(head: &[u8], health_path: &str) -> Option<HealthCheckRequest> {
+    let end = head_end(head)?;
+    let text = std::str::from_utf8(&head[..end]).ok()?;
+    let mut lines = text.lines();
+    let request = health_request_line(lines.next()?, health_path)?;
+    let requests_upgrade = lines.take_while(|line| !line.is_empty()).any(|line| {
         line.split_once(':').is_some_and(|(name, value)| {
             name.trim().eq_ignore_ascii_case("upgrade")
                 && value.to_ascii_lowercase().contains("websocket")
@@ -532,6 +551,14 @@ mod tests {
             health_check_request(b"HEAD /health HTTP/1.0\r\n\r\n", "/health"),
             Some(HealthCheckRequest::Head)
         );
+        assert_eq!(
+            health_check_request(b"GET /health HTTP/1.1\nHost: a\n\n", "/health"),
+            Some(HealthCheckRequest::Get)
+        );
+        assert_eq!(
+            health_check_request(b"GET http://a:80/health?x=1 HTTP/1.1\r\n\r\n", "/health"),
+            Some(HealthCheckRequest::Get)
+        );
     }
 
     #[test]
@@ -585,11 +612,22 @@ mod tests {
 
     #[tokio::test]
     async fn read_request_head_stops_at_the_size_bound() {
-        let oversized = vec![b'a'; MAX_REQUEST_HEAD * 2];
+        let mut oversized = b"GET /health HTTP/1.1\r\nX: ".to_vec();
+        oversized.resize(MAX_REQUEST_HEAD * 2, b'a');
         let mut source = oversized.as_slice();
-        let head = read_request_head(&mut source).await.unwrap();
+        let head = read_request_head(&mut source, "/health").await.unwrap();
         assert_eq!(head.len(), MAX_REQUEST_HEAD);
         assert_eq!(source.len(), MAX_REQUEST_HEAD);
+    }
+
+    #[tokio::test]
+    async fn read_request_head_stops_after_a_request_line_for_another_path() {
+        let mut request = b"GET /mqtt HTTP/1.1\r\nX: ".to_vec();
+        request.resize(MAX_REQUEST_HEAD * 2, b'a');
+        let mut source = request.as_slice();
+        let head = read_request_head(&mut source, "/health").await.unwrap();
+        assert_eq!(head.len(), REQUEST_HEAD_CHUNK);
+        assert_eq!(source.len(), MAX_REQUEST_HEAD * 2 - REQUEST_HEAD_CHUNK);
     }
 
     #[test]

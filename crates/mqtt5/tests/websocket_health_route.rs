@@ -325,3 +325,45 @@ async fn a_health_request_holds_and_then_releases_the_pending_connection_slot() 
         .expect("client connected after the health request released the pending slot");
     client.disconnect().await.expect("client disconnects");
 }
+
+#[tokio::test]
+async fn bare_lf_and_absolute_form_requests_are_handled_with_a_health_path_set() {
+    let broker = start(Some("/health"), None).await;
+
+    let lf_upgrade = exchange(
+        plain(broker.ws).await,
+        format!(
+            "GET /mqtt HTTP/1.1\n{}\n",
+            UPGRADE_HEADERS.replace("\r\n", "\n")
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        lf_upgrade.text().starts_with("HTTP/1.1 101"),
+        "a bare-LF upgrade got {:?}",
+        lf_upgrade.text()
+    );
+
+    let lf_health = exchange(
+        plain(broker.ws).await,
+        b"GET /health HTTP/1.1\nHost: 127.0.0.1\n\n",
+    )
+    .await;
+    assert!(
+        lf_health.text().starts_with("HTTP/1.1 200 OK"),
+        "a bare-LF health check got {:?}",
+        lf_health.text()
+    );
+
+    let absolute = exchange(
+        plain(broker.ws).await,
+        b"GET http://127.0.0.1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await;
+    assert!(
+        absolute.text().starts_with("HTTP/1.1 200 OK"),
+        "an absolute-form health check got {:?}",
+        absolute.text()
+    );
+}
