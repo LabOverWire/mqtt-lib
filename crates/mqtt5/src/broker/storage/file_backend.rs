@@ -53,6 +53,11 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 const STORAGE_VERSION: &str = "2";
 const LEGACY_STORAGE_VERSION: &str = "1";
 
+enum WriterRequest {
+    Flush(oneshot::Sender<()>),
+    Shutdown(oneshot::Sender<()>),
+}
+
 struct DirectoryLock(std::fs::File);
 
 impl Drop for DirectoryLock {
@@ -72,12 +77,22 @@ pub struct FileBackend {
     sessions: SessionLog,
     queues: QueueRegistry,
     write_behind: Arc<WriteBehind>,
-    queue_flush: mpsc::Sender<oneshot::Sender<()>>,
+    queue_writer: mpsc::Sender<WriterRequest>,
 }
 
 impl Drop for FileBackend {
     fn drop(&mut self) {
-        if self
+        if self.queue_writer.is_closed() {
+            let unwritten = self.write_behind.take_batch();
+            let (queued, inflight) = (unwritten.queue.len(), unwritten.inflight.len());
+            if queued + inflight > 0 {
+                warn!(
+                    queued,
+                    inflight,
+                    "Storage writes issued after the queue writer stopped were not persisted"
+                );
+            }
+        } else if self
             .directory_lock
             .as_ref()
             .is_some_and(|lock| Arc::strong_count(lock) > 1)
@@ -126,12 +141,12 @@ impl FileBackend {
         }
 
         let write_behind = Arc::new(WriteBehind::default());
-        let (flush_tx, flush_rx) = mpsc::channel(4);
+        let (writer_tx, writer_rx) = mpsc::channel(4);
         tokio::spawn(Self::run_queue_writer(
             queues_dir.clone(),
             inflight_dir.clone(),
             Arc::clone(&write_behind),
-            flush_rx,
+            writer_rx,
             directory_lock.clone(),
         ));
 
@@ -143,7 +158,7 @@ impl FileBackend {
             sessions,
             queues: QueueRegistry::new(limits, Some(Arc::clone(&write_behind))),
             write_behind,
-            queue_flush: flush_tx,
+            queue_writer: writer_tx,
         };
         backend.scan_queues().await?;
 
@@ -253,29 +268,40 @@ impl FileBackend {
         queues_dir: PathBuf,
         inflight_dir: PathBuf,
         write_behind: Arc<WriteBehind>,
-        mut flushes: mpsc::Receiver<oneshot::Sender<()>>,
+        mut requests: mpsc::Receiver<WriterRequest>,
         directory_lock: Option<Arc<DirectoryLock>>,
     ) {
         let mut settle = tokio::time::interval(INFLIGHT_SETTLE);
         settle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            let flush_reply = tokio::select! {
-                flush = flushes.recv() => match flush {
-                    Some(done) => Some(done),
-                    None => break,
+        let shutdown_reply = loop {
+            let request = tokio::select! {
+                request = requests.recv() => match request {
+                    Some(request) => Some(request),
+                    None => break None,
                 },
                 () = write_behind.filled() => None,
                 _ = settle.tick() => None,
             };
-            Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
-            if let Some(done) = flush_reply {
-                if done.send(()).is_err() {
-                    debug!("Flush requester stopped waiting");
+            match request {
+                Some(WriterRequest::Shutdown(done)) => break Some(done),
+                Some(WriterRequest::Flush(done)) => {
+                    Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
+                    if done.send(()).is_err() {
+                        debug!("Flush requester stopped waiting");
+                    }
+                }
+                None => {
+                    Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
                 }
             }
-        }
+        };
         Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
         drop(directory_lock);
+        if let Some(done) = shutdown_reply {
+            if done.send(()).is_err() {
+                debug!("Shutdown requester stopped waiting");
+            }
+        }
     }
 
     async fn write_out(queues_dir: &Path, inflight_dir: &Path, batch: WriteBatch) {
@@ -396,7 +422,12 @@ impl FileBackend {
     /// Never fails; session writes are durable before they are acknowledged.
     pub async fn shutdown(&self) -> Result<()> {
         let (done_tx, done_rx) = oneshot::channel();
-        if self.queue_flush.send(done_tx).await.is_err() {
+        if self
+            .queue_writer
+            .send(WriterRequest::Shutdown(done_tx))
+            .await
+            .is_err()
+        {
             warn!(
                 "Queue writer is gone; queued writes not yet on disk are not flushed at shutdown"
             );
@@ -457,8 +488,19 @@ impl FileBackend {
     /// Waits until every queued-message write and delete issued so far has reached disk.
     pub async fn flush_queue_writes(&self) {
         let (done_tx, done_rx) = oneshot::channel();
-        if self.queue_flush.send(done_tx).await.is_ok() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx).await;
+        if self
+            .queue_writer
+            .send(WriterRequest::Flush(done_tx))
+            .await
+            .is_err()
+        {
+            debug!("Queue writer has stopped; nothing to flush");
+            return;
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(5), done_rx).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => debug!("Queue writer stopped before the flush finished"),
+            Err(_) => warn!("Queue flush did not finish within 5 s"),
         }
     }
 
@@ -1108,6 +1150,49 @@ mod tests {
         assert_eq!(topics(&taken), ["q/r1", "q/r2", "q/c", "q/d", "q/e"]);
         queue.push(queued("persist", "after"));
         assert!(queue.next_seq() > SEQ_FLOOR);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_shut_down_backend_releases_the_directory_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FileBackend::new(dir.path()).await.unwrap();
+        backend
+            .queue_handle("closing")
+            .push(queued("closing", "last"));
+        backend.shutdown().await.unwrap();
+        drop(backend);
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(".lock"))
+            .unwrap();
+        let attempt = lock.try_lock();
+        let written =
+            std::fs::read_dir(dir.path().join("queues").join("closing")).map_or(0, Iterator::count);
+        assert!(
+            attempt.is_ok() && written == 1,
+            "lock attempt {attempt:?}, queue files written {written}"
+        );
+    }
+
+    #[tokio::test]
+    async fn writes_after_shutdown_return_without_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FileBackend::new(dir.path()).await.unwrap();
+        backend.shutdown().await.unwrap();
+        backend.queue_handle("late").push(queued("late", "after"));
+        let flushed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            backend.flush_queue_writes().await;
+            backend.shutdown().await
+        })
+        .await;
+        assert!(
+            matches!(flushed, Ok(Ok(()))),
+            "flush and shutdown after shutdown must return at once: {flushed:?}"
+        );
+        assert!(
+            !dir.path().join("queues").join("late").exists(),
+            "a write issued after shutdown reached disk"
+        );
     }
 
     #[tokio::test]
