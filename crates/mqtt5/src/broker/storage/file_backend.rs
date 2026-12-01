@@ -12,7 +12,7 @@ use crate::error::{MqttError, Result};
 use crate::validation::topic_matches_filter;
 use serde_json;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
@@ -58,6 +58,14 @@ enum WriterRequest {
     Shutdown(oneshot::Sender<()>),
 }
 
+impl WriterRequest {
+    fn into_reply(self) -> oneshot::Sender<()> {
+        match self {
+            Self::Flush(done) | Self::Shutdown(done) => done,
+        }
+    }
+}
+
 struct DirectoryLock(std::fs::File);
 
 impl Drop for DirectoryLock {
@@ -78,11 +86,12 @@ pub struct FileBackend {
     queues: QueueRegistry,
     write_behind: Arc<WriteBehind>,
     queue_writer: mpsc::Sender<WriterRequest>,
+    writer_finished: Arc<AtomicBool>,
 }
 
 impl Drop for FileBackend {
     fn drop(&mut self) {
-        if self.queue_writer.is_closed() {
+        if self.writer_finished.load(Ordering::Acquire) || self.queue_writer.is_closed() {
             let unwritten = self.write_behind.take_batch();
             let (queued, inflight) = (unwritten.queue.len(), unwritten.inflight.len());
             if queued + inflight > 0 {
@@ -142,12 +151,14 @@ impl FileBackend {
 
         let write_behind = Arc::new(WriteBehind::default());
         let (writer_tx, writer_rx) = mpsc::channel(4);
+        let writer_finished = Arc::new(AtomicBool::new(false));
         tokio::spawn(Self::run_queue_writer(
             queues_dir.clone(),
             inflight_dir.clone(),
             Arc::clone(&write_behind),
             writer_rx,
             directory_lock.clone(),
+            Arc::clone(&writer_finished),
         ));
 
         let backend = Self {
@@ -159,6 +170,7 @@ impl FileBackend {
             queues: QueueRegistry::new(limits, Some(Arc::clone(&write_behind))),
             write_behind,
             queue_writer: writer_tx,
+            writer_finished,
         };
         backend.scan_queues().await?;
 
@@ -270,6 +282,7 @@ impl FileBackend {
         write_behind: Arc<WriteBehind>,
         mut requests: mpsc::Receiver<WriterRequest>,
         directory_lock: Option<Arc<DirectoryLock>>,
+        writer_finished: Arc<AtomicBool>,
     ) {
         let mut settle = tokio::time::interval(INFLIGHT_SETTLE);
         settle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -295,11 +308,16 @@ impl FileBackend {
                 }
             }
         };
+        requests.close();
         Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
+        writer_finished.store(true, Ordering::Release);
         drop(directory_lock);
-        if let Some(done) = shutdown_reply {
+        let waiting = shutdown_reply
+            .into_iter()
+            .chain(std::iter::from_fn(|| requests.try_recv().ok()).map(WriterRequest::into_reply));
+        for done in waiting {
             if done.send(()).is_err() {
-                debug!("Shutdown requester stopped waiting");
+                debug!("Requester stopped waiting for the queue writer to finish");
             }
         }
     }
@@ -422,17 +440,26 @@ impl FileBackend {
     /// Never fails; session writes are durable before they are acknowledged.
     pub async fn shutdown(&self) -> Result<()> {
         let (done_tx, done_rx) = oneshot::channel();
-        if self
+        let replied = self
             .queue_writer
             .send(WriterRequest::Shutdown(done_tx))
             .await
-            .is_err()
-        {
-            warn!(
-                "Queue writer is gone; queued writes not yet on disk are not flushed at shutdown"
-            );
-        } else if done_rx.await.is_err() {
-            warn!("Queue writer stopped before the shutdown flush finished");
+            .is_ok()
+            && done_rx.await.is_ok();
+        if replied {
+            return Ok(());
+        }
+        let unwritten = self.write_behind.pending_writes();
+        match (unwritten, self.writer_finished.load(Ordering::Acquire)) {
+            (0, _) => debug!("Queue writer already stopped; nothing is left to write"),
+            (_, true) => warn!(
+                unwritten,
+                "Storage writes issued after the queue writer shut down are not persisted"
+            ),
+            (_, false) => warn!(
+                unwritten,
+                "Queue writer stopped before its shutdown flush; unwritten storage writes are not persisted"
+            ),
         }
         Ok(())
     }

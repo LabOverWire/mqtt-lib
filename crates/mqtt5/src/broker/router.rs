@@ -343,6 +343,7 @@ pub struct MessageRouter {
     fallback_queues: QueueRegistry,
     next_generation: std::sync::atomic::AtomicU64,
     pending_wills: parking_lot::Mutex<HashMap<String, PendingWill>>,
+    will_settle: tokio::sync::watch::Sender<bool>,
     session_slots: SessionSlots,
     #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
     session_flows: parking_lot::Mutex<HashMap<String, crate::broker::quic_flows::SessionFlows>>,
@@ -530,6 +531,7 @@ impl MessageRouter {
             fallback_queues: QueueRegistry::new(QueueLimits::default(), None),
             next_generation: std::sync::atomic::AtomicU64::new(generation_epoch()),
             pending_wills: parking_lot::Mutex::new(HashMap::new()),
+            will_settle: tokio::sync::watch::Sender::new(false),
             session_slots: SessionSlots::default(),
             #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
             session_flows: parking_lot::Mutex::new(HashMap::new()),
@@ -569,6 +571,7 @@ impl MessageRouter {
             fallback_queues: QueueRegistry::new(QueueLimits::default(), None),
             next_generation: std::sync::atomic::AtomicU64::new(generation_epoch()),
             pending_wills: parking_lot::Mutex::new(HashMap::new()),
+            will_settle: tokio::sync::watch::Sender::new(false),
             session_slots: SessionSlots::default(),
             #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
             session_flows: parking_lot::Mutex::new(HashMap::new()),
@@ -903,6 +906,16 @@ impl MessageRouter {
             .insert(client_id.to_string(), PendingWill { generation, cancel });
         drop(clients);
         Some(cancelled)
+    }
+
+    #[must_use]
+    pub fn will_settle_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.will_settle.subscribe()
+    }
+
+    pub async fn publish_pending_wills_now(&self) {
+        self.will_settle.send_replace(true);
+        self.will_settle.closed().await;
     }
 
     pub async fn claim_will(&self, client_id: &str, generation: u64) -> bool {

@@ -4,7 +4,7 @@ use mqtt5::broker::config::{StorageBackend as StorageKind, StorageConfig};
 use mqtt5::broker::storage::{FileBackend, QueuedMessage, StorageBackend};
 use mqtt5::broker::{BrokerConfig, BrokerShutdownHandle, MqttBroker};
 use mqtt5::packet::publish::PublishPacket;
-use mqtt5::{ConnectOptions, QoS};
+use mqtt5::{ConnectOptions, QoS, WillMessage};
 use mqtt5_protocol::packet::connect::ConnectPacket;
 use mqtt5_protocol::packet::MqttPacket;
 use std::collections::HashSet;
@@ -91,12 +91,19 @@ async fn read_packet(s: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(u8, Vec<u8
     }
 }
 
-async fn connect(addr: SocketAddr, id: &str, clean: bool) -> (TcpStream, Vec<u8>) {
-    let mut s = TcpStream::connect(addr).await.expect("tcp");
-    let options = ConnectOptions::new(id)
+fn session_options(id: &str, clean: bool) -> ConnectOptions {
+    ConnectOptions::new(id)
         .with_keep_alive(Duration::ZERO)
         .with_clean_start(clean)
-        .with_session_expiry_interval(300);
+        .with_session_expiry_interval(300)
+}
+
+async fn connect(addr: SocketAddr, id: &str, clean: bool) -> (TcpStream, Vec<u8>) {
+    connect_with(addr, session_options(id, clean)).await
+}
+
+async fn connect_with(addr: SocketAddr, options: ConnectOptions) -> (TcpStream, Vec<u8>) {
+    let mut s = TcpStream::connect(addr).await.expect("tcp");
     let mut out = bytes::BytesMut::new();
     ConnectPacket::new(options.protocol_options)
         .encode(&mut out)
@@ -314,5 +321,89 @@ async fn control_shutdown_with_a_reading_subscriber_delivers_and_returns_promptl
     assert!(
         took < Duration::from_millis(500),
         "run took {took:?} to return"
+    );
+}
+
+fn with_hour_long_will(options: ConnectOptions) -> ConnectOptions {
+    let mut will = WillMessage::new("at", b"gone".to_vec()).with_qos(QoS::AtLeastOnce);
+    will.properties.will_delay_interval = Some(3600);
+    options.with_will(will)
+}
+
+async fn park_offline_subscriber(addr: SocketAddr) {
+    let (mut sub, mut buf) = connect(addr, "sub", true).await;
+    subscribe(&mut sub).await;
+    let (header, _) = read_packet(&mut sub, &mut buf).await.expect("SUBACK");
+    assert_eq!(header, 0x90);
+    sub.write_all(&[0xE0, 0]).await.expect("DISCONNECT");
+    assert!(read_packet(&mut sub, &mut buf).await.is_none());
+}
+
+async fn redelivered_wills(dir: &Path) -> usize {
+    let (addr, shutdown, run) = start_as_soon_as_free(dir).await;
+    let (mut again, mut buf) = connect(addr, "sub", false).await;
+    let mut wills = 0;
+    while let Some((header, body)) = read_packet(&mut again, &mut buf).await {
+        if header >> 4 == 3 && body.ends_with(b"gone") {
+            wills += 1;
+            let at = 4 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+            again
+                .write_all(&[0x40, 2, body[at - 2], body[at - 1]])
+                .await
+                .expect("PUBACK");
+        }
+    }
+    shutdown.shutdown();
+    finish(run).await;
+    wills
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_will_pending_at_shutdown_reaches_the_offline_subscriber_queue() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (addr, shutdown, run) = start(dir.path()).await.expect("broker");
+    park_offline_subscriber(addr).await;
+    let (departing, _) = connect_with(addr, with_hour_long_will(session_options("w", true))).await;
+
+    let began = Instant::now();
+    shutdown.shutdown();
+    finish(run).await;
+    let took = began.elapsed();
+    let queued_when_run_returned = files(dir.path());
+    drop(departing);
+
+    assert!(
+        queued_when_run_returned == 1 && took < Duration::from_secs(10),
+        "will files on disk when run() returned {queued_when_run_returned}, run took {took:?}"
+    );
+    assert_eq!(
+        redelivered_wills(dir.path()).await,
+        1,
+        "will delivered after restart"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_delayed_will_cancelled_by_a_reconnect_is_not_published_at_shutdown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (addr, shutdown, run) = start(dir.path()).await.expect("broker");
+    park_offline_subscriber(addr).await;
+    let (departing, _) = connect_with(addr, with_hour_long_will(session_options("w", true))).await;
+    drop(departing);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (returned, _) = connect(addr, "w", false).await;
+
+    shutdown.shutdown();
+    finish(run).await;
+    let queued_when_run_returned = files(dir.path());
+    drop(returned);
+
+    assert_eq!(
+        (
+            queued_when_run_returned,
+            redelivered_wills(dir.path()).await
+        ),
+        (0, 0),
+        "(will on disk when run() returned, will delivered after restart)"
     );
 }
