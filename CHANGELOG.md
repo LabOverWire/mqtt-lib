@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The SCRAM broker provider keeps the state of each handshake apart by its server nonce instead of by client id**. A second connection that used the same client id while a handshake was pending was refused or discarded that handshake, so the first client's login failed. Each handshake now completes independently.
+
 ## [mqtt5 0.54.1] - 2026-11-30
 
 ### Fixed
