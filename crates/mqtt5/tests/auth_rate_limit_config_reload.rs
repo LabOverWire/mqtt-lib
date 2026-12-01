@@ -18,6 +18,10 @@ use tokio::net::TcpStream;
 const USERNAME: &str = "alice";
 static SECRET: LazyLock<String> = LazyLock::new(|| ulid::Ulid::new().to_string());
 
+fn wrong_secret() -> String {
+    format!("{}-wrong", *SECRET)
+}
+
 fn config(password_file: PathBuf, enabled: bool) -> BrokerConfig {
     BrokerConfig::default()
         .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -99,7 +103,7 @@ async fn a_reload_enabling_the_limit_limits_the_config_built_provider() {
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     for attempt in 0..3 {
-        let code = connack(addr, &format!("bad-{attempt}"), "wrong").await;
+        let code = connack(addr, &format!("bad-{attempt}"), &wrong_secret()).await;
         assert_eq!(code, ReasonCode::BadUsernameOrPassword, "attempt {attempt}");
     }
     assert_eq!(
@@ -123,7 +127,7 @@ async fn a_lockout_survives_an_unchanged_reload_of_a_config_built_provider() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     for attempt in 0..3 {
-        let code = connack(addr, &format!("bad-{attempt}"), "wrong").await;
+        let code = connack(addr, &format!("bad-{attempt}"), &wrong_secret()).await;
         assert_eq!(code, ReasonCode::BadUsernameOrPassword, "attempt {attempt}");
     }
     assert_eq!(
