@@ -382,8 +382,8 @@ impl BridgeConfig {
     }
 
     /// Whether the password would be sent unencrypted: the primary protocol is encrypted, a
-    /// fallback reaches plain TCP, a password is set and
-    /// `allow_fallback_credentials_without_tls` is not.
+    /// fallback reaches plain TCP, `use_tls` does not turn that fallback into TLS, a password is
+    /// set and `allow_fallback_credentials_without_tls` is not.
     #[must_use]
     fn password_reaches_plain_fallback(&self) -> bool {
         let falls_back_to_plain_tcp =
@@ -459,7 +459,7 @@ impl BridgeConfig {
 
         if self.password_reaches_plain_fallback() {
             return Err(MqttError::Configuration(format!(
-                "Bridge '{}' falls back from {:?} to plain TCP and would send its password unencrypted: remove the TCP fallback or set allow_fallback_credentials_without_tls = true",
+                "Bridge '{}' falls back from {:?} to plain TCP and would send its password unencrypted: remove the TCP fallback or the password, set use_tls, or set allow_fallback_credentials_without_tls to true",
                 self.name, self.protocol
             )));
         }
