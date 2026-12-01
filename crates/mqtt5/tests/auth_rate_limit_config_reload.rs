@@ -134,8 +134,9 @@ async fn a_lockout_survives_an_unchanged_reload_of_a_config_built_provider() {
         connack(addr, "good-before", &SECRET).await,
         ReasonCode::ConnectionRateExceeded
     );
-    reload.send(()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    for _ in 0..3 {
+        reload.send(()).await.unwrap();
+    }
     assert_eq!(
         connack(addr, "good-after", &SECRET).await,
         ReasonCode::ConnectionRateExceeded
