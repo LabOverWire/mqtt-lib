@@ -385,6 +385,7 @@ async fn version_one_session_files_migrate_into_the_session_log() {
     assert_eq!(loaded.connection_token, 0);
     assert_eq!(loaded.expiry_interval, Some(3600));
     assert!(backend.get_session("broken").await.expect("read").is_none());
+    backend.shutdown().await.expect("shutdown");
     drop(backend);
 
     assert!(!sessions.join("legacy.json").exists());

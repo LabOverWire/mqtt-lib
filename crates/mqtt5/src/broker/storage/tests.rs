@@ -199,6 +199,7 @@ async fn test_file_backend_persistence() {
         );
         storage.store_session(session).await;
         storage.flush_sessions().await.unwrap();
+        storage.backend.shutdown().await.unwrap();
     }
 
     {
@@ -249,6 +250,7 @@ async fn test_file_backend_retained_v5_properties_round_trip() {
             .store_retained_message("sensors/request", retained)
             .await
             .unwrap();
+        backend.shutdown().await.unwrap();
     }
 
     let backend = FileBackend::new(&backend_path).await.unwrap();

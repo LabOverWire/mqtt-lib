@@ -349,6 +349,7 @@ async fn expiry_zero_session_is_not_rebuilt_after_a_crash() {
 
     let backend = FileBackend::new(dir.path()).await.expect("file backend");
     let stored_at_crash = backend.session_client_ids().await.expect("list sessions");
+    backend.shutdown().await.expect("shutdown");
     drop(backend);
     assert_eq!(
         stored_at_crash,
