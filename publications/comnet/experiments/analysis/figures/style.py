@@ -31,7 +31,13 @@ CONN_TRANSPORT_COLORS = {"tcp": "#0072B2", "tls": "#762A83", "quic": "#009E73"}
 CONN_TRANSPORT_LABELS = {"tcp": "TCP", "tls": "TCP+TLS 1.3", "quic": "QUIC"}
 CONN_TRANSPORT_MARKERS = {"tcp": "o", "tls": "P", "quic": "^"}
 
-THROUGHPUT_ORDER = ["tcp", "tls", "quic-control-only", "quic-per-topic", "quic-per-publish"]
+THROUGHPUT_ORDER = [
+    "tcp",
+    "tls",
+    "quic-control-only",
+    "quic-per-topic",
+    "quic-per-publish",
+]
 THROUGHPUT_COLORS = {
     "tcp": "#0072B2",
     "tls": "#762A83",
@@ -60,8 +66,16 @@ DATAGRAM_LABELS = {"quic-stream": "QUIC Stream", "quic-datagram": "QUIC Datagram
 DATAGRAM_MARKERS = {"quic-stream": "^", "quic-datagram": "X"}
 
 STRATEGY_ORDER = ["control-only", "per-publish", "per-topic"]
-STRATEGY_COLORS = {"control-only": "#E69F00", "per-publish": "#D55E00", "per-topic": "#009E73"}
-STRATEGY_LABELS = {"control-only": "Control-only", "per-publish": "Per-publish", "per-topic": "Per-topic"}
+STRATEGY_COLORS = {
+    "control-only": "#E69F00",
+    "per-publish": "#D55E00",
+    "per-topic": "#009E73",
+}
+STRATEGY_LABELS = {
+    "control-only": "Control-only",
+    "per-publish": "Per-publish",
+    "per-topic": "Per-topic",
+}
 STRATEGY_MARKERS = {"control-only": "s", "per-publish": "D", "per-topic": "^"}
 
 FIGURE_WIDTH = 7
@@ -70,23 +84,25 @@ FONT_SIZE = 10
 
 
 def apply_style():
-    mpl.rcParams.update({
-        "font.size": FONT_SIZE,
-        "font.family": "serif",
-        "axes.labelsize": FONT_SIZE + 1,
-        "axes.titlesize": FONT_SIZE + 2,
-        "xtick.labelsize": FONT_SIZE - 1,
-        "ytick.labelsize": FONT_SIZE - 1,
-        "legend.fontsize": FONT_SIZE - 1,
-        "figure.figsize": (FIGURE_WIDTH, FIGURE_HEIGHT),
-        "figure.dpi": 150,
-        "savefig.dpi": 300,
-        "savefig.bbox": "tight",
-        "axes.grid": True,
-        "grid.alpha": 0.3,
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-    })
+    mpl.rcParams.update(
+        {
+            "font.size": FONT_SIZE,
+            "font.family": "serif",
+            "axes.labelsize": FONT_SIZE + 1,
+            "axes.titlesize": FONT_SIZE + 2,
+            "xtick.labelsize": FONT_SIZE - 1,
+            "ytick.labelsize": FONT_SIZE - 1,
+            "legend.fontsize": FONT_SIZE - 1,
+            "figure.figsize": (FIGURE_WIDTH, FIGURE_HEIGHT),
+            "figure.dpi": 150,
+            "savefig.dpi": 300,
+            "savefig.bbox": "tight",
+            "axes.grid": True,
+            "grid.alpha": 0.3,
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+        }
+    )
 
 
 def save_figure(fig, output_dir, name):

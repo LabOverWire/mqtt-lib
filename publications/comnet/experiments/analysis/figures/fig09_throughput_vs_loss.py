@@ -57,16 +57,26 @@ def load_per_packet(results_dir: Path):
     data = {}
     for group in GROUPS:
         exp_dir = results_dir / f"03e_single_segment_g{group}"
-        accepted = {row["label"] for row in csv.DictReader(open(exp_dir / "acceptance.csv")) if row["pass"] == "True"}
+        accepted = {
+            row["label"]
+            for row in csv.DictReader(open(exp_dir / "acceptance.csv"))
+            if row["pass"] == "True"
+        }
         for row in csv.DictReader(open(exp_dir / "manifest.csv")):
-            if row["phase"] != PER_PACKET_PHASE or row["mode"] != PER_PACKET_MODE or row["broker_probe"] == "1":
+            if (
+                row["phase"] != PER_PACKET_PHASE
+                or row["mode"] != PER_PACKET_MODE
+                or row["broker_probe"] == "1"
+            ):
                 continue
             strategy = strategy_of.get(row["config"])
             if strategy is None or row["label"] not in accepted:
                 continue
             result = json.load(open(exp_dir / f"{row['label']}.json"))
             subscribers = result["config"].get("subscribers") or 1
-            data.setdefault((strategy, int(row["loss"])), []).append(result["results"]["throughput_avg"] / subscribers)
+            data.setdefault((strategy, int(row["loss"])), []).append(
+                result["results"]["throughput_avg"] / subscribers
+            )
     return data
 
 
@@ -74,11 +84,17 @@ def compute_ci(values, confidence=0.95):
     mean = np.mean(values)
     if len(values) < 2:
         return mean, 0.0
-    return mean, stats.t.ppf((1 + confidence) / 2, df=len(values) - 1) * stats.sem(values)
+    return mean, stats.t.ppf((1 + confidence) / 2, df=len(values) - 1) * stats.sem(
+        values
+    )
 
 
 def series(data, strategy):
-    points = [(loss, *compute_ci(data[(strategy, loss)])) for loss in LOSS_RATES if (strategy, loss) in data]
+    points = [
+        (loss, *compute_ci(data[(strategy, loss)]))
+        for loss in LOSS_RATES
+        if (strategy, loss) in data
+    ]
     return [np.array(column) for column in zip(*points)] if points else None
 
 
@@ -111,9 +127,18 @@ def main(results_dir: Path, output_dir: Path):
         )
         for loss in x:
             values = per_packet[(strategy, int(loss))]
-            print(f"{strategy} {int(loss)}%: n={len(values)} mean={np.mean(values):.0f}")
+            print(
+                f"{strategy} {int(loss)}%: n={len(values)} mean={np.mean(values):.0f}"
+            )
 
-    ax.plot([], [], linestyle="--", color="grey", alpha=0.5, label="Per-buffer loss on broker egress")
+    ax.plot(
+        [],
+        [],
+        linestyle="--",
+        color="grey",
+        alpha=0.5,
+        label="Per-buffer loss on broker egress",
+    )
     ax.set_yscale("log")
     ax.yaxis.set_major_locator(FixedLocator(Y_TICKS))
     ax.yaxis.set_minor_locator(NullLocator())

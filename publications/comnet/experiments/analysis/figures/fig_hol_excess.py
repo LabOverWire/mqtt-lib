@@ -35,17 +35,33 @@ def main(decomp_path: Path, output_dir: Path):
                 ys.append(c["excess"][0])
                 es.append(c["excess"][1])
         ax1.errorbar(
-            range(len(xs)), ys, yerr=es,
-            fmt=TRANSPORT_MARKERS[tr] + "-", color=TRANSPORT_COLORS[tr],
-            label=TRANSPORT_LABELS[tr], markersize=7, capsize=3, linewidth=1.5,
-            markeredgecolor="white", markeredgewidth=0.7, zorder=3,
+            range(len(xs)),
+            ys,
+            yerr=es,
+            fmt=TRANSPORT_MARKERS[tr] + "-",
+            color=TRANSPORT_COLORS[tr],
+            label=TRANSPORT_LABELS[tr],
+            markersize=7,
+            capsize=3,
+            linewidth=1.5,
+            markeredgecolor="white",
+            markeredgewidth=0.7,
+            zorder=3,
         )
     ax1.set_xlabel("Topics (streams)")
     ax1.set_ylabel("Excess co-occurrence (real coupling)")
     ax1.set_xticks(range(len(TOPICS)))
     ax1.set_xticklabels([str(t) for t in TOPICS])
     ax1.set_ylim(0, 1.0)
-    ax1.text(0.03, 0.06, "more isolated", transform=ax1.transAxes, fontsize=8, style="italic", color="0.4")
+    ax1.text(
+        0.03,
+        0.06,
+        "more isolated",
+        transform=ax1.transAxes,
+        fontsize=8,
+        style="italic",
+        color="0.4",
+    )
     ax1.legend(loc="lower right", framealpha=0.9, fontsize=8)
     ax1.set_title("(a) Isolation vs. topic count (rate 500)", fontsize=9)
 
@@ -59,10 +75,18 @@ def main(decomp_path: Path, output_dir: Path):
                 ys.append(c["null"][0])
                 es.append(c["null"][1])
         ax2.errorbar(
-            range(len(xs)), ys, yerr=es,
-            fmt=TRANSPORT_MARKERS[tr] + "-", color=TRANSPORT_COLORS[tr],
-            label=TRANSPORT_LABELS[tr], markersize=7, capsize=3, linewidth=1.5,
-            markeredgecolor="white", markeredgewidth=0.7, zorder=3,
+            range(len(xs)),
+            ys,
+            yerr=es,
+            fmt=TRANSPORT_MARKERS[tr] + "-",
+            color=TRANSPORT_COLORS[tr],
+            label=TRANSPORT_LABELS[tr],
+            markersize=7,
+            capsize=3,
+            linewidth=1.5,
+            markeredgecolor="white",
+            markeredgewidth=0.7,
+            zorder=3,
         )
     ax2.set_xlabel("Offered rate (msg/s, 8 topics)")
     ax2.set_ylabel("Null co-occurrence (density artifact)")
@@ -77,7 +101,12 @@ def main(decomp_path: Path, output_dir: Path):
 
 if __name__ == "__main__":
     script_dir = Path(__file__).resolve().parent
-    default_decomp = script_dir.parent.parent / "results-v5" / "02c_topic_rate_sweep" / "decomposition.json"
+    default_decomp = (
+        script_dir.parent.parent
+        / "results-v5"
+        / "02c_topic_rate_sweep"
+        / "decomposition.json"
+    )
     default_output = script_dir / "output"
     decomp = Path(sys.argv[1]) if len(sys.argv) > 1 else default_decomp
     output_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else default_output
