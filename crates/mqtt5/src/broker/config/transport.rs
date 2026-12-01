@@ -113,6 +113,7 @@ pub struct WebSocketConfig {
     pub path: String,
     pub subprotocol: String,
     pub use_tls: bool,
+    pub health_path: Option<String>,
 }
 
 impl Default for WebSocketConfig {
@@ -125,6 +126,7 @@ impl Default for WebSocketConfig {
             path: "/mqtt".to_string(),
             subprotocol: "mqtt".to_string(),
             use_tls: false,
+            health_path: None,
         }
     }
 }
@@ -162,6 +164,12 @@ impl WebSocketConfig {
     #[must_use]
     pub fn with_tls(mut self, use_tls: bool) -> Self {
         self.use_tls = use_tls;
+        self
+    }
+
+    #[must_use]
+    pub fn with_health_path(mut self, health_path: impl Into<String>) -> Self {
+        self.health_path = Some(health_path.into());
         self
     }
 }
