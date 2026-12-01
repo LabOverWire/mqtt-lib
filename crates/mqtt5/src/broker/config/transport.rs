@@ -114,6 +114,7 @@ pub struct WebSocketConfig {
     pub subprotocol: String,
     pub use_tls: bool,
     pub health_path: Option<String>,
+    pub allowed_origins: Option<Vec<String>>,
 }
 
 impl Default for WebSocketConfig {
@@ -127,6 +128,7 @@ impl Default for WebSocketConfig {
             subprotocol: "mqtt".to_string(),
             use_tls: false,
             health_path: None,
+            allowed_origins: None,
         }
     }
 }
@@ -170,6 +172,12 @@ impl WebSocketConfig {
     #[must_use]
     pub fn with_health_path(mut self, health_path: impl Into<String>) -> Self {
         self.health_path = Some(health_path.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_allowed_origins(mut self, origins: Vec<String>) -> Self {
+        self.allowed_origins = Some(origins);
         self
     }
 }
