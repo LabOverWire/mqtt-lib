@@ -279,8 +279,10 @@ Both come from Table 4, where the numbers are correct but not explained.
   shows, and the guidelines change with it.
 - The new build may not reproduce a mechanism the text explains (packet counts,
   window sizes). Those passages are rewritten from the new statistics.
-- The extension may be refused. Fallback: rerun only steps 2.1, 2.2 and 2.4,
-  keep Experiment 4 on the old build and say so in one sentence.
+- The extension may be refused. The full rerun goes ahead regardless
+  (decided 2026-12-01). If the deadline cannot be met, the paper is prepared
+  for another journal; the experiments and the text do not change, only the
+  template, the letter and the submission steps.
 - The session scratchpad holds analysis scripts and backups. Step 1.5 moves the
   scripts into the repository before anything else depends on them.
 
