@@ -55,7 +55,6 @@ const LEGACY_STORAGE_VERSION: &str = "1";
 
 /// File-based storage backend; session writes are group-committed to one log
 pub struct FileBackend {
-    directory_lock: Option<std::fs::File>,
     retained_dir: PathBuf,
     queues_dir: PathBuf,
     inflight_dir: PathBuf,
@@ -63,16 +62,6 @@ pub struct FileBackend {
     queues: QueueRegistry,
     write_behind: Arc<WriteBehind>,
     queue_flush: mpsc::Sender<oneshot::Sender<()>>,
-}
-
-impl Drop for FileBackend {
-    fn drop(&mut self) {
-        if let Some(lock) = &self.directory_lock {
-            if let Err(e) = lock.unlock() {
-                warn!("Failed to release storage directory lock: {e}");
-            }
-        }
-    }
 }
 
 impl FileBackend {
@@ -118,10 +107,10 @@ impl FileBackend {
             inflight_dir.clone(),
             Arc::clone(&write_behind),
             flush_rx,
+            directory_lock,
         ));
 
         let backend = Self {
-            directory_lock,
             retained_dir,
             queues_dir,
             inflight_dir,
@@ -239,6 +228,7 @@ impl FileBackend {
         inflight_dir: PathBuf,
         write_behind: Arc<WriteBehind>,
         mut flushes: mpsc::Receiver<oneshot::Sender<()>>,
+        directory_lock: Option<std::fs::File>,
     ) {
         let mut settle = tokio::time::interval(INFLIGHT_SETTLE);
         settle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -259,6 +249,11 @@ impl FileBackend {
             }
         }
         Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
+        if let Some(lock) = directory_lock {
+            if let Err(e) = lock.unlock() {
+                warn!("Failed to release storage directory lock: {e}");
+            }
+        }
     }
 
     async fn write_out(queues_dir: &Path, inflight_dir: &Path, batch: WriteBatch) {
@@ -378,7 +373,10 @@ impl FileBackend {
     /// # Errors
     /// Never fails; session writes are durable before they are acknowledged.
     pub async fn shutdown(&self) -> Result<()> {
-        self.flush_queue_writes().await;
+        let (done_tx, done_rx) = oneshot::channel();
+        if self.queue_flush.send(done_tx).await.is_ok() && done_rx.await.is_err() {
+            warn!("Queue writer stopped before the shutdown flush finished");
+        }
         Ok(())
     }
 

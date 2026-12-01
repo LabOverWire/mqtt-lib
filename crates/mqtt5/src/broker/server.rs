@@ -1162,11 +1162,6 @@ impl MqttBroker {
                         }
                         _ = shutdown_rx.recv() => {
                             debug!("Storage cleanup task shutting down");
-                            if let Some(ref storage) = storage_clone {
-                                if let Err(e) = storage.shutdown().await {
-                                    error!("Storage shutdown error: {e}");
-                                }
-                            }
                             break;
                         }
                     }
@@ -1947,6 +1942,12 @@ impl MqttBroker {
         .await;
         if drained.is_err() {
             warn!("Timed out waiting for connections to finish during shutdown");
+        }
+
+        if let Some(ref storage) = self.storage {
+            if let Err(e) = storage.shutdown().await {
+                error!("Storage shutdown error: {e}");
+            }
         }
 
         #[cfg(feature = "opentelemetry")]
