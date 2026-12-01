@@ -7,10 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [mqtt5 0.55.0] - 2026-12-01
+
+### Breaking
+
+- **`BrokerConfig` has two new public fields, `max_pending_connections` and `max_connect_packet_size`**, and **`WebSocketConfig` has two, `health_path` and `allowed_origins`** (`WebSocketServerConfig` has `health_path`). None of these structs is `#[non_exhaustive]`, so code that builds one with an exhaustive struct literal no longer compiles. Code that uses `..Default::default()` or the builders, and configuration files, are unaffected.
+- **A CONNECT, or an AUTH packet read before CONNACK, larger than 64 KiB is refused by default** (#285). The connection is closed without a CONNACK. A CONNECT that uses a will payload, a password or a username near the MQTT maximum of 65,535 bytes, or large authentication data, needs `max_connect_packet_size` raised (`BrokerConfig::with_max_connect_packet_size`). On QUIC, data streams and datagrams are not read until CONNACK.
+- **The broker limits the connections that have not finished CONNECT to `max_clients / 4`, at least 1, across all listeners** (#285). Over the limit the listeners stop accepting until a connection finishes or ends. Set `max_pending_connections` to change it.
+- **The authentication rate limit applies to the provider the broker uses, including one installed with `MqttBroker::with_auth_provider`, and to enhanced authentication and re-authentication.** With `rate_limit.enabled` on, which is the default, a broker with a custom provider now refuses an address or username after `max_attempts` failures. An application that already wraps its provider in `RateLimitedAuthProvider` is counted by two limiters, so it should stop wrapping or set `rate_limit.enabled` to false. `create_auth_provider` no longer wraps the provider it builds.
+- **`AuthRateLimiter::record_attempt(addr, true)` and `record_attempt_with_username(addr, _, true)` no longer clear the address's count.** A success keeps the failures already counted for the address until they expire with their window. `record_attempt_with_username` still clears the username's count.
+- **`publish`, `subscribe`, `unsubscribe`, `reauthenticate` and `client_id` on `MqttClient` no longer wait while a connect waits for its CONNACK or AUTH** (#395). `publish` at QoS 0 and `subscribe`, `unsubscribe` and `reauthenticate` return `MqttError::NotConnected`, and `publish` at QoS 1 or 2 is queued when the offline queue is on and otherwise returns `MqttError::NotConnected`. Before, they waited for up to the connect timeout.
+
+### Added
+
+- **`AuthProvider::authenticate_enhanced_from` and `reauthenticate_from`** take the client's address. By default they call `authenticate_enhanced` and `reauthenticate`, so existing providers compile and behave as before.
+- **`WebSocketConfig::health_path`** (`with_health_path`, and `"health_path"` in a configuration file) makes the WebSocket and WebSocket TLS listeners answer an HTTP GET or HEAD for that path with `200 OK`, so a load balancer can health-check the port (#285). Unset, nothing changes.
+- **`BrokerConfig::max_pending_connections` and `max_connect_packet_size`**, with `with_max_pending_connections` and `with_max_connect_packet_size`. See Breaking.
+
+### Changed
+
+- **The broker closes connections still in CONNECT, and connections blocked on a write, when it shuts down** (#285). A connection in the CONNECT phase at shutdown is closed without a CONNACK. After shutdown starts, a connection's writes get 1 s in all before it is closed, so a slow client may be cut mid-packet without DISCONNECT 0x8B; its QoS 1 and 2 deliveries are sent again when it reconnects. A CONNACK whose write had already started still completes.
+- **A configuration reload builds a fresh rate limiter only when the rate-limit settings changed.** A reload with the same settings keeps the limiter with its counts and lockouts, and a changed setting starts empty tables.
+
 ### Fixed
 
 - **`allowed_origins` in `websocket_config` and `websocket_tls_config` is applied**. `WebSocketConfig` had no such field, so the key documented for the configuration file was ignored and the broker accepted WebSocket connections from any `Origin`. The list is now read from the file (and set with `WebSocketConfig::with_allowed_origins`), and an upgrade whose `Origin` is missing or not in the list is refused with HTTP 403. Without the key every origin is still accepted.
 - **The SCRAM broker provider keeps the state of each handshake apart by its server nonce instead of by client id**. A second connection that used the same client id while a handshake was pending was refused or discarded that handshake, so the first client's login failed. Each handshake now completes independently.
+- **A QoS 2 publish past PUBREC that is still open on the backup no longer gets lost when a bridge fails back to the primary** (#418). After its 2 s wait for messages in flight, the bridge disconnected from the backup although a QoS 2 exchange had PUBREC but not PUBCOMP, so the backup held the message and the primary never received it. The bridge now waits up to one more keepalive interval for those exchanges, and if one is still open it stays on the backup and tries failback again later.
+- **A subscriber that subscribes while a retained message is published gets it once** (#343). It could get it twice, once from the retained snapshot and once live.
+- **A configuration change that is reloaded manually is applied once** (#428). The file watcher applied the same change again about 5 s later, so everything rebuilt on reload, such as the authentication rate limiter, was rebuilt twice.
+- **A cancelled or timed-out subscribe keeps its packet identifier reserved until its SUBACK arrives or the connection is reset** (#422, MQTT-2.2.1-3). The identifier could be given to the next packet while the server had not answered, so after the counter wrapped a later subscribe could receive the late SUBACK meant for the cancelled one. A timed-out unsubscribe does the same.
+- **A reserved authentication attempt that ends after its window rolled over no longer lowers the new window's count.** Attempts that run at the same time are counted apart from failures, and an attempt whose authentication future is dropped is not counted.
+- **The rate limiter's tables are pruned.** `AuthRateLimiter` sweeps its address and username entries at most once per window and keeps an entry while it is inside its window or its lockout.
+
+## [mqttv5-cli 0.29.18] - 2026-12-01
+
+### Changed
+
+- Requires mqtt5 0.55. See mqtt5 0.55.0.
+
+## [mqtt5-wasm 2.1.15] - 2026-12-01
+
+### Changed
+
+- Requires mqtt5 0.55. See mqtt5 0.55.0.
 
 ## [mqtt5 0.54.1] - 2026-11-30
 
