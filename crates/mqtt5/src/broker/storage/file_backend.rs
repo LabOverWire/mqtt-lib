@@ -308,8 +308,8 @@ impl FileBackend {
                 }
             }
         };
-        requests.close();
         Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
+        requests.close();
         writer_finished.store(true, Ordering::Release);
         drop(directory_lock);
         let waiting = shutdown_reply
