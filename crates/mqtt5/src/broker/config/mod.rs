@@ -43,6 +43,10 @@ fn default_drain_batch() -> usize {
     64
 }
 
+fn default_max_connect_packet_size() -> usize {
+    65_536
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadBalancerConfig {
     pub backends: Vec<String>,
@@ -82,6 +86,8 @@ pub struct BrokerConfig {
     #[serde(skip_serializing_if = "is_unlimited_session_expiry")]
     pub session_expiry_interval: Duration,
     pub max_packet_size: usize,
+    #[serde(default = "default_max_connect_packet_size")]
+    pub max_connect_packet_size: usize,
     pub topic_alias_maximum: u16,
     pub retain_available: bool,
     pub maximum_qos: u8,
@@ -147,6 +153,7 @@ impl std::fmt::Debug for BrokerConfig {
             .field("max_pending_connections", &self.max_pending_connections)
             .field("session_expiry_interval", &self.session_expiry_interval)
             .field("max_packet_size", &self.max_packet_size)
+            .field("max_connect_packet_size", &self.max_connect_packet_size)
             .field("topic_alias_maximum", &self.topic_alias_maximum)
             .field("retain_available", &self.retain_available)
             .field("maximum_qos", &self.maximum_qos)
@@ -219,6 +226,7 @@ impl Default for BrokerConfig {
             max_pending_connections: None,
             session_expiry_interval: Duration::from_secs(u64::from(u32::MAX)),
             max_packet_size: 268_435_456,
+            max_connect_packet_size: default_max_connect_packet_size(),
             topic_alias_maximum: 65535,
             retain_available: true,
             maximum_qos: 2,
@@ -311,6 +319,17 @@ impl BrokerConfig {
     pub fn with_max_packet_size(mut self, size: usize) -> Self {
         self.max_packet_size = size;
         self
+    }
+
+    #[must_use]
+    pub fn with_max_connect_packet_size(mut self, size: usize) -> Self {
+        self.max_connect_packet_size = size;
+        self
+    }
+
+    #[must_use]
+    pub fn connect_packet_limit(&self) -> usize {
+        self.max_connect_packet_size.min(self.max_packet_size)
     }
 
     #[must_use]
@@ -488,6 +507,12 @@ impl BrokerConfig {
             ));
         }
 
+        if self.max_connect_packet_size == 0 {
+            return Err(crate::error::MqttError::Configuration(
+                "max_connect_packet_size must be greater than 0".to_string(),
+            ));
+        }
+
         if self.maximum_qos > 2 {
             return Err(crate::error::MqttError::Configuration(
                 "maximum_qos must be 0, 1, or 2".to_string(),
@@ -657,6 +682,10 @@ mod tests {
 
         config.max_packet_size = 1024;
         config.maximum_qos = 3;
+        assert!(config.validate().is_err());
+
+        config.maximum_qos = 2;
+        config.max_connect_packet_size = 0;
         assert!(config.validate().is_err());
     }
 

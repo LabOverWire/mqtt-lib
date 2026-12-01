@@ -935,7 +935,7 @@ impl ClientHandler {
     }
 
     async fn negotiate_connect(&mut self) -> Result<PendingConnect> {
-        let max_size = self.max_packet_size();
+        let max_size = self.config.connect_packet_limit();
         let packet = Self::read_control_packet(
             &mut self.transport,
             5,
@@ -967,7 +967,6 @@ impl ClientHandler {
             return Ok(accepted);
         }
         loop {
-            let max_size = self.max_packet_size();
             let packet = Self::read_control_packet(
                 &mut self.transport,
                 self.protocol_version,
