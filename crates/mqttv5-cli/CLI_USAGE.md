@@ -1265,6 +1265,7 @@ The backend URL scheme must match the transport the client should use for the ba
   "quic_max_streams": number | null,
   "fallback_protocols": ["tcp" | "tls" | "quic" | "quicsecure"],
   "fallback_tcp": boolean,
+  "allow_fallback_credentials_without_tls": boolean,
   "alpn_protocols": ["string"] | null,
   "try_private": boolean,
   "clean_start": false,
@@ -1308,6 +1309,7 @@ The backend URL scheme must match the transport the client should use for the ba
 | `quic_max_streams` | `number\|null` | Maximum concurrent QUIC streams | `null` (QUIC transport default) |
 | `fallback_protocols` | `string[]` | Protocols tried in order after `protocol` fails `connection_retries` times | `[]` |
 | `fallback_tcp` | `boolean` | Try `"tcp"` after the `fallback_protocols` | `false` |
+| `allow_fallback_credentials_without_tls` | `boolean` | Allow `password` to be sent over a plain TCP fallback (`fallback_tcp`, or `"tcp"` in `fallback_protocols`) when `protocol` is encrypted. Without it a bridge with an encrypted `protocol`, a plain TCP fallback and a `password` is refused at startup. A username alone is allowed. `use_tls` makes `"tcp"` fallbacks use TLS, so they are not plain | `false` |
 | `alpn_protocols` | `string[]\|null` | ALPN protocols (e.g., `["x-amzn-mqtt-ca"]` for AWS IoT) | `null` |
 | `try_private` | `boolean` | Send bridge user property (Mosquitto compatible) | `true` |
 | `clean_start` | `boolean` | Must be `false`: the bridge acknowledges a remote message only after routing it locally, which needs a persistent session | `false` |
@@ -1640,6 +1642,11 @@ Requirements:
 - Exponential backoff: delay = initial_delay \* (multiplier ^ attempt)
 - Default: 5s -> 10s -> 20s -> 40s -> ... -> 300s (max)
 - Resets to initial delay after successful connection
+
+**Fallback Protocols and Credentials:**
+
+- After `connection_retries` failed attempts with `protocol`, the `fallback_protocols` are tried in order, then `"tcp"` when `fallback_tcp` is set
+- A plain TCP fallback from an encrypted `protocol` (`"tls"`, `"quic"`, `"quicsecure"`) would send the CONNECT password unencrypted, so a bridge configured that way with a `password` is refused at startup unless `allow_fallback_credentials_without_tls` is `true`
 
 **Backup Brokers:**
 
