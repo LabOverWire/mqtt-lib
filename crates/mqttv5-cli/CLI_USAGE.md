@@ -1187,7 +1187,8 @@ Every field is optional. Any field omitted from the file falls back to the defau
   "path": "string",
   "subprotocol": "string",
   "use_tls": boolean,
-  "allowed_origins": ["string"] | null
+  "allowed_origins": ["string"] | null,
+  "health_path": "string" | null
 }
 ```
 
@@ -1198,6 +1199,7 @@ Every field is optional. Any field omitted from the file falls back to the defau
 | `subprotocol` | `string` | WebSocket subprotocol | `"mqtt"` |
 | `use_tls` | `boolean` | Use TLS for WebSocket | `false` |
 | `allowed_origins` | `string[]\|null` | Allowed Origin headers for CSWSH prevention (null = all origins allowed) | `null` |
+| `health_path` | `string\|null` | Path answered with `200 OK` (body `OK`, no body for HEAD) to HTTP GET and HEAD requests without a WebSocket upgrade, then the connection is closed; for load balancer health checks such as AWS ALB. Must start with `/` and differ from `path` (null = every request goes to the WebSocket handshake) | `null` |
 
 ### StorageConfig
 
