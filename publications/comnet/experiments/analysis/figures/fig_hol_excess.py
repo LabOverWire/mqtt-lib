@@ -49,7 +49,7 @@ def main(decomp_path: Path, output_dir: Path):
             zorder=3,
         )
     ax1.set_xlabel("Topics (streams)")
-    ax1.set_ylabel("Excess co-occurrence (real coupling)")
+    ax1.set_ylabel("Excess co-occurrence $E$")
     ax1.set_xticks(range(len(TOPICS)))
     ax1.set_xticklabels([str(t) for t in TOPICS])
     ax1.set_ylim(0, 1.0)
@@ -63,7 +63,7 @@ def main(decomp_path: Path, output_dir: Path):
         color="0.4",
     )
     ax1.legend(loc="lower right", framealpha=0.9, fontsize=8)
-    ax1.set_title("(a) Isolation vs. topic count (rate 500)", fontsize=9)
+    ax1.set_title("(a) Excess vs. topic count (500 msg/s)", fontsize=9)
 
     for tr in TRANSPORT_ORDER:
         cells = d["rate"].get(tr, {})
@@ -89,11 +89,11 @@ def main(decomp_path: Path, output_dir: Path):
             zorder=3,
         )
     ax2.set_xlabel("Offered rate (msg/s, 8 topics)")
-    ax2.set_ylabel("Null co-occurrence (density artifact)")
+    ax2.set_ylabel("Chance level $R_0$")
     ax2.set_xticks(range(len(RATES)))
     ax2.set_xticklabels([str(r) for r in RATES])
     ax2.set_ylim(0, 0.6)
-    ax2.set_title("(b) Density confound vs. rate", fontsize=9)
+    ax2.set_title("(b) Chance level vs. offered rate", fontsize=9)
 
     fig.tight_layout()
     save_figure(fig, output_dir, "fig_hol_excess")

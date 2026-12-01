@@ -230,3 +230,6 @@ publications/comnet/*.synctex.gz
 # Submission artifacts
 /submission/
 submission.zip
+
+# Response letter quotes confidential reviewer comments
+publications/comnet/submission/response_letter.md

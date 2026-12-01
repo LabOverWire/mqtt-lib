@@ -12,7 +12,7 @@ TRANSPORT_COLORS = {
 
 TRANSPORT_LABELS = {
     "tcp": "TCP",
-    "quic-control": "QUIC control",
+    "quic-control": "QUIC control-only",
     "quic-pertopic": "QUIC per-topic",
     "quic-perpub": "QUIC per-publish",
 }
@@ -48,7 +48,7 @@ THROUGHPUT_COLORS = {
 THROUGHPUT_LABELS = {
     "tcp": "TCP",
     "tls": "TCP+TLS 1.3",
-    "quic-control-only": "QUIC control",
+    "quic-control-only": "QUIC control-only",
     "quic-per-topic": "QUIC per-topic",
     "quic-per-publish": "QUIC per-publish",
 }

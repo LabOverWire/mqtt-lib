@@ -103,7 +103,9 @@ def main(results_dir: Path, output_dir: Path):
     per_buffer = load_per_buffer(results_dir)
     per_packet = load_per_packet(results_dir)
 
-    fig, ax = plt.subplots(figsize=(7, 4))
+    fig, (ax, ratio_ax) = plt.subplots(
+        2, 1, figsize=(7, 6.4), height_ratios=[3, 2], sharex=True
+    )
     for strategy in THROUGHPUT_ORDER:
         color = THROUGHPUT_COLORS[strategy]
         reference = series(per_buffer, strategy)
@@ -145,11 +147,52 @@ def main(results_dir: Path, output_dir: Path):
     ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value / 1000:g}K"))
     ax.set_ylim(Y_TICKS[0], 80000)
     ax.set_ylabel("Delivered throughput (unique msg/s)")
-    ax.set_xlabel("Packet Loss Rate (%)")
-    ax.set_xticks(LOSS_RATES)
-    ax.set_xticklabels(LOSS_LABELS)
     ax.legend(loc="best", framealpha=0.9)
-    ax.set_title("Delivered Throughput vs. Packet Loss Rate (QoS 0)")
+    ax.set_title("(a) Delivered throughput", fontsize=10)
+
+    quic_color = THROUGHPUT_COLORS["quic-control-only"]
+    for data, style, label, offset in (
+        (per_packet, "-", "Per-packet loss", -11),
+        (per_buffer, "--", "Per-buffer loss on broker egress", 7),
+    ):
+        ratios = [
+            float(
+                np.mean(data[("quic-control-only", loss)])
+                / np.mean(data[("tls", loss)])
+            )
+            for loss in LOSS_RATES
+        ]
+        print(f"quic/tls {label}: " + " ".join(f"{r:.2f}" for r in ratios))
+        ratio_ax.plot(
+            LOSS_RATES,
+            ratios,
+            linestyle=style,
+            marker=THROUGHPUT_MARKERS["quic-control-only"],
+            color=quic_color,
+            alpha=1.0 if style == "-" else 0.55,
+            linewidth=1.5,
+            markersize=5,
+            label=label,
+        )
+        for loss, ratio in zip(LOSS_RATES, ratios):
+            ratio_ax.annotate(
+                f"{ratio:.2f}",
+                (loss, ratio),
+                xytext=(0, offset),
+                textcoords="offset points",
+                ha="center",
+                fontsize=8,
+            )
+    ratio_ax.axhline(1.0, color="0.5", linewidth=0.8)
+    ratio_ax.set_ylim(0.8, 3.4)
+    ratio_ax.set_ylabel("QUIC control-only / TCP+TLS")
+    ratio_ax.set_xlabel("Packet loss rate")
+    ratio_ax.set_xticks(LOSS_RATES)
+    ratio_ax.set_xticklabels(LOSS_LABELS)
+    ratio_ax.legend(loc="upper left", framealpha=0.9)
+    ratio_ax.set_title(
+        "(b) QUIC control-only's throughput relative to TCP+TLS", fontsize=10
+    )
 
     fig.tight_layout()
     save_figure(fig, output_dir, "fig09_throughput_vs_loss")
