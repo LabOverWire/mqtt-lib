@@ -86,12 +86,12 @@ pub struct FileBackend {
     queues: QueueRegistry,
     write_behind: Arc<WriteBehind>,
     queue_writer: mpsc::Sender<WriterRequest>,
-    writer_finished: Arc<AtomicBool>,
+    final_batch_taken: Arc<AtomicBool>,
 }
 
 impl Drop for FileBackend {
     fn drop(&mut self) {
-        if self.writer_finished.load(Ordering::Acquire) || self.queue_writer.is_closed() {
+        if self.final_batch_taken.load(Ordering::Acquire) || self.queue_writer.is_closed() {
             let unwritten = self.write_behind.take_batch();
             let (queued, inflight) = (unwritten.queue.len(), unwritten.inflight.len());
             if queued + inflight > 0 {
@@ -151,14 +151,14 @@ impl FileBackend {
 
         let write_behind = Arc::new(WriteBehind::default());
         let (writer_tx, writer_rx) = mpsc::channel(4);
-        let writer_finished = Arc::new(AtomicBool::new(false));
+        let final_batch_taken = Arc::new(AtomicBool::new(false));
         tokio::spawn(Self::run_queue_writer(
             queues_dir.clone(),
             inflight_dir.clone(),
             Arc::clone(&write_behind),
             writer_rx,
             directory_lock.clone(),
-            Arc::clone(&writer_finished),
+            Arc::clone(&final_batch_taken),
         ));
 
         let backend = Self {
@@ -170,7 +170,7 @@ impl FileBackend {
             queues: QueueRegistry::new(limits, Some(Arc::clone(&write_behind))),
             write_behind,
             queue_writer: writer_tx,
-            writer_finished,
+            final_batch_taken,
         };
         backend.scan_queues().await?;
 
@@ -282,7 +282,7 @@ impl FileBackend {
         write_behind: Arc<WriteBehind>,
         mut requests: mpsc::Receiver<WriterRequest>,
         directory_lock: Option<Arc<DirectoryLock>>,
-        writer_finished: Arc<AtomicBool>,
+        final_batch_taken: Arc<AtomicBool>,
     ) {
         let mut settle = tokio::time::interval(INFLIGHT_SETTLE);
         settle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -308,9 +308,10 @@ impl FileBackend {
                 }
             }
         };
-        Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
+        let final_batch = write_behind.take_batch();
+        final_batch_taken.store(true, Ordering::Release);
+        Self::write_out(&queues_dir, &inflight_dir, final_batch).await;
         requests.close();
-        writer_finished.store(true, Ordering::Release);
         drop(directory_lock);
         let waiting = shutdown_reply
             .into_iter()
@@ -450,7 +451,7 @@ impl FileBackend {
             return Ok(());
         }
         let unwritten = self.write_behind.pending_writes();
-        match (unwritten, self.writer_finished.load(Ordering::Acquire)) {
+        match (unwritten, self.final_batch_taken.load(Ordering::Acquire)) {
             (0, _) => debug!("Queue writer already stopped; nothing is left to write"),
             (_, true) => warn!(
                 unwritten,
