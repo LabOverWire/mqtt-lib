@@ -136,7 +136,7 @@ async fn event_handler_survives_manual_reload_of_changed_config() {
 }
 
 #[tokio::test]
-async fn event_handler_survives_manual_reload_of_unchanged_config() {
+async fn control_event_handler_survives_manual_reload_of_unchanged_config() {
     let (before, after) = connects_seen_after_manual_reload(false).await;
     assert_eq!(before, 1, "control: handler sees the connect before reload");
     assert_eq!(after, 2, "handler sees the connect after reload");
