@@ -26,7 +26,7 @@ use crate::time::Duration;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use super::events::BrokerEventHandler;
@@ -212,8 +212,8 @@ impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
             bind_addresses: vec![
-                "0.0.0.0:1883".parse().unwrap(),
-                "[::]:1883".parse().unwrap(),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 1883)),
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 1883)),
             ],
             max_clients: 10000,
             max_pending_connections: None,
@@ -500,6 +500,32 @@ impl BrokerConfig {
             ));
         }
 
+        for ws in [&self.websocket_config, &self.websocket_tls_config]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(health_path) = &ws.health_path {
+                if !health_path.starts_with('/') {
+                    return Err(crate::error::MqttError::Configuration(format!(
+                        "WebSocket health_path '{health_path}' must start with '/'"
+                    )));
+                }
+                if health_path
+                    .chars()
+                    .any(|c| c == '?' || c == '#' || c.is_whitespace() || c.is_control())
+                {
+                    return Err(crate::error::MqttError::Configuration(format!(
+                        "WebSocket health_path '{health_path}' must be a plain path without a query, fragment or whitespace"
+                    )));
+                }
+                if *health_path == ws.path {
+                    return Err(crate::error::MqttError::Configuration(format!(
+                        "WebSocket health_path '{health_path}' must differ from the WebSocket path"
+                    )));
+                }
+            }
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut seen_names = std::collections::HashSet::with_capacity(self.bridges.len());
@@ -731,6 +757,57 @@ mod tests {
         assert_eq!(ws.bind_addresses[0].to_string(), "0.0.0.0:8443");
         assert_eq!(ws.path, "/ws");
         assert!(ws.use_tls);
+        assert_eq!(ws.health_path, None);
+    }
+
+    #[test]
+    fn websocket_health_path_defaults_to_none_when_absent_from_the_config_file() {
+        let config: BrokerConfig = serde_json::from_str(
+            r#"{"websocket_config": {"bind_addresses": ["127.0.0.1:8080"], "path": "/mqtt"}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.websocket_config.unwrap().health_path, None);
+    }
+
+    #[test]
+    fn websocket_health_path_is_read_from_the_config_file() {
+        let config: BrokerConfig =
+            serde_json::from_str(r#"{"websocket_tls_config": {"health_path": "/health"}}"#)
+                .unwrap();
+        assert_eq!(
+            config.websocket_tls_config.unwrap().health_path.as_deref(),
+            Some("/health")
+        );
+    }
+
+    #[test]
+    fn websocket_health_path_must_start_with_a_slash() {
+        let config = BrokerConfig::default()
+            .with_websocket(WebSocketConfig::new().with_health_path("health"));
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn websocket_health_path_must_differ_from_the_websocket_path() {
+        let config = BrokerConfig::default()
+            .with_websocket_tls(WebSocketConfig::new().with_health_path("/mqtt"));
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn websocket_health_path_must_be_a_plain_path() {
+        for health_path in ["/health?x", "/health#x", "/he alth"] {
+            let config = BrokerConfig::default()
+                .with_websocket(WebSocketConfig::new().with_health_path(health_path));
+            assert!(config.validate().is_err(), "{health_path} was accepted");
+        }
+    }
+
+    #[test]
+    fn websocket_health_path_is_accepted_when_valid() {
+        let config = BrokerConfig::default()
+            .with_websocket(WebSocketConfig::new().with_health_path("/health"));
+        assert!(config.validate().is_ok());
     }
 
     #[test]

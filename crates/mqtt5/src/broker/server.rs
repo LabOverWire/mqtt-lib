@@ -16,7 +16,7 @@ use crate::broker::sys_topics::{BrokerStats, SysTopicsProvider};
 use crate::broker::tls_acceptor::{accept_tls_connection, TlsAcceptorConfig};
 use crate::broker::transport::BrokerTransport;
 #[cfg(feature = "transport-websocket")]
-use crate::broker::websocket_server::{accept_websocket_connection, WebSocketServerConfig};
+use crate::broker::websocket_server::{accept_websocket_or_health_check, WebSocketServerConfig};
 use crate::error::{MqttError, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -685,9 +685,12 @@ impl MqttBroker {
                 return Ok((Vec::new(), None));
             }
             bind_result.warn_partial_failures("WebSocket");
-            let server_config = WebSocketServerConfig::new()
-                .with_path(ws_config.path.clone())
-                .with_subprotocol(ws_config.subprotocol.clone());
+            let server_config = WebSocketServerConfig {
+                health_path: ws_config.health_path.clone(),
+                ..WebSocketServerConfig::new()
+                    .with_path(ws_config.path.clone())
+                    .with_subprotocol(ws_config.subprotocol.clone())
+            };
             Ok((bind_result.successful, Some(server_config)))
         } else {
             Ok((Vec::new(), None))
@@ -734,9 +737,12 @@ impl MqttBroker {
                 }
                 bind_result.warn_partial_failures("WebSocket TLS");
 
-                let server_config = WebSocketServerConfig::new()
-                    .with_path(ws_tls_config.path.clone())
-                    .with_subprotocol(ws_tls_config.subprotocol.clone());
+                let server_config = WebSocketServerConfig {
+                    health_path: ws_tls_config.health_path.clone(),
+                    ..WebSocketServerConfig::new()
+                        .with_path(ws_tls_config.path.clone())
+                        .with_subprotocol(ws_tls_config.subprotocol.clone())
+                };
 
                 Ok((bind_result.successful, Some(server_config), Some(acceptor)))
             } else {
@@ -1248,11 +1254,12 @@ impl MqttBroker {
                                             _ = shutdown_rx.recv() => return,
                                             handshake = tokio::time::timeout(
                                                 HANDSHAKE_TIMEOUT,
-                                                accept_websocket_connection(tcp_stream, &ws_cfg, addr),
+                                                accept_websocket_or_health_check(tcp_stream, &ws_cfg, addr),
                                             ) => handshake,
                                         };
                                         let ws_stream = match handshake {
-                                            Ok(Ok(ws_stream)) => ws_stream,
+                                            Ok(Ok(Some(ws_stream))) => ws_stream,
+                                            Ok(Ok(None)) => return,
                                             Ok(Err(e)) => {
                                                 error!("WebSocket handshake failed: {e}");
                                                 return;
@@ -1355,7 +1362,7 @@ impl MqttBroker {
                                             let tls_stream = accept_tls_connection(&acc_clone, tcp_stream, addr)
                                                 .await
                                                 .map_err(|e| format!("TLS handshake failed for WebSocket: {e}"))?;
-                                            accept_websocket_connection(tls_stream, &cfg_clone, addr)
+                                            accept_websocket_or_health_check(tls_stream, &cfg_clone, addr)
                                                 .await
                                                 .map_err(|e| format!("WebSocket TLS handshake failed: {e}"))
                                         });
@@ -1365,7 +1372,8 @@ impl MqttBroker {
                                             handshake = handshake => handshake,
                                         };
                                         match handshake {
-                                            Ok(Ok(ws_stream)) => {
+                                            Ok(Ok(None)) => {}
+                                            Ok(Ok(Some(ws_stream))) => {
                                                 let cfg = state_clone.snapshot_config();
                                                 let auth = state_clone.snapshot_auth();
                                                 let handler = ClientHandler::new(

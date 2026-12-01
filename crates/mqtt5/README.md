@@ -323,6 +323,8 @@ let config = BrokerConfig::default()
     );
 ```
 
+Load balancers that health-check with plain HTTP (for example AWS ALB) can probe the WebSocket and WSS listeners when a health path is set: `WebSocketConfig::default().with_health_path("/health")` answers `GET /health` and `HEAD /health` without a WebSocket upgrade with `200 OK` and closes the connection. Every other request still goes to the WebSocket handshake. The health path must start with `/` and differ from the WebSocket path.
+
 The broker requires at least one client-facing listener (TCP, TLS, WebSocket, WSS, or QUIC); building with none configured returns an error.
 
 #### `$SYS` Monitoring Topics
