@@ -46,6 +46,10 @@ enum QuicAdmission {
     ShuttingDown,
 }
 
+fn handler_finished_normally(error: &MqttError) -> bool {
+    error.is_normal_disconnect() || matches!(error, MqttError::ServerShuttingDown)
+}
+
 fn disable_nagle(stream: &TcpStream, addr: std::net::SocketAddr) {
     if let Err(e) = stream.set_nodelay(true) {
         warn!(addr = %addr, "failed to set TCP_NODELAY on accepted socket: {e}");
@@ -1280,7 +1284,7 @@ impl MqttBroker {
                                         let outcome = handler.run().await;
                                         drop(connection);
                                         if let Err(e) = outcome {
-                                            if e.is_normal_disconnect() {
+                                            if handler_finished_normally(&e) {
                                                 debug!("Client handler finished");
                                             } else {
                                                 warn!("Client handler error: {e}");
@@ -1387,7 +1391,7 @@ impl MqttBroker {
                                                 let outcome = handler.run().await;
                                                 drop(connection);
                                                 if let Err(e) = outcome {
-                                                    if e.is_normal_disconnect() {
+                                                    if handler_finished_normally(&e) {
                                                         debug!("Client handler finished");
                                                     } else {
                                                         warn!("Client handler error: {e}");
@@ -1494,7 +1498,7 @@ impl MqttBroker {
                                         let outcome = handler.run().await;
                                         drop(connection);
                                         if let Err(e) = outcome {
-                                            if e.is_normal_disconnect() {
+                                            if handler_finished_normally(&e) {
                                                 debug!("Client handler finished");
                                             } else {
                                                 warn!("Client handler error: {e}");
@@ -1535,7 +1539,14 @@ impl MqttBroker {
                     let Some(()) = state.wait_for_pending_room(&mut shutdown_rx_quic, "QUIC").await else {
                         break;
                     };
+                    let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
+                        biased;
+                        _ = shutdown_rx_quic.recv() => {
+                            debug!("QUIC accept task shutting down");
+                            break;
+                        }
+
                         incoming = quic_endpoint.accept() => {
                             let Some(incoming) = incoming else {
                                 debug!("QUIC endpoint closed");
@@ -1548,8 +1559,14 @@ impl MqttBroker {
                             };
                             let peer_addr = incoming.remote_address();
                             let state = state.clone();
+                            let mut shutdown_rx = next_shutdown_rx;
                             tokio::spawn(async move {
-                                let connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+                                let handshake = tokio::select! {
+                                    biased;
+                                    _ = shutdown_rx.recv() => return,
+                                    handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming) => handshake,
+                                };
+                                let connection = match handshake {
                                     Ok(Ok(conn)) => conn,
                                     Ok(Err(e)) => {
                                         debug!("QUIC handshake failed from {peer_addr}: {e}");
@@ -1584,7 +1601,7 @@ impl MqttBroker {
                                         storage: state.storage,
                                         stats: state.stats,
                                         resource_monitor: state.resource_monitor,
-                                        shutdown_rx: state.shutdown_tx.subscribe(),
+                                        shutdown_rx,
                                         connection_alive: state.connections,
                                     },
                                     pending,
@@ -1592,11 +1609,6 @@ impl MqttBroker {
                                 )
                                 .await;
                             });
-                        }
-
-                        _ = shutdown_rx_quic.recv() => {
-                            debug!("QUIC accept task shutting down");
-                            break;
                         }
                     }
                 }
@@ -1652,7 +1664,7 @@ impl MqttBroker {
         let outcome = handler.run().await;
         drop(connection);
         if let Err(e) = outcome {
-            if e.is_normal_disconnect() {
+            if handler_finished_normally(&e) {
                 debug!("Cluster client handler finished");
             } else {
                 warn!("Cluster client handler error: {e}");
@@ -1739,7 +1751,7 @@ impl MqttBroker {
                                             let outcome = handler.run().await;
                                             drop(connection);
                                             if let Err(e) = outcome {
-                                                if e.is_normal_disconnect() {
+                                                if handler_finished_normally(&e) {
                                                     debug!("Cluster client handler finished");
                                                 } else {
                                                     warn!("Cluster client handler error: {e}");
@@ -1784,7 +1796,14 @@ impl MqttBroker {
                     let Some(()) = state.wait_for_pending_room(&mut shutdown_rx_quic_cluster, "Cluster QUIC").await else {
                         break;
                     };
+                    let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
+                        biased;
+                        _ = shutdown_rx_quic_cluster.recv() => {
+                            debug!("Cluster QUIC accept task shutting down");
+                            break;
+                        }
+
                         incoming = cluster_quic_endpoint.accept() => {
                             let Some(incoming) = incoming else {
                                 debug!("Cluster QUIC endpoint closed");
@@ -1797,8 +1816,14 @@ impl MqttBroker {
                             };
                             let peer_addr = incoming.remote_address();
                             let state = state.clone();
+                            let mut shutdown_rx = next_shutdown_rx;
                             tokio::spawn(async move {
-                                let connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+                                let handshake = tokio::select! {
+                                    biased;
+                                    _ = shutdown_rx.recv() => return,
+                                    handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming) => handshake,
+                                };
+                                let connection = match handshake {
                                     Ok(Ok(conn)) => conn,
                                     Ok(Err(e)) => {
                                         debug!("Cluster QUIC handshake failed from {peer_addr}: {e}");
@@ -1833,7 +1858,7 @@ impl MqttBroker {
                                         storage: state.storage,
                                         stats: state.stats,
                                         resource_monitor: state.resource_monitor,
-                                        shutdown_rx: state.shutdown_tx.subscribe(),
+                                        shutdown_rx,
                                         connection_alive: state.connections,
                                     },
                                     pending,
@@ -1841,11 +1866,6 @@ impl MqttBroker {
                                 )
                                 .await;
                             });
-                        }
-
-                        _ = shutdown_rx_quic_cluster.recv() => {
-                            debug!("Cluster QUIC accept task shutting down");
-                            break;
                         }
                     }
                 }
@@ -1951,7 +1971,14 @@ impl MqttBroker {
                     let Some(()) = state.wait_for_pending_room(&mut shutdown_rx_tcp, "TCP").await else {
                         break;
                     };
+                    let next_shutdown_rx = state.shutdown_tx.subscribe();
                     tokio::select! {
+                        biased;
+                        _ = shutdown_rx_tcp.recv() => {
+                            debug!("TCP accept task shutting down");
+                            break;
+                        }
+
                         accept_result = listener.accept() => {
                             match accept_result {
                                 Ok((stream, addr)) => {
@@ -1979,7 +2006,7 @@ impl MqttBroker {
                                         state.storage.clone(),
                                         Arc::clone(&state.stats),
                                         Arc::clone(&state.resource_monitor),
-                                        state.shutdown_tx.subscribe(),
+                                        next_shutdown_rx,
                                     )
                                     .with_pending_connection(pending);
 
@@ -1988,7 +2015,7 @@ impl MqttBroker {
                                         let outcome = handler.run().await;
                                         drop(connection);
                                         if let Err(e) = outcome {
-                                            if e.is_normal_disconnect() {
+                                            if handler_finished_normally(&e) {
                                                 debug!("Client handler finished");
                                             } else {
                                                 warn!("Client handler error: {e}");
@@ -2001,10 +2028,6 @@ impl MqttBroker {
                                     tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                                 }
                             }
-                        }
-                        _ = shutdown_rx_tcp.recv() => {
-                            debug!("TCP accept task shutting down");
-                            break;
                         }
                     }
                 }
