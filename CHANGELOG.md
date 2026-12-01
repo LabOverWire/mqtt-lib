@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`allowed_origins` in `websocket_config` and `websocket_tls_config` is applied**. `WebSocketConfig` had no such field, so the key documented for the configuration file was ignored and the broker accepted WebSocket connections from any `Origin`. The list is now read from the file (and set with `WebSocketConfig::with_allowed_origins`), and an upgrade whose `Origin` is missing or not in the list is refused with HTTP 403. Without the key every origin is still accepted.
 - **The SCRAM broker provider keeps the state of each handshake apart by its server nonce instead of by client id**. A second connection that used the same client id while a handshake was pending was refused or discarded that handshake, so the first client's login failed. Each handshake now completes independently.
 
 ## [mqtt5 0.54.1] - 2026-11-30
