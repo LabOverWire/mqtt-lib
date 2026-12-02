@@ -652,6 +652,7 @@ pub struct BridgeConnection {
     failing_back: AtomicBool,
     /// Failbacks in a row that ended on a backup again, each doubling the wait before the next
     failed_failbacks: AtomicU32,
+    configuration_error_in_round: AtomicBool,
     /// Message counters for stats
     messages_sent: Arc<AtomicU64>,
     messages_received: Arc<AtomicU64>,
@@ -706,6 +707,7 @@ impl BridgeConnection {
             failback: Arc::new(Notify::new()),
             failing_back: AtomicBool::new(false),
             failed_failbacks: AtomicU32::new(0),
+            configuration_error_in_round: AtomicBool::new(false),
             messages_sent: Arc::new(AtomicU64::new(0)),
             messages_received: Arc::new(AtomicU64::new(0)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
@@ -1051,7 +1053,8 @@ impl BridgeConnection {
         }
 
         if let Err(e) = self.configure_quic_tls().await {
-            self.update_error_stats(e.to_string()).await;
+            warn!("Bridge '{}' QUIC TLS setup failed: {e}", self.config.name);
+            self.update_configuration_error_stats(e.to_string()).await;
             return Err(e);
         }
 
@@ -1142,6 +1145,8 @@ impl BridgeConnection {
         options: &ConnectOptions,
     ) -> Result<(ConnectedBroker, Vec<BridgeProtocol>)> {
         let max_retries = self.config.connection_retries.max(1);
+        self.configuration_error_in_round
+            .store(false, Ordering::Relaxed);
 
         for attempt in 1..=max_retries {
             if let Ok(broker) = self
@@ -1844,7 +1849,15 @@ impl BridgeConnection {
         stats.connected = false;
         self.link.send_replace(false);
         stats.connected_since = None;
-        stats.last_error = Some(error);
+        if !self.configuration_error_in_round.load(Ordering::Relaxed) {
+            stats.last_error = Some(error);
+        }
+    }
+
+    async fn update_configuration_error_stats(&self, error: String) {
+        self.update_error_stats(error).await;
+        self.configuration_error_in_round
+            .store(true, Ordering::Relaxed);
     }
 
     /// Gets current statistics
