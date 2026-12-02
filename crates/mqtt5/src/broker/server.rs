@@ -1959,6 +1959,15 @@ impl MqttBroker {
             warn!("Timed out publishing pending delayed wills during shutdown");
         }
 
+        let removals_settled = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.router.settle_retained_removals(),
+        )
+        .await;
+        if removals_settled.is_err() {
+            warn!("Timed out writing expired retained message removals during shutdown");
+        }
+
         if let Some(ref storage) = self.storage {
             if let Err(e) = storage.shutdown().await {
                 error!("Storage shutdown error: {e}");
