@@ -49,7 +49,7 @@ async fn reload_with_an_invalid_config_keeps_the_running_bridge() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reload_with_a_valid_config_replaces_the_running_bridge() {
+async fn control_reload_with_a_valid_config_replaces_the_running_bridge() {
     let manager = BridgeManager::new(Arc::new(MessageRouter::new()));
     manager.add_bridge(bridge_config("reload")).unwrap();
 
