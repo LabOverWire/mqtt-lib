@@ -5,7 +5,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
-from revision_runs import RESULTS, cell_runs
+from rerun_data import HOL_ARMS, find, good_runs, run
 from strip_panels import strip_panel
 from style import (
     TRANSPORT_COLORS,
@@ -15,6 +15,7 @@ from style import (
     save_figure,
 )
 
+PHASES = ("holpayload",)
 SIZES = [64, 256, 1024, 4096]
 SIZE_TITLES = [
     "64 B (2000 msg/s)",
@@ -24,20 +25,11 @@ SIZE_TITLES = [
 ]
 SIZE_TICKS = ["64 B", "256 B", "1 KB", "4 KB"]
 LOSSES = [1, 5]
-ARMS = [
-    ("tcp", "tcp"),
-    ("quic-ctl", "quic-control"),
-    ("quic-ptopic", "quic-pertopic"),
-    ("quic-ppub", "quic-perpub"),
-]
 OVERLOAD_SHARE = 0.95
 
 
-def main(output_dir: Path):
+def draw(data, output_dir: Path):
     apply_style()
-    cells = cell_runs(
-        [RESULTS / f"03j_payload_g{g}" for g in (1, 2, 3)], with_order=True
-    )
     fig = plt.figure(figsize=(7.2, 5.0))
     grid = fig.add_gridspec(3, 4, height_ratios=[1, 1, 0.85])
 
@@ -45,14 +37,14 @@ def main(output_dir: Path):
         for col, size in enumerate(SIZES):
             ax = fig.add_subplot(grid[row, col])
             arms = []
-            for arm, style_key in ARMS:
-                runs = cells[f"payload_single_{arm}_p{size}_loss{loss}pct"]
+            for config, style_key in HOL_ARMS:
+                runs = good_runs(find(data, "holpayload", config, loss, payload=size))
                 arms.append(
                     (
                         TRANSPORT_LABELS[style_key],
                         TRANSPORT_COLORS[style_key],
                         TRANSPORT_MARKERS[style_key],
-                        [r["p99"] for r in runs],
+                        [r["p99_ms"] for r in runs],
                         [r["delivered"] < OVERLOAD_SHARE for r in runs],
                     )
                 )
@@ -74,16 +66,9 @@ def main(output_dir: Path):
     ):
         shares = [
             100
-            * float(
-                np.median(
-                    [
-                        r["ooo"]
-                        for r in cells[
-                            f"payload_single_quic-ppub_p{size}_loss{loss}pct"
-                        ]
-                    ]
-                )
-            )
+            * find(data, "holpayload", "quic-ppub", loss, payload=size)["summary"][
+                "ooo"
+            ]["median"]
             for size in SIZES
         ]
         print(f"  quic-ppub {loss}% out of order {['%.2f' % s for s in shares]}")
@@ -112,10 +97,4 @@ def main(output_dir: Path):
 
 
 if __name__ == "__main__":
-    out = (
-        Path(sys.argv[1])
-        if len(sys.argv) > 1
-        else Path(__file__).resolve().parent / "output"
-    )
-    out.mkdir(parents=True, exist_ok=True)
-    main(out)
+    run(draw, PHASES)

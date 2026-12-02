@@ -20,6 +20,7 @@ sys.path.insert(0, str(ANALYSIS))
 sys.path.insert(0, str(ANALYSIS / "figures"))
 
 excess = importlib.import_module("hol_excess_decomposition")
+limits_model = importlib.import_module("limits_model")
 revision_runs = importlib.import_module("revision_runs")
 accept = importlib.import_module("single_segment_accept")
 fold = importlib.import_module("single_segment_fold")
@@ -96,7 +97,7 @@ def cell_key(row):
     }
 
 
-def discover(results):
+def discover(results, phases=None):
     tasks = []
     for directory in sorted(Path(results).iterdir()):
         match = DIRECTORY.match(directory.name)
@@ -104,7 +105,7 @@ def discover(results):
             continue
         for label, row in sorted(manifest_rows(directory).items()):
             run = RUN_SUFFIX.search(label)
-            if run:
+            if run and (phases is None or row["phase"] in phases):
                 tasks.append((str(directory), f"g{match[1]}", int(run[1]), row))
     return tasks
 
@@ -474,14 +475,8 @@ def connection_summary(runs):
     }
 
 
-def limits_model():
-    os.environ.setdefault("MPLBACKEND", "Agg")
-    return importlib.import_module("fig_transport_limits")
-
-
 def limit_summary(key, runs):
     summary = throughput_summary(runs)
-    model = limits_model()
     rtts = [
         value
         for run in runs
@@ -494,26 +489,40 @@ def limit_summary(key, runs):
         return summary
     rtt = statistics.median(rtts) / 1e6
     topics = int(key["params"].get("topics", 8))
-    limit = int(key["params"].get("streams", model.DEFAULT_STREAM_LIMIT))
-    window = int(key["params"].get("window", model.DEFAULT_WINDOW))
+    limit = int(key["params"].get("streams", limits_model.DEFAULT_STREAM_LIMIT))
+    window = int(key["params"].get("window", limits_model.DEFAULT_WINDOW))
     streams = 1 if strategy == "control-only" else topics
-    predicted = model.predicted_rate(strategy, topics, limit, window, rtt)
     summary["model"] = {
         "strategy": strategy,
         "rtt_ms": rtt * 1000.0,
         "stream_limit": limit,
         "stream_window": window,
         "credit_over_rtt": limit / rtt,
-        "window_over_rtt": streams * window / rtt / model.BYTES_PER_MESSAGE,
-        "ceiling": model.RATE_CEILING,
-        "predicted": predicted,
-        "measured_over_predicted": rate / predicted,
+        "window_over_rtt": streams * window / rtt / limits_model.BYTES_PER_MESSAGE,
+        "bound": limits_model.transport_bound(strategy, topics, limit, window, rtt),
+        "measured": rate,
         "in_flight": rate * rtt,
         "stream_data_blocked": max(nested(runs, "quic", "stream_data_blocked")),
         "data_blocked": max(nested(runs, "quic", "data_blocked")),
         "streams_blocked_uni": max(nested(runs, "quic", "streams_blocked_uni")),
     }
     return summary
+
+
+def apply_ceiling(cells):
+    models = [
+        cell["summary"]["model"]
+        for cell in cells.values()
+        if cell["summary"].get("model")
+    ]
+    ceiling = limits_model.rate_ceiling(
+        [(model["bound"], model["measured"]) for model in models]
+    )
+    for model in models:
+        predicted = limits_model.predicted_rate(model["bound"], ceiling)
+        model["ceiling"] = ceiling
+        model["predicted"] = predicted
+        model["measured_over_predicted"] = model["measured"] / predicted
 
 
 def summarise(key, runs):
@@ -718,8 +727,8 @@ def clean(value):
     return value
 
 
-def collect(results, jobs=1) -> dict:
-    tasks = discover(results)
+def collect(results, jobs=1, phases=None) -> dict:
+    tasks = discover(results, phases)
     if jobs > 1 and len(tasks) > 1:
         with ProcessPoolExecutor(max_workers=jobs) as pool:
             analysed = list(pool.map(analyse, tasks, chunksize=4))
@@ -749,6 +758,7 @@ def collect(results, jobs=1) -> dict:
                 if "error" in run
             ]
             cell["summary"] = summarise(cell["key"], cell["runs"])
+        apply_ceiling(cells)
         numbers["phases"][phase] = {
             "cells": dict(sorted(cells.items())),
             "pairwise": pairwise(cells),

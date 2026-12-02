@@ -1,14 +1,8 @@
-"""Per-run summaries of the revision HOL runs (results-revision)."""
-
 import csv
 import json
-import re
 from pathlib import Path
 
 import numpy as np
-
-RESULTS = Path(__file__).resolve().parent.parent.parent / "results-revision"
-RUN_RE = re.compile(r"(.+)_run(\d+)\.json")
 
 
 def out_of_order_share(messages_csv: Path, warmup_seq: int) -> float:
@@ -42,20 +36,3 @@ def run_summary(path: Path, with_order: bool = False) -> dict:
         messages = path.with_name(path.name.replace(".json", "_messages.csv"))
         summary["ooo"] = out_of_order_share(messages, warmup_seq)
     return summary
-
-
-def cell_runs(directories, with_order: bool = False) -> dict:
-    cells = {}
-    for directory in directories:
-        for path in sorted(Path(directory).glob("*_run*.json")):
-            match = RUN_RE.fullmatch(path.name)
-            if match:
-                cells.setdefault(match.group(1), []).append(
-                    run_summary(path, with_order)
-                )
-    return cells
-
-
-def band(values) -> tuple:
-    v = np.asarray(values, dtype=float)
-    return float(np.median(v)), float(np.percentile(v, 10)), float(np.percentile(v, 90))

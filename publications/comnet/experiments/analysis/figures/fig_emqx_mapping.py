@@ -4,10 +4,11 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 
 sys.path.insert(0, str(Path(__file__).parent))
-from revision_runs import RESULTS, cell_runs
+from rerun_data import find, run, values
 from strip_panels import strip_panel
 from style import apply_style, save_figure
 
+PHASES = ("holemqx",)
 LOSSES = [1, 2, 5]
 ARMS = [
     ("emqx-control", "EMQX, control stream", "#7F7F7F", "s"),
@@ -18,9 +19,8 @@ ARMS = [
 ]
 
 
-def main(output_dir: Path):
+def draw(data, output_dir: Path):
     apply_style()
-    cells = cell_runs([RESULTS / "02i_emqx_stream_mapping"])
     fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.3))
     for col, loss in enumerate(LOSSES):
         arms = [
@@ -28,7 +28,7 @@ def main(output_dir: Path):
                 label,
                 color,
                 marker,
-                [r["p99"] for r in cells[f"{arm}_loss{loss}pct"]],
+                values(find(data, "holemqx", arm, loss), "p99_ms"),
                 None,
             )
             for arm, label, color, marker in ARMS
@@ -42,10 +42,4 @@ def main(output_dir: Path):
 
 
 if __name__ == "__main__":
-    out = (
-        Path(sys.argv[1])
-        if len(sys.argv) > 1
-        else Path(__file__).resolve().parent / "output"
-    )
-    out.mkdir(parents=True, exist_ok=True)
-    main(out)
+    run(draw, PHASES)

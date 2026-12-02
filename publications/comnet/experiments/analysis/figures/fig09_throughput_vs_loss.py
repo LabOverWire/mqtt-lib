@@ -1,14 +1,12 @@
-import csv
-import json
 import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
 import numpy as np
-from scipy import stats
+from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
 
 sys.path.insert(0, str(Path(__file__).parent))
+from rerun_data import MissingData, find, interval, run
 from style import (
     THROUGHPUT_COLORS,
     THROUGHPUT_LABELS,
@@ -18,104 +16,80 @@ from style import (
     save_figure,
 )
 
+PHASES = ("tput", "tputmethod")
 LOSS_RATES = [0, 1, 2, 5, 10]
 LOSS_LABELS = ["0%", "1%", "2%", "5%", "10%"]
-RUNS = range(1, 16)
 Y_TICKS = [500, 1000, 2000, 5000, 10000, 20000, 50000]
-GROUPS = (1, 2, 3)
-PER_PACKET_MODE = "router"
-PER_PACKET_PHASE = "main"
-PER_PACKET_CONFIGS = {
+CONFIGS = {
     "tcp": "tcp",
     "tls": "tls",
     "quic-control-only": "quic-main",
     "quic-per-topic": "quic-main-ptopic",
     "quic-per-publish": "quic-main-ppub",
 }
+PER_PACKET = ("tput", "router")
+PER_BUFFER = ("tputmethod", "legacy")
+PER_BUFFER_STRATEGIES = ["tls", "quic-control-only"]
+RATIO_NUMERATOR = "quic-control-only"
+RATIO_DENOMINATOR = "tls"
 
 
-def load_per_buffer(results_dir: Path):
-    exp_dir = results_dir / "03_throughput_under_loss"
-    data = {}
-    for strategy in THROUGHPUT_ORDER:
-        for loss in LOSS_RATES:
-            values = []
-            for run in RUNS:
-                filepath = exp_dir / f"{strategy}_qos0_loss{loss}pct_run{run}.json"
-                if not filepath.exists():
-                    continue
-                result = json.load(open(filepath))
-                subscribers = result["config"].get("subscribers") or 1
-                values.append(result["results"]["throughput_avg"] / subscribers)
-            if values:
-                data[(strategy, loss)] = values
-    return data
-
-
-def load_per_packet(results_dir: Path):
-    strategy_of = {config: strategy for strategy, config in PER_PACKET_CONFIGS.items()}
-    data = {}
-    for group in GROUPS:
-        exp_dir = results_dir / f"03e_single_segment_g{group}"
-        accepted = {
-            row["label"]
-            for row in csv.DictReader(open(exp_dir / "acceptance.csv"))
-            if row["pass"] == "True"
-        }
-        for row in csv.DictReader(open(exp_dir / "manifest.csv")):
-            if (
-                row["phase"] != PER_PACKET_PHASE
-                or row["mode"] != PER_PACKET_MODE
-                or row["broker_probe"] == "1"
-            ):
-                continue
-            strategy = strategy_of.get(row["config"])
-            if strategy is None or row["label"] not in accepted:
-                continue
-            result = json.load(open(exp_dir / f"{row['label']}.json"))
-            subscribers = result["config"].get("subscribers") or 1
-            data.setdefault((strategy, int(row["loss"])), []).append(
-                result["results"]["throughput_avg"] / subscribers
-            )
-    return data
-
-
-def compute_ci(values, confidence=0.95):
-    mean = np.mean(values)
-    if len(values) < 2:
-        return mean, 0.0
-    return mean, stats.t.ppf((1 + confidence) / 2, df=len(values) - 1) * stats.sem(
-        values
-    )
-
-
-def series(data, strategy):
+def series(data, source, strategy):
+    phase, mode = source
     points = [
-        (loss, *compute_ci(data[(strategy, loss)]))
+        (
+            loss,
+            *interval(
+                find(data, phase, CONFIGS[strategy], loss, mode=mode)["summary"][
+                    "unique"
+                ]
+            ),
+        )
         for loss in LOSS_RATES
-        if (strategy, loss) in data
     ]
-    return [np.array(column) for column in zip(*points)] if points else None
+    return [np.array(column) for column in zip(*points)]
 
 
-def main(results_dir: Path, output_dir: Path):
+def ratios(data, source):
+    phase, mode = source
+    by_loss = {
+        row["loss"]: row["ratio"]
+        for row in data.get(phase, {}).get("derived", {}).get("same_loss_ratio", [])
+        if row["mode"] == mode
+        and row["numerator"] == CONFIGS[RATIO_NUMERATOR]
+        and row["denominator"] == CONFIGS[RATIO_DENOMINATOR]
+    }
+    absent = [loss for loss in LOSS_RATES if loss not in by_loss]
+    if absent:
+        raise MissingData(
+            f"phase {phase} has no {mode} QUIC/TLS ratio at {absent}% loss"
+        )
+    return [by_loss[loss] for loss in LOSS_RATES]
+
+
+def draw(data, output_dir: Path):
     apply_style()
-    per_buffer = load_per_buffer(results_dir)
-    per_packet = load_per_packet(results_dir)
+    per_packet = {
+        strategy: series(data, PER_PACKET, strategy) for strategy in THROUGHPUT_ORDER
+    }
+    per_buffer = {
+        strategy: series(data, PER_BUFFER, strategy)
+        for strategy in PER_BUFFER_STRATEGIES
+    }
+    ratio_lines = [
+        (ratios(data, PER_PACKET), "-", "Per-packet loss", -11),
+        (ratios(data, PER_BUFFER), "--", "Per-buffer loss on broker egress", 7),
+    ]
 
     fig, (ax, ratio_ax) = plt.subplots(
         2, 1, figsize=(7, 6.4), height_ratios=[3, 2], sharex=True
     )
     for strategy in THROUGHPUT_ORDER:
         color = THROUGHPUT_COLORS[strategy]
-        reference = series(per_buffer, strategy)
-        if reference is not None:
-            x, mean, _ = reference
+        if strategy in per_buffer:
+            x, mean, _ = per_buffer[strategy]
             ax.plot(x, mean, linestyle="--", color=color, alpha=0.35, linewidth=1.0)
-        current = series(per_packet, strategy)
-        if current is None:
-            continue
-        x, mean, half = current
+        x, mean, half = per_packet[strategy]
         ax.errorbar(
             x,
             mean,
@@ -127,11 +101,7 @@ def main(results_dir: Path, output_dir: Path):
             markersize=5,
             capsize=3,
         )
-        for loss in x:
-            values = per_packet[(strategy, int(loss))]
-            print(
-                f"{strategy} {int(loss)}%: n={len(values)} mean={np.mean(values):.0f}"
-            )
+        print(f"  {strategy} " + " ".join(f"{value:.0f}" for value in mean))
 
     ax.plot(
         [],
@@ -150,31 +120,21 @@ def main(results_dir: Path, output_dir: Path):
     ax.legend(loc="best", framealpha=0.9)
     ax.set_title("(a) Delivered throughput", fontsize=10)
 
-    quic_color = THROUGHPUT_COLORS["quic-control-only"]
-    for data, style, label, offset in (
-        (per_packet, "-", "Per-packet loss", -11),
-        (per_buffer, "--", "Per-buffer loss on broker egress", 7),
-    ):
-        ratios = [
-            float(
-                np.mean(data[("quic-control-only", loss)])
-                / np.mean(data[("tls", loss)])
-            )
-            for loss in LOSS_RATES
-        ]
-        print(f"quic/tls {label}: " + " ".join(f"{r:.2f}" for r in ratios))
+    quic_color = THROUGHPUT_COLORS[RATIO_NUMERATOR]
+    for values, style, label, offset in ratio_lines:
+        print(f"  quic/tls {label}: " + " ".join(f"{r:.2f}" for r in values))
         ratio_ax.plot(
             LOSS_RATES,
-            ratios,
+            values,
             linestyle=style,
-            marker=THROUGHPUT_MARKERS["quic-control-only"],
+            marker=THROUGHPUT_MARKERS[RATIO_NUMERATOR],
             color=quic_color,
             alpha=1.0 if style == "-" else 0.55,
             linewidth=1.5,
             markersize=5,
             label=label,
         )
-        for loss, ratio in zip(LOSS_RATES, ratios):
+        for loss, ratio in zip(LOSS_RATES, values):
             ratio_ax.annotate(
                 f"{ratio:.2f}",
                 (loss, ratio),
@@ -199,10 +159,4 @@ def main(results_dir: Path, output_dir: Path):
 
 
 if __name__ == "__main__":
-    script_dir = Path(__file__).resolve().parent
-    default_results = script_dir.parent.parent / "results-v5"
-    default_output = script_dir / "output"
-    results_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else default_results
-    output_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else default_output
-    output_dir.mkdir(parents=True, exist_ok=True)
-    main(results_dir, output_dir)
+    run(draw, PHASES)
