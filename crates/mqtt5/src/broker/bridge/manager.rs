@@ -294,6 +294,20 @@ mod tests {
     use crate::broker::bridge::BridgeDirection;
     use crate::QoS;
 
+    #[test]
+    fn refused_bridge_does_not_set_loop_prevention() {
+        let manager = BridgeManager::new(Arc::new(MessageRouter::new()));
+        let mut config = BridgeConfig::new("refused", "127.0.0.1:1").add_topic(
+            "t/#",
+            BridgeDirection::Both,
+            QoS::AtLeastOnce,
+        );
+        config.clean_start = true;
+        config.loop_prevention_ttl = crate::time::Duration::from_secs(7);
+        assert!(manager.add_bridge(config).is_err());
+        assert!(manager.loop_prevention.read().is_none());
+    }
+
     #[tokio::test]
     async fn test_bridge_manager_lifecycle() {
         use crate::broker::config::{BrokerConfig, StorageBackend, StorageConfig};
