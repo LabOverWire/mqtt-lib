@@ -470,16 +470,7 @@ pub trait StorageBackend: Send + Sync {
         &self,
         topic: &str,
     ) -> impl std::future::Future<Output = Result<()>> + Send {
-        async move {
-            let expired = self
-                .get_retained_message(topic)
-                .await?
-                .is_some_and(|message| message.is_expired());
-            if expired {
-                self.remove_retained_message(topic).await?;
-            }
-            Ok(())
-        }
+        async move { self.get_retained_message(topic).await.map(|_| ()) }
     }
 
     /// Get all retained messages matching a topic filter

@@ -1,6 +1,6 @@
 #![cfg(feature = "broker")]
 use mqtt5::broker::storage::{ClientSession, QueueHandle, QueuedMessage, RetainedMessage};
-use mqtt5::broker::{MemoryBackend, Storage, StorageBackend};
+use mqtt5::broker::{FileBackend, MemoryBackend, Storage, StorageBackend};
 use mqtt5::error::Result;
 use mqtt5::packet::publish::PublishPacket;
 use mqtt5::QoS;
@@ -237,4 +237,98 @@ fn control_storage_with_non_removing_reader() {
         lost, 0,
         "fresh retained message missing {lost}/{STORAGE_ROUNDS} times without a removing reader"
     );
+}
+
+struct StoreAsTheReadMessageExpires(Arc<FileBackend>);
+
+impl StorageBackend for StoreAsTheReadMessageExpires {
+    fn queue_handle(&self, client_id: &str) -> QueueHandle {
+        self.0.queue_handle(client_id)
+    }
+
+    async fn store_retained_message(&self, topic: &str, message: RetainedMessage) -> Result<()> {
+        self.0.store_retained_message(topic, message).await
+    }
+
+    async fn get_retained_message(&self, topic: &str) -> Result<Option<RetainedMessage>> {
+        let read = self.0.get_retained_message(topic).await?;
+        if let Some(deadline) = read.as_ref().and_then(|message| message.expires_at) {
+            while SystemTime::now() <= deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.0.store_retained_message(topic, fresh()).await?;
+        }
+        Ok(read)
+    }
+
+    async fn remove_retained_message(&self, topic: &str) -> Result<()> {
+        self.0.remove_retained_message(topic).await
+    }
+
+    async fn get_retained_messages(
+        &self,
+        topic_filter: &str,
+    ) -> Result<Vec<(String, RetainedMessage)>> {
+        self.0.get_retained_messages(topic_filter).await
+    }
+
+    async fn store_session(&self, session: ClientSession) -> Result<()> {
+        self.0.store_session(session).await
+    }
+
+    async fn get_session(&self, client_id: &str) -> Result<Option<ClientSession>> {
+        self.0.get_session(client_id).await
+    }
+
+    async fn remove_session(&self, client_id: &str) -> Result<()> {
+        self.0.remove_session(client_id).await
+    }
+
+    async fn queue_message(&self, message: QueuedMessage) -> Result<()> {
+        self.0.queue_message(message).await
+    }
+
+    async fn get_queued_messages(&self, client_id: &str) -> Result<Vec<QueuedMessage>> {
+        self.0.get_queued_messages(client_id).await
+    }
+
+    async fn remove_queued_messages(&self, client_id: &str) -> Result<()> {
+        self.0.remove_queued_messages(client_id).await
+    }
+
+    async fn cleanup_expired(&self) -> Result<()> {
+        self.0.cleanup_expired().await
+    }
+}
+
+fn expiring_in_a_second() -> RetainedMessage {
+    let mut packet = PublishPacket::new(TOPIC, &b"old"[..], QoS::AtMostOnce);
+    packet.properties.set_message_expiry_interval(1);
+    RetainedMessage::new(packet)
+}
+
+async fn stored_payload(backend: &FileBackend) -> Option<Vec<u8>> {
+    backend
+        .get_retained_message(TOPIC)
+        .await
+        .expect("read retained")
+        .map(|message| message.payload)
+}
+
+#[tokio::test]
+async fn default_expired_removal_keeps_a_message_stored_as_the_read_one_expires() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let backend = Arc::new(FileBackend::new(dir.path()).await.expect("backend"));
+    backend
+        .store_retained_message(TOPIC, expiring_in_a_second())
+        .await
+        .expect("store expiring");
+    let wrapper = StoreAsTheReadMessageExpires(Arc::clone(&backend));
+    wrapper
+        .remove_expired_retained_message(TOPIC)
+        .await
+        .expect("remove expired");
+    let left = stored_payload(&backend).await;
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(left.as_deref(), Some(&b"fresh"[..]));
 }
