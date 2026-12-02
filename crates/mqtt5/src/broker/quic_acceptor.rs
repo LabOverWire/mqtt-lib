@@ -35,15 +35,27 @@ use super::tls_acceptor::TlsAcceptorConfig;
 
 const DEFAULT_STREAM_RECEIVE_WINDOW: u32 = 262_144;
 const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 100;
-const MIN_CONNECTION_RECEIVE_WINDOW: u64 = 1_048_576;
+const INITIAL_CONNECTION_RECEIVE_WINDOW: u32 = 1_048_576;
 
 fn connection_receive_window(max_streams: u32, stream_window: u32) -> quinn::VarInt {
     let budget_readers = u64::from(max_streams) + 1;
     let window = budget_readers
         .saturating_mul(u64::from(stream_window))
         .saturating_mul(2)
-        .max(MIN_CONNECTION_RECEIVE_WINDOW);
+        .max(u64::from(INITIAL_CONNECTION_RECEIVE_WINDOW));
     quinn::VarInt::from_u64(window).unwrap_or(quinn::VarInt::MAX)
+}
+
+fn connected_receive_window(config: &BrokerConfig, cluster: bool) -> quinn::VarInt {
+    let listener = config.quic_config.as_ref().filter(|_| !cluster);
+    connection_receive_window(
+        listener
+            .and_then(|quic| quic.max_concurrent_streams)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS),
+        listener
+            .and_then(|quic| quic.stream_receive_window)
+            .unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW),
+    )
 }
 
 pub struct QuicAcceptorConfig {
@@ -219,7 +231,7 @@ impl QuicAcceptorConfig {
             .max_concurrent_streams
             .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS);
         transport_config.stream_receive_window(stream_window.into());
-        transport_config.receive_window(connection_receive_window(max_streams, stream_window));
+        transport_config.receive_window(INITIAL_CONNECTION_RECEIVE_WINDOW.into());
         transport_config.send_window(1_048_576);
         transport_config.max_concurrent_uni_streams(max_streams.into());
         transport_config.max_concurrent_bidi_streams(max_streams.into());
@@ -532,6 +544,7 @@ async fn run_quic_handler_inner(
     label: &'static str,
 ) {
     let (packet_tx, packet_rx) = mpsc::channel::<ExternalInput>(100);
+    let receive_window = connected_receive_window(&context.config, skip_bridge_forwarding);
     let (protocol_version_tx, protocol_version_rx) = watch::channel(None);
 
     let control_stream = tokio::select! {
@@ -621,6 +634,7 @@ async fn run_quic_handler_inner(
     );
     spawn_bi_accept_loop(connection.clone(), packet_tx.clone(), peer_addr, label);
     spawn_quic_stats_sampler(connection.clone(), peer_addr);
+    raise_window_after_connect(&connection, &protocol_version_rx, receive_window);
     spawn_uni_accept_loop(
         DataStreamContext {
             connection,
@@ -702,6 +716,28 @@ async fn negotiated_protocol_version(mut rx: watch::Receiver<Option<u8>>) -> Opt
         .await
         .ok()
         .and_then(|version| *version)
+}
+
+fn raise_window_after_connect(
+    connection: &Arc<Connection>,
+    protocol_version_rx: &watch::Receiver<Option<u8>>,
+    receive_window: quinn::VarInt,
+) {
+    let connection = Arc::clone(connection);
+    let protocol_version_rx = protocol_version_rx.clone();
+    tokio::spawn(async move {
+        if negotiated_protocol_version(protocol_version_rx)
+            .await
+            .is_some()
+        {
+            connection.set_receive_window(receive_window);
+            debug!(
+                peer_addr = %connection.remote_address(),
+                receive_window = receive_window.into_inner(),
+                "QUIC connection receive window raised after CONNECT"
+            );
+        }
+    });
 }
 
 fn spawn_datagram_reader(
@@ -1143,11 +1179,37 @@ mod tests {
     fn connection_window_keeps_its_floor_and_saturates() {
         assert_eq!(
             connection_receive_window(1, 2048).into_inner(),
-            MIN_CONNECTION_RECEIVE_WINDOW
+            u64::from(INITIAL_CONNECTION_RECEIVE_WINDOW)
         );
         assert_eq!(
             connection_receive_window(u32::MAX, u32::MAX),
             quinn::VarInt::MAX
+        );
+    }
+
+    #[test]
+    fn connected_window_follows_the_listener_limits_and_cluster_defaults() {
+        let quic = crate::broker::config::QuicConfig::new("cert.pem".into(), "key.pem".into())
+            .with_max_concurrent_streams(8)
+            .with_stream_receive_window(1_048_576);
+        let config = BrokerConfig::default().with_quic(quic);
+        assert_eq!(
+            connected_receive_window(&config, false).into_inner(),
+            2 * 9 * 1_048_576
+        );
+        assert_eq!(
+            connected_receive_window(&config, true),
+            connection_receive_window(
+                DEFAULT_MAX_CONCURRENT_STREAMS,
+                DEFAULT_STREAM_RECEIVE_WINDOW
+            )
+        );
+        assert_eq!(
+            connected_receive_window(&BrokerConfig::default(), false),
+            connection_receive_window(
+                DEFAULT_MAX_CONCURRENT_STREAMS,
+                DEFAULT_STREAM_RECEIVE_WINDOW
+            )
         );
     }
 

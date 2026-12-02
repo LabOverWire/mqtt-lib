@@ -7,8 +7,11 @@ use mqtt5::broker::config::{
 use mqtt5::broker::MqttBroker;
 use mqtt5::transport::StreamStrategy;
 use mqtt5::MqttClient;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use ulid::Ulid;
@@ -16,6 +19,9 @@ use ulid::Ulid;
 const LARGE_PAYLOAD: usize = 6 << 20;
 const DEFAULT_MAX_PACKET_SIZE: usize = 256 << 20;
 const DEADLINE: Duration = Duration::from_secs(30);
+const WINDOW_BEFORE_CONNECT: u64 = 1 << 20;
+const BROKER_STREAM_LIMIT: usize = 100;
+const BROKER_STREAM_WINDOW: usize = 256 << 10;
 
 async fn start_broker(max_packet_size: usize) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -117,4 +123,63 @@ async fn hundred_concurrent_large_publishes_per_topic_complete() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_stream_waiting_behind_a_one_frame_budget_completes() {
     concurrent_large_publishes(StreamStrategy::DataPerPublish, 120, 600 << 10, 1 << 20).await;
+}
+
+fn raw_quic_endpoint() -> quinn::Endpoint {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file("../../test_certs/ca.pem").unwrap())
+        .unwrap();
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"mqtt".to_vec()];
+    let mut client_config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+    ));
+    let mut transport = quinn::TransportConfig::default();
+    transport.send_window(64 << 20);
+    client_config.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(client_config);
+    endpoint
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streams_opened_before_connect_share_only_the_initial_connection_window() {
+    let (addr, broker) = start_broker(DEFAULT_MAX_PACKET_SIZE).await;
+    let endpoint = raw_quic_endpoint();
+    let connection = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    let (mut control, _replies) = connection.open_bi().await.unwrap();
+    control.write_all(&[0x10]).await.unwrap();
+
+    let accepted = Arc::new(AtomicU64::new(0));
+    let chunk = vec![7u8; BROKER_STREAM_WINDOW];
+    let mut writers = Vec::new();
+    for _ in 0..BROKER_STREAM_LIMIT {
+        let mut stream = connection.open_uni().await.unwrap();
+        let accepted = Arc::clone(&accepted);
+        let chunk = chunk.clone();
+        writers.push(tokio::spawn(async move {
+            while let Ok(written) = stream.write(&chunk).await {
+                accepted.fetch_add(written as u64, Ordering::SeqCst);
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let accepted = accepted.load(Ordering::SeqCst);
+
+    for writer in writers {
+        writer.abort();
+    }
+    connection.close(0u32.into(), b"done");
+    broker.abort();
+    assert!(
+        accepted >= WINDOW_BEFORE_CONNECT / 2,
+        "the broker granted only {accepted} bytes of stream data before CONNECT"
+    );
+    assert!(
+        accepted <= WINDOW_BEFORE_CONNECT,
+        "the broker granted {accepted} bytes of stream data before CONNECT, more than the {WINDOW_BEFORE_CONNECT} byte window"
+    );
 }
