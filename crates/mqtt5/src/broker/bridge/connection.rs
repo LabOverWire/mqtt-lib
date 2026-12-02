@@ -564,6 +564,13 @@ fn subscriptions_without_identifiers(filters: &[IngressFilter]) -> Vec<(String, 
         .collect()
 }
 
+fn configuration_detail(error: MqttError) -> String {
+    match error {
+        MqttError::Configuration(detail) => detail,
+        other => other.to_string(),
+    }
+}
+
 /// Connect options for the remote-facing client: a persistent deferred-ack session whose
 /// receive maximum equals the ingress lane, so the remote never sends more than the bridge
 /// can hold unacknowledged. The bridge reconnects by its own loop, so the client doesn't.
@@ -683,7 +690,7 @@ impl BridgeConnection {
     pub fn new(config: BridgeConfig, router: Arc<MessageRouter>) -> Result<Self> {
         config
             .validate()
-            .map_err(|e| BridgeError::ConfigurationError(e.to_string()))?;
+            .map_err(|e| BridgeError::ConfigurationError(configuration_detail(e)))?;
 
         let client = Arc::new(MqttClient::with_options(connect_options(&config)));
 
@@ -716,6 +723,10 @@ impl BridgeConnection {
             server_disconnect: Arc::new(Mutex::new(None)),
             watching_disconnects: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn config(&self) -> &BridgeConfig {
+        &self.config
     }
 
     /// Starts the bridge connection.
@@ -857,7 +868,10 @@ impl BridgeConnection {
                 .set_tls_config(cert_pem, key_pem, ca_pem)
                 .await
                 .map_err(|e| {
-                    BridgeError::ConfigurationError(format!("Failed to load TLS certificates: {e}"))
+                    BridgeError::ConfigurationError(format!(
+                        "Failed to load TLS certificates: {}",
+                        configuration_detail(e)
+                    ))
                 })?;
         }
 
