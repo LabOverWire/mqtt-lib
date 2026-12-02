@@ -453,6 +453,22 @@ pub trait StorageBackend: Send + Sync {
         topic: &str,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 
+    fn remove_expired_retained_message(
+        &self,
+        topic: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async move {
+            let expired = self
+                .get_retained_message(topic)
+                .await?
+                .is_some_and(|message| message.is_expired());
+            if expired {
+                self.remove_retained_message(topic).await?;
+            }
+            Ok(())
+        }
+    }
+
     /// Get all retained messages matching a topic filter
     fn get_retained_messages(
         &self,
@@ -647,13 +663,19 @@ impl<B: StorageBackend + 'static> Storage<B> {
         let cache_result = self.retained_cache.read().await.get(topic).cloned();
 
         if let Some(msg) = cache_result {
-            if msg.is_expired() {
-                if let Err(e) = self.remove_retained(topic).await {
-                    warn!("Failed to remove expired retained message for {topic}: {e}");
-                }
-                return None;
+            if !msg.is_expired() {
+                return Some(msg);
             }
-            return Some(msg);
+            let mut cache = self.retained_cache.write().await;
+            if let Some(current) = cache.get(topic).filter(|current| !current.is_expired()) {
+                return Some(current.clone());
+            }
+            cache.remove(topic);
+            drop(cache);
+            if let Err(e) = self.backend.remove_expired_retained_message(topic).await {
+                warn!("Failed to remove expired retained message for {topic}: {e}");
+            }
+            return None;
         }
 
         if let Ok(Some(msg)) = self.backend.get_retained_message(topic).await {
@@ -1486,6 +1508,14 @@ impl StorageBackend for DynamicStorage {
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(backend) => backend.remove_retained_message(topic).await,
             Self::Memory(backend) => backend.remove_retained_message(topic).await,
+        }
+    }
+
+    async fn remove_expired_retained_message(&self, topic: &str) -> Result<()> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(backend) => backend.remove_expired_retained_message(topic).await,
+            Self::Memory(backend) => backend.remove_expired_retained_message(topic).await,
         }
     }
 
