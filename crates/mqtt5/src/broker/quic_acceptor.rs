@@ -33,6 +33,19 @@ use tracing::{debug, error, instrument, trace, warn};
 
 use super::tls_acceptor::TlsAcceptorConfig;
 
+const DEFAULT_STREAM_RECEIVE_WINDOW: u32 = 262_144;
+const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 100;
+const MIN_CONNECTION_RECEIVE_WINDOW: u64 = 1_048_576;
+
+fn connection_receive_window(max_streams: u32, stream_window: u32) -> quinn::VarInt {
+    let budget_readers = u64::from(max_streams) + 1;
+    let window = budget_readers
+        .saturating_mul(u64::from(stream_window))
+        .saturating_mul(2)
+        .max(MIN_CONNECTION_RECEIVE_WINDOW);
+    quinn::VarInt::from_u64(window).unwrap_or(quinn::VarInt::MAX)
+}
+
 pub struct QuicAcceptorConfig {
     pub cert_chain: Vec<CertificateDer<'static>>,
     pub private_key: PrivateKeyDer<'static>,
@@ -199,15 +212,17 @@ impl QuicAcceptorConfig {
         transport_config.datagram_receive_buffer_size(Some(65536));
         transport_config.datagram_send_buffer_size(65536);
 
-        transport_config
-            .stream_receive_window(self.stream_receive_window.unwrap_or(262_144).into());
-        transport_config.receive_window(1_048_576u32.into());
+        let stream_window = self
+            .stream_receive_window
+            .unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW);
+        let max_streams = self
+            .max_concurrent_streams
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS);
+        transport_config.stream_receive_window(stream_window.into());
+        transport_config.receive_window(connection_receive_window(max_streams, stream_window));
         transport_config.send_window(1_048_576);
-
-        if let Some(max) = self.max_concurrent_streams {
-            transport_config.max_concurrent_uni_streams(max.into());
-            transport_config.max_concurrent_bidi_streams(max.into());
-        }
+        transport_config.max_concurrent_uni_streams(max_streams.into());
+        transport_config.max_concurrent_bidi_streams(max_streams.into());
 
         if self.disable_segmentation_offload {
             transport_config.enable_segmentation_offload(false);
@@ -1115,6 +1130,25 @@ mod tests {
         assert_eq!(config.alpn_protocols[0], b"MQTT-next");
         assert_eq!(config.alpn_protocols[1], b"mqtt");
         assert_eq!(config.cert_chain.len(), 1);
+    }
+
+    #[test]
+    fn connection_window_leaves_half_free_when_every_stream_reader_waits() {
+        let window = connection_receive_window(100, 262_144).into_inner();
+        let waiting_readers_unread = 101 * 262_144;
+        assert_eq!(window, 2 * waiting_readers_unread);
+    }
+
+    #[test]
+    fn connection_window_keeps_its_floor_and_saturates() {
+        assert_eq!(
+            connection_receive_window(1, 2048).into_inner(),
+            MIN_CONNECTION_RECEIVE_WINDOW
+        );
+        assert_eq!(
+            connection_receive_window(u32::MAX, u32::MAX),
+            quinn::VarInt::MAX
+        );
     }
 
     #[test]
