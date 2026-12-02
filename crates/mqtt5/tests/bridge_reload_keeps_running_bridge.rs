@@ -1,7 +1,7 @@
 #![cfg(feature = "broker")]
 
 use mqtt5::broker::bridge::{
-    BridgeConfig, BridgeConnection, BridgeDirection, BridgeError, BridgeManager, BridgeProtocol,
+    BridgeConfig, BridgeDirection, BridgeError, BridgeManager, BridgeProtocol,
 };
 use mqtt5::broker::router::MessageRouter;
 use mqtt5::time::Duration;
@@ -86,32 +86,18 @@ async fn add_with_an_invalid_config_shows_the_prefix_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn quic_certificate_without_key_shows_the_prefix_once() {
-    let certificate = tempfile::NamedTempFile::new().unwrap();
+async fn quic_certificate_without_key_is_refused_with_the_prefix_once() {
+    let manager = BridgeManager::new(Arc::new(MessageRouter::new()));
     let mut config = bridge_config("quic-cert");
     config.protocol = BridgeProtocol::Quic;
-    config.client_cert_file = Some(certificate.path().to_string_lossy().into_owned());
+    config.client_cert_file = Some("client.pem".to_string());
 
-    let bridge = Arc::new(BridgeConnection::new(config, Arc::new(MessageRouter::new())).unwrap());
-    bridge.start();
-    let running = Arc::clone(&bridge);
-    let task = tokio::spawn(async move { running.run().await });
+    let error = manager.add_bridge(config).unwrap_err().to_string();
 
-    let mut last_error = None;
-    for _ in 0..100 {
-        last_error = bridge.get_stats().await.last_error;
-        if last_error.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    bridge.stop().await.unwrap();
-    task.abort();
-
-    let error = last_error.unwrap();
     assert_eq!(error.matches("Configuration error").count(), 1, "{error}");
     assert!(
         error.contains("client certificate and key must be given together"),
         "{error}"
     );
+    assert!(manager.list_bridges().is_empty());
 }
