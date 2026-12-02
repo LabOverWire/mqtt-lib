@@ -20,6 +20,7 @@ struct StreamInfo {
     flow_id: FlowId,
     last_used: Mutex<Instant>,
     reserved: AtomicUsize,
+    opened: AtomicBool,
 }
 
 impl StreamInfo {
@@ -217,6 +218,14 @@ impl QuicStreamManager {
                     info,
                     drained: Arc::clone(&self.drained),
                 };
+                if !reservation.info.opened.load(Ordering::Acquire) {
+                    reservation
+                        .info
+                        .stream
+                        .open_quic(|| self.release_idle_topic_streams(), &self.drained)
+                        .await?;
+                    reservation.info.opened.store(true, Ordering::Release);
+                }
                 let room = reservation.info.stream.reserve_room(size).await;
                 Ok(PreparedStream::Topic(reservation, room))
             }
@@ -290,9 +299,29 @@ impl QuicStreamManager {
             flow_id,
             last_used: Mutex::new(Instant::now()),
             reserved: AtomicUsize::new(1),
+            opened: AtomicBool::new(false),
         });
         streams.insert(topic.to_string(), Arc::clone(&info));
         Some(info)
+    }
+
+    fn release_idle_topic_streams(&self) {
+        let mut streams = self.topic_streams.lock();
+        let cached = streams.len();
+        streams.retain(|topic, info| {
+            let idle = info.evictable();
+            if idle {
+                trace!(topic = %topic, flow_id = ?info.flow_id, "Finished idle stream to return stream credit");
+            }
+            !idle
+        });
+        let released = cached - streams.len();
+        if released > 0 {
+            debug!(
+                released,
+                "Finished idle topic streams while the peer stream limit is reached"
+            );
+        }
     }
 
     /// Sends a packet on a topic-specific stream.

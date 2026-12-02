@@ -282,6 +282,49 @@ impl UnifiedWriter {
     }
 
     #[cfg(feature = "transport-quic")]
+    pub async fn open_quic(
+        &self,
+        release_idle_streams: impl Fn(),
+        streams_idle: &tokio::sync::Notify,
+    ) -> Result<()> {
+        let mut transport = self.transport.lock().await;
+        let WriterStream::QuicUnopened(connection) = &transport.stream else {
+            return Ok(());
+        };
+        let connection = Arc::clone(connection);
+        let opening = connection.open_uni();
+        tokio::pin!(opening);
+        let mut progress = self.progress.subscribe();
+        let mut blocked = false;
+        loop {
+            let became_idle = streams_idle.notified();
+            tokio::pin!(became_idle);
+            became_idle.as_mut().enable();
+            if blocked {
+                release_idle_streams();
+            }
+            tokio::select! {
+                biased;
+                opened = &mut opening => {
+                    let stream = opened.map_err(|e| {
+                        MqttError::ConnectionError(format!("Failed to open QUIC stream: {e}"))
+                    })?;
+                    transport.stream = WriterStream::Quic(stream);
+                    return Ok(());
+                }
+                _ = progress.wait_for(|progress| progress.closed) => {
+                    return Err(MqttError::NotConnected);
+                }
+                () = std::future::ready(()), if !blocked => {
+                    tracing::debug!("Peer stream limit reached; releasing idle data streams");
+                    blocked = true;
+                }
+                () = became_idle, if blocked => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "transport-quic")]
     pub fn hold_slot(&self, permit: tokio::sync::OwnedSemaphorePermit) {
         *self.slot.lock() = Some(permit);
     }
