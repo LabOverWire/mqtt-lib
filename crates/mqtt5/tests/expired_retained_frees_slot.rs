@@ -169,6 +169,7 @@ async fn reclaimed_expired_slot_is_removed_from_file_storage() {
         1,
         "the new retained message takes the reclaimed slot"
     );
+    router.settle_retained_removals().await;
     drop(router);
     storage.shutdown().await.expect("storage shuts down");
     drop(storage);
