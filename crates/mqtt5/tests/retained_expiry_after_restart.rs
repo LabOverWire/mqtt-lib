@@ -7,9 +7,9 @@ use mqtt5::error::Result;
 use mqtt5::packet::publish::PublishPacket;
 use mqtt5::{MqttClient, PublishOptions, QoS};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::task::JoinHandle;
 
 const TOPIC: &str = "expiry/retained";
@@ -99,8 +99,13 @@ async fn collect_retained(addr: SocketAddr) -> Vec<(Vec<u8>, Option<u32>)> {
     snapshot
 }
 
+fn retained_file(dir: &Path, topic: &str) -> PathBuf {
+    dir.join("retained")
+        .join(format!("{}.json", topic.replace('/', "%2F")))
+}
+
 fn retained_file_exists(dir: &Path) -> bool {
-    dir.join("retained").join("expiry%2Fretained.json").exists()
+    retained_file(dir, TOPIC).exists()
 }
 
 async fn sleep_until(start: Instant, since_publish: Duration) {
@@ -110,14 +115,18 @@ async fn sleep_until(start: Instant, since_publish: Duration) {
 }
 
 async fn wait_for_file_removal(dir: &Path, deadline: Duration) -> bool {
+    wait_for_removal_of(&[retained_file(dir, TOPIC)], deadline).await
+}
+
+async fn wait_for_removal_of(files: &[PathBuf], deadline: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < deadline {
-        if !retained_file_exists(dir) {
+        if files.iter().all(|file| !file.exists()) {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    !retained_file_exists(dir)
+    files.iter().all(|file| !file.exists())
 }
 
 #[tokio::test]
@@ -294,4 +303,164 @@ async fn expiry_cleanup_never_deletes_a_concurrently_stored_value() {
         deleted, 0,
         "expiry cleanup deleted a freshly stored retained value {deleted} times in {RACE_ITERATIONS} rounds of {RACE_TOPICS} topics"
     );
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_secs()
+}
+
+fn stored_retained(topic: &str, stored_at_secs: u64, expiry: u32) -> RetainedMessage {
+    let mut packet = PublishPacket::new(topic, PAYLOAD.to_vec(), QoS::AtMostOnce);
+    packet.retain = true;
+    let mut message = RetainedMessage::new(packet);
+    message.message_expiry_interval = Some(expiry);
+    message.stored_at_secs = stored_at_secs;
+    message.expires_at = None;
+    message
+}
+
+async fn write_retained_files(dir: &Path, messages: Vec<RetainedMessage>) {
+    let backend = FileBackend::new(dir).await.expect("backend opens");
+    for message in messages {
+        let topic = message.topic.clone();
+        backend
+            .store_retained_message(&topic, message)
+            .await
+            .expect("store retained file");
+    }
+    backend.shutdown().await.expect("backend shuts down");
+}
+
+#[tokio::test]
+async fn out_of_range_stored_time_is_treated_as_expired() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let near_i64_limit = u64::try_from(i64::MAX).expect("i64::MAX fits in u64") - 1;
+    let topics = ["expiry/stored-at-u64-max", "expiry/stored-at-near-i64-max"];
+    write_retained_files(
+        dir.path(),
+        vec![
+            stored_retained(topics[0], u64::MAX, 10),
+            stored_retained(topics[1], near_i64_limit, 10),
+        ],
+    )
+    .await;
+    let files: Vec<PathBuf> = topics
+        .iter()
+        .map(|topic| retained_file(dir.path(), topic))
+        .collect();
+    assert!(files.iter().all(|file| file.exists()));
+    let broker = start_on(dir.path()).await;
+    let received = collect_retained(broker.addr).await;
+    let removed = wait_for_removal_of(&files, Duration::from_secs(2)).await;
+    broker.stop().await;
+    assert!(
+        received.is_empty(),
+        "a retained message with an out of range store time was delivered: {received:?}"
+    );
+    assert!(
+        removed,
+        "cleanup left retained files with an out of range store time on disk"
+    );
+}
+
+#[tokio::test]
+async fn remaining_interval_never_exceeds_the_original_for_a_future_store_time() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let topic = "expiry/stored-in-the-future";
+    let backend = FileBackend::new(dir.path()).await.expect("backend opens");
+    backend
+        .store_retained_message(topic, stored_retained(topic, unix_now_secs() + 100, 10))
+        .await
+        .expect("store retained file");
+    let read = backend
+        .get_retained_message(topic)
+        .await
+        .expect("read retained file")
+        .expect("retained message present");
+    backend.shutdown().await.expect("backend shuts down");
+    assert_eq!(read.remaining_expiry_interval(), Some(10));
+    assert_eq!(
+        read.to_publish_packet()
+            .properties
+            .get_message_expiry_interval(),
+        Some(10)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cleanup_continues_past_an_unreadable_retained_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let backend = FileBackend::new(dir.path()).await.expect("backend opens");
+    let topics: Vec<String> = (0..8).map(|n| format!("expiry/old-{n}")).collect();
+    for topic in &topics {
+        backend
+            .store_retained_message(topic, retained_message(topic, b"old", Some(1), 100))
+            .await
+            .expect("store expired value");
+    }
+    let unreadable_topic = "expiry/unreadable";
+    backend
+        .store_retained_message(
+            unreadable_topic,
+            retained_message(unreadable_topic, b"old", Some(1), 100),
+        )
+        .await
+        .expect("store unreadable value");
+    let unreadable = retained_file(dir.path(), unreadable_topic);
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))
+        .expect("make file unreadable");
+    let cleaned = backend.cleanup_expired().await;
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644))
+        .expect("restore file permissions");
+    backend.shutdown().await.expect("backend shuts down");
+    let left: Vec<&String> = topics
+        .iter()
+        .filter(|topic| retained_file(dir.path(), topic).exists())
+        .collect();
+    assert!(
+        cleaned.is_ok(),
+        "cleanup stopped at the unreadable file: {cleaned:?}"
+    );
+    assert!(
+        left.is_empty(),
+        "cleanup left expired retained files: {left:?}"
+    );
+    assert!(unreadable.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn broker_starts_past_an_unreadable_retained_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let readable_topic = "expiry/readable";
+    let unreadable_topic = "expiry/unreadable";
+    write_retained_files(
+        dir.path(),
+        vec![
+            retained_message(readable_topic, PAYLOAD, None, 0),
+            retained_message(unreadable_topic, b"unreadable", None, 0),
+        ],
+    )
+    .await;
+    let unreadable = retained_file(dir.path(), unreadable_topic);
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))
+        .expect("make file unreadable");
+    let running = start_on(dir.path()).await;
+    let delivered = collect_retained(running.addr).await;
+    running.stop().await;
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644))
+        .expect("restore file permissions");
+    let payloads: Vec<&[u8]> = delivered
+        .iter()
+        .map(|(payload, _)| payload.as_slice())
+        .collect();
+    assert_eq!(payloads, vec![PAYLOAD]);
 }

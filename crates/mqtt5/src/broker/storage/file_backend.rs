@@ -928,10 +928,15 @@ impl StorageBackend for FileBackend {
                 let topic = Self::filename_to_topic(filename);
 
                 if topic_matches_filter(&topic, topic_filter) {
-                    if let Some(message) = self.read_retained(file_path).await? {
-                        if !message.is_expired() {
+                    match self.read_retained(file_path.clone()).await {
+                        Ok(Some(message)) if !message.is_expired() => {
                             messages.push((topic, message));
                         }
+                        Ok(_) => {}
+                        Err(e) => warn!(
+                            file = %file_path.display(),
+                            "Skipping unreadable retained message: {e}"
+                        ),
                     }
                 }
             }
@@ -1106,17 +1111,26 @@ impl StorageBackend for FileBackend {
 
         let retained_files = self.list_files(&self.retained_dir, "json").await?;
         for file_path in retained_files {
-            let expired = self
-                .read_retained(file_path.clone())
-                .await?
-                .is_some_and(|message| message.is_expired());
+            let expired = match self.read_retained(file_path.clone()).await {
+                Ok(message) => message.is_some_and(|message| message.is_expired()),
+                Err(e) => {
+                    warn!(
+                        file = %file_path.display(),
+                        "Failed to read retained message during expiry cleanup: {e}"
+                    );
+                    continue;
+                }
+            };
             if !expired {
                 continue;
             }
             match self.remove_retained_if_expired(&file_path).await {
                 Ok(true) => removed_count += 1,
                 Ok(false) => {}
-                Err(e) => warn!("Failed to remove expired retained message: {e}"),
+                Err(e) => warn!(
+                    file = %file_path.display(),
+                    "Failed to remove expired retained message: {e}"
+                ),
             }
         }
 
