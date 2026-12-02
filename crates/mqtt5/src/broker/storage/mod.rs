@@ -472,6 +472,12 @@ pub trait StorageBackend: Send + Sync {
         topic_filter: &str,
     ) -> impl std::future::Future<Output = Result<Vec<(String, RetainedMessage)>>> + Send;
 
+    fn get_all_retained_messages(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<(String, RetainedMessage)>>> + Send {
+        self.get_retained_messages("#")
+    }
+
     /// Store client session
     fn store_session(
         &self,
@@ -633,7 +639,7 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails to load retained messages.
     pub async fn initialize(&self) -> Result<()> {
-        let retained_messages = self.backend.get_retained_messages("#").await?;
+        let retained_messages = self.backend.get_all_retained_messages().await?;
         let mut cache = self.retained_cache.write().await;
         for (topic, msg) in retained_messages {
             cache.insert(topic, msg);
@@ -1511,6 +1517,14 @@ impl StorageBackend for DynamicStorage {
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(backend) => backend.get_retained_messages(topic_filter).await,
             Self::Memory(backend) => backend.get_retained_messages(topic_filter).await,
+        }
+    }
+
+    async fn get_all_retained_messages(&self) -> Result<Vec<(String, RetainedMessage)>> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(backend) => backend.get_all_retained_messages().await,
+            Self::Memory(backend) => backend.get_all_retained_messages().await,
         }
     }
 
