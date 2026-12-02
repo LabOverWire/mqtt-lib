@@ -419,7 +419,7 @@ def limits_cells():
     ]
     cells += [
         limit_throughput(strategy, 8, 2, delay=delay, streams=100)
-        for strategy in ("per-publish", "control-only")
+        for strategy in STRATEGY_CONFIGS
         for delay in (10, 50)
     ]
     cells += [limit_hol("per-publish", streams) for streams in (100, 1000)]

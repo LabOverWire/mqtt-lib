@@ -26,7 +26,7 @@ ROWS_PER_GROUP = {
     "tput": 175,
     "tputmethod": 150,
     "tputwindow": 180,
-    "limits": 200,
+    "limits": 208,
     "connlat": 75,
 }
 DEFAULT_RUNS = {phase: 5 for phase in ROWS_PER_GROUP} | {"holsweep": 4, "limits": 4}
@@ -278,6 +278,9 @@ def test_limits_cells_cover_both_old_scripts():
             expected.add(old_limit_cell(strategy, 8, limit, "def", 25, 2, "tput", 0))
             expected.add(old_limit_cell(strategy, 8, limit, "def", 25, 5, "hol", 2000))
     assert len(expected) == 50
+    for delay in (10, 50):
+        expected.add(old_limit_cell("per-topic", 8, 100, "def", delay, 2, "tput", 0))
+    assert len(expected) == 52
     assert cells("limits") == expected
 
 
@@ -309,7 +312,7 @@ def test_plan_file_has_params_column_and_default_runs_flag(tmp_path):
         reader = csv.DictReader(handle)
         rows = list(reader)
     assert reader.fieldnames == [*PLAN.FIELDS, "payload", "params"]
-    assert len(rows) == 200
+    assert len(rows) == 208
     assert all("," not in row["params"] for row in rows)
     printed = subprocess.run(
         [
@@ -518,7 +521,7 @@ def test_broker_config_rejects_flags_it_does_not_model(tmp_path):
 def test_dry_run_limits_and_connlat_flags(tmp_path):
     _, limits = dry_run(tmp_path, "limits")
     seen = by_label(limits)
-    assert len(seen) == 50
+    assert len(seen) == 52
     cell = seen["limits_router_quic-ppub_topics8_streams25_delay25_loss2pct"]
     assert cell["broker"].endswith(
         "--quic-delivery-strategy per-publish --quic-max-streams 25"
@@ -679,13 +682,13 @@ def test_limits_collects_broker_quic_stats_and_connlat_runs_pub_only(mock):
     tmp_path, env = mock
     run_phase(env, "limits")
     rows = manifest(tmp_path, "04c_limits_g1")
-    assert len(rows) == 50
+    assert len(rows) == 52
     assert all(row["quic_stats"] == "1" for row in rows)
     events = harness.events(tmp_path)
     starts = [event[1] for event in events if event[0] == "start"]
-    assert len(starts) == 50
+    assert len(starts) == 52
     assert all("MQTT5_QUIC_STATS_DIR=/tmp/quic-stats " in start for start in starts)
-    assert sum(1 for event in events if event[0] == "subbench") == 41
+    assert sum(1 for event in events if event[0] == "subbench") == 43
     for row in rows:
         streams = params_of(row).get("streams")
         if streams:
@@ -702,7 +705,7 @@ def test_limits_collects_broker_quic_stats_and_connlat_runs_pub_only(mock):
         delay_us(200),
     }
     events = harness.events(tmp_path)
-    assert sum(1 for event in events if event[0] == "subbench") == 41
+    assert sum(1 for event in events if event[0] == "subbench") == 43
     connects = [
         event[1]
         for event in events
@@ -778,7 +781,7 @@ SUMMARIES = {
     "tput": (175, 35, 15750),
     "tputmethod": (150, 30, 13500),
     "tputwindow": (180, 36, 16200),
-    "limits": (200, 50, 18000),
+    "limits": (208, 52, 18720),
     "connlat": (75, 15, 3375),
 }
 
