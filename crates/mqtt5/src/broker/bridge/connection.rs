@@ -2092,7 +2092,10 @@ mod tests {
                 Err(BridgeError::ConfigurationError(message)) => {
                     assert!(message.contains("'unpaired'"), "{message}");
                 }
-                other => panic!("{cert:?} {key:?}: {other:?}"),
+                other => {
+                    let succeeded = other.is_ok();
+                    panic!("an unpaired certificate or key was not refused, ok={succeeded}");
+                }
             }
         }
     }
