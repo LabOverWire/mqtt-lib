@@ -282,6 +282,51 @@ impl UnifiedWriter {
     }
 
     #[cfg(feature = "transport-quic")]
+    pub async fn open_quic(
+        &self,
+        mut release_idle_streams: impl FnMut(),
+        streams_idle: &tokio::sync::Notify,
+        retry_interval: Duration,
+    ) -> Result<()> {
+        let mut transport = self.transport.lock().await;
+        let WriterStream::QuicUnopened(connection) = &transport.stream else {
+            return Ok(());
+        };
+        let connection = Arc::clone(connection);
+        let opening = connection.open_uni();
+        tokio::pin!(opening);
+        let mut progress = self.progress.subscribe();
+        let mut blocked = false;
+        loop {
+            let became_idle = streams_idle.notified();
+            tokio::pin!(became_idle);
+            became_idle.as_mut().enable();
+            if blocked {
+                release_idle_streams();
+            }
+            tokio::select! {
+                biased;
+                opened = &mut opening => {
+                    let stream = opened.map_err(|e| {
+                        MqttError::ConnectionError(format!("Failed to open QUIC stream: {e}"))
+                    })?;
+                    transport.stream = WriterStream::Quic(stream);
+                    return Ok(());
+                }
+                _ = progress.wait_for(|progress| progress.closed) => {
+                    return Err(MqttError::NotConnected);
+                }
+                () = std::future::ready(()), if !blocked => {
+                    tracing::debug!("Peer stream limit reached; releasing idle data streams");
+                    blocked = true;
+                }
+                () = became_idle, if blocked => {}
+                () = tokio::time::sleep(retry_interval), if blocked => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "transport-quic")]
     pub fn hold_slot(&self, permit: tokio::sync::OwnedSemaphorePermit) {
         *self.slot.lock() = Some(permit);
     }
@@ -973,7 +1018,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
-        let (_read_half, write_half) = client.unwrap().into_split();
+        let write_half = client.unwrap().into_split().1;
         (
             Arc::new(UnifiedWriter::tcp(write_half)),
             accepted.unwrap().0,
@@ -1349,7 +1394,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tls_flush_waiter_is_not_told_ok_after_the_flusher_is_cancelled_mid_tls_flush() {
         use tokio::io::AsyncReadExt;
-        let (writer, _read_half, mut server) = tls_writer_pair().await;
+        let (writer, read_half, mut server) = tls_writer_pair().await;
         loop {
             let end = writer.commit(&kib_publish()).unwrap();
             if tokio::time::timeout(Duration::from_millis(100), writer.flush_through(end))
@@ -1393,5 +1438,6 @@ mod tests {
             received >= waiter_end,
             "the flush returned Ok, yet the server received only {received} of the {waiter_end} bytes it covers and no more arrived (cancelled flusher had taken the waiter's bytes: {taken_by_flusher})"
         );
+        drop(read_half);
     }
 }

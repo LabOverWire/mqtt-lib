@@ -390,6 +390,7 @@ Flow headers use RFC 9000 encoding (2-bit length prefix), distinct from MQTT's v
 
 - **DataPerPublish (client):** open_uni → write flow header → write packet → finish() → yield_now()
 - **DataPerTopic (client/broker):** Cached with 300s idle timeout and LRU eviction at 100 streams. Streams are finished on eviction.
+- **Peer stream limit (client):** when the broker's concurrent stream limit holds back a new topic stream, the client finishes idle cached topic streams in least-recently-used order, `open/8 + 1` of them, where `open` is the number of opened topic streams (a stand-in for the broker's limit, which Quinn does not expose). A peer may return stream credit only in batches (Quinn waits until more than 1/8 of its limit is freed), so finishing a single evicted stream is not enough. If the credit has not arrived within `max(100 ms, 4 × RTT)`, the client finishes another batch. A topic stream that carried a SUBSCRIBE with flow headers on is never finished this way, by LRU eviction or by the idle timeout, because ending its flow drops the subscription at the broker; such streams do not count toward the 100-stream cache. Replacing a topic's stream can still reorder that topic if a publish on the old stream is still being read when the new stream's first publish arrives. A busy topic is the most recently used, so its stream is finished last.
 - **Control stream:** Persists for connection lifetime. Only closed on disconnect.
 
 ### Disconnect Draining
