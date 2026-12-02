@@ -105,6 +105,24 @@ fn control_memory_backend_with_non_removing_reader() {
     );
 }
 
+#[test]
+fn memory_backend_expired_removal_keeps_newer_retained_message() {
+    let backend = Arc::new(MemoryBackend::new());
+    let reader = Arc::clone(&backend);
+    let lost = count_losses(
+        backend_writer(backend),
+        move |rt| {
+            rt.block_on(reader.remove_expired_retained_message(TOPIC))
+                .unwrap();
+        },
+        BACKEND_ROUNDS,
+    );
+    assert_eq!(
+        lost, 0,
+        "expired-only removal deleted a fresh retained message {lost}/{BACKEND_ROUNDS} times"
+    );
+}
+
 struct SharedMemory(Arc<MemoryBackend>);
 
 impl StorageBackend for SharedMemory {
@@ -122,6 +140,10 @@ impl StorageBackend for SharedMemory {
 
     async fn remove_retained_message(&self, topic: &str) -> Result<()> {
         self.0.remove_retained_message(topic).await
+    }
+
+    async fn remove_expired_retained_message(&self, topic: &str) -> Result<()> {
+        self.0.remove_expired_retained_message(topic).await
     }
 
     async fn get_retained_messages(
