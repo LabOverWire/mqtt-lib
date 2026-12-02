@@ -88,19 +88,29 @@ impl BridgeManager {
     /// Adds a new bridge.
     ///
     /// # Errors
-    /// Returns an error if the bridge already exists.
+    /// Returns an error if a bridge with the same name already exists, or if the
+    /// configuration is invalid (see [`BridgeConfig::validate`]).
     pub fn add_bridge(&self, config: BridgeConfig) -> Result<()> {
-        let name = config.name.clone();
-
-        if self.bridges.read().contains_key(&name) {
+        if self.bridges.read().contains_key(&config.name) {
             return Err(BridgeError::ConfigurationError(format!(
-                "Bridge '{name}' already exists"
+                "Bridge '{}' already exists",
+                config.name
             )));
         }
 
-        self.get_or_init_loop_prevention(&config);
+        let bridge = self.build_bridge(config)?;
+        self.launch_bridge(bridge);
+        Ok(())
+    }
 
-        let bridge = Arc::new(BridgeConnection::new(config, self.router.clone())?);
+    fn build_bridge(&self, config: BridgeConfig) -> Result<Arc<BridgeConnection>> {
+        let bridge = BridgeConnection::new(config, self.router.clone())?;
+        self.get_or_init_loop_prevention(bridge.config());
+        Ok(Arc::new(bridge))
+    }
+
+    fn launch_bridge(&self, bridge: Arc<BridgeConnection>) {
+        let name = bridge.config().name.clone();
 
         bridge.start();
 
@@ -119,11 +129,8 @@ impl BridgeManager {
             })
         };
 
-        let task_name = name.clone();
-        self.bridges.write().insert(name, bridge);
-        self.tasks.lock().insert(task_name, task);
-
-        Ok(())
+        self.bridges.write().insert(name.clone(), bridge);
+        self.tasks.lock().insert(name, task);
     }
 
     /// Removes a bridge.
@@ -261,16 +268,23 @@ impl BridgeManager {
 
     /// Reloads bridge configuration.
     ///
+    /// The new configuration is checked before the running bridge of the same name is
+    /// stopped, so a refused configuration leaves that bridge running.
+    ///
     /// # Errors
-    /// Returns an error if removing or adding the bridge fails.
+    /// Returns an error if the configuration is invalid (see [`BridgeConfig::validate`]),
+    /// in which case the running bridge is kept, or if removing the running bridge fails
+    /// (see [`Self::remove_bridge`]).
     pub async fn reload_bridge(&self, config: BridgeConfig) -> Result<()> {
-        let name = config.name.clone();
+        let bridge = self.build_bridge(config)?;
+        let name = bridge.config().name.clone();
 
         if self.bridges.read().contains_key(&name) {
             self.remove_bridge(&name).await?;
         }
 
-        self.add_bridge(config)
+        self.launch_bridge(bridge);
+        Ok(())
     }
 }
 
