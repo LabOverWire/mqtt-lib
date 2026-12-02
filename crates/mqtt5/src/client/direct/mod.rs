@@ -2236,11 +2236,15 @@ impl DirectClientInner {
 
         #[cfg(feature = "transport-quic")]
         let target = match self.subscribe_data_flow_manager(&packet) {
-            Some(manager) => CommitTarget::Data(
-                manager
+            Some(manager) => {
+                let prepared = manager
                     .prepare(&DataStream::Topic(packet.filters[0].filter.clone()), 0)
-                    .await?,
-            ),
+                    .await?;
+                if manager.flow_headers_enabled() {
+                    prepared.bind_flow_state();
+                }
+                CommitTarget::Data(prepared)
+            }
             None => CommitTarget::Control(writer.reserve_room(size).await),
         };
         #[cfg(not(feature = "transport-quic"))]

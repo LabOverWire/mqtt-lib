@@ -7,11 +7,13 @@ use mqtt5::transport::StreamStrategy;
 use mqtt5::{MqttClient, QoS};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use ulid::Ulid;
 
 const DISTINCT_TOPICS: usize = 160;
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(15);
+const COLD_TOPIC_BOUND: usize = 1_000_000;
 
 async fn start_quic_broker(max_streams: Option<u32>) -> (BrokerShutdownHandle, SocketAddr) {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -191,5 +193,137 @@ async fn an_evicted_topic_opens_a_new_stream_and_keeps_its_order() {
         .disconnect()
         .await
         .expect("subscriber disconnect");
+    shutdown.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_topic_keeps_its_order_while_cold_topics_exhaust_a_small_broker_stream_limit() {
+    let (shutdown, addr) = start_quic_broker(Some(10)).await;
+    let url = format!("quic://{addr}");
+
+    let subscriber = MqttClient::new(format!("topic-credit-sub-{}", Ulid::new()));
+    subscriber.set_insecure_tls(true).await;
+    Box::pin(subscriber.connect(&url))
+        .await
+        .expect("subscriber connects");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&seen);
+    subscriber
+        .subscribe("hot", move |message| {
+            let value: u32 = String::from_utf8_lossy(&message.payload)
+                .parse()
+                .expect("numeric payload");
+            recorder.lock().expect("recorder lock").push(value);
+        })
+        .await
+        .expect("subscribe");
+
+    let publisher = Arc::new(per_topic_client(&url, "hot").await);
+    let cold_publisher = Arc::clone(&publisher);
+    let cold_completed = Arc::new(AtomicUsize::new(0));
+    let cold_counter = Arc::clone(&cold_completed);
+    let cold = tokio::spawn(async move {
+        for index in 0..COLD_TOPIC_BOUND {
+            let topic = format!("cold/{index}");
+            let outcome = tokio::time::timeout(
+                PUBLISH_TIMEOUT,
+                cold_publisher.publish_qos(topic, b"c".to_vec(), QoS::AtMostOnce),
+            )
+            .await;
+            if matches!(outcome, Ok(Ok(_))) {
+                cold_counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+
+    let hot_count: u32 = 5000;
+    for value in 0..hot_count {
+        tokio::time::timeout(
+            PUBLISH_TIMEOUT,
+            publisher.publish_qos("hot", value.to_string().into_bytes(), QoS::AtMostOnce),
+        )
+        .await
+        .expect("hot publish completes")
+        .expect("hot publish succeeds");
+    }
+    cold.abort();
+    let cold_topics = cold_completed.load(Ordering::Relaxed);
+
+    for _ in 0..200 {
+        if seen.lock().expect("seen lock").len() >= hot_count as usize {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let seen = seen.lock().expect("seen lock").clone();
+    let inversions: Vec<(u32, u32)> = seen
+        .windows(2)
+        .filter(|pair| pair[1] < pair[0])
+        .map(|pair| (pair[0], pair[1]))
+        .collect();
+    assert!(
+        cold_topics > 20,
+        "only {cold_topics} cold topics completed; the broker stream limit was never under pressure"
+    );
+    assert!(
+        inversions.is_empty(),
+        "{} hot publishes arrived out of order while {cold_topics} cold topics churned, first: {:?}",
+        inversions.len(),
+        inversions.iter().take(10).collect::<Vec<_>>()
+    );
+    assert_eq!(seen.len(), hot_count as usize);
+    shutdown.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_sent_on_a_topic_flow_survives_broker_stream_limit_pressure() {
+    let (shutdown, addr) = start_quic_broker(Some(10)).await;
+    let url = format!("quic://{addr}");
+    let client = MqttClient::new(format!("topic-credit-flowsub-{}", Ulid::new()));
+    client.set_insecure_tls(true).await;
+    client
+        .set_quic_stream_strategy(StreamStrategy::DataPerTopic)
+        .await;
+    client.set_quic_flow_headers(true).await;
+    Box::pin(client.connect(&url))
+        .await
+        .expect("client connects");
+    let received = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&received);
+    client
+        .subscribe("flow/sub", move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        })
+        .await
+        .expect("subscribe");
+
+    let topics: Vec<String> = (0..30).map(|index| format!("other/{index}")).collect();
+    assert_eq!(
+        first_stalled_publish(&client, &topics, QoS::AtLeastOnce).await,
+        None
+    );
+
+    let sender = MqttClient::new(format!("topic-credit-sender-{}", Ulid::new()));
+    sender.set_insecure_tls(true).await;
+    Box::pin(sender.connect(&url))
+        .await
+        .expect("sender connects");
+    let sent = 5;
+    for _ in 0..sent {
+        sender
+            .publish_qos("flow/sub", b"m".to_vec(), QoS::AtLeastOnce)
+            .await
+            .expect("sender publish");
+    }
+    for _ in 0..80 {
+        if received.load(Ordering::Relaxed) >= sent {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(received.load(Ordering::Relaxed), sent);
+
+    sender.disconnect().await.expect("sender disconnect");
+    client.disconnect().await.expect("client disconnect");
     shutdown.shutdown();
 }

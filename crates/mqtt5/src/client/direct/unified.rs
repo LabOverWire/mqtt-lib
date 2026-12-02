@@ -284,8 +284,9 @@ impl UnifiedWriter {
     #[cfg(feature = "transport-quic")]
     pub async fn open_quic(
         &self,
-        release_idle_streams: impl Fn(),
+        mut release_idle_streams: impl FnMut(),
         streams_idle: &tokio::sync::Notify,
+        retry_interval: Duration,
     ) -> Result<()> {
         let mut transport = self.transport.lock().await;
         let WriterStream::QuicUnopened(connection) = &transport.stream else {
@@ -320,6 +321,7 @@ impl UnifiedWriter {
                     blocked = true;
                 }
                 () = became_idle, if blocked => {}
+                () = tokio::time::sleep(retry_interval), if blocked => {}
             }
         }
     }
@@ -1016,7 +1018,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
-        let (_read_half, write_half) = client.unwrap().into_split();
+        let write_half = client.unwrap().into_split().1;
         (
             Arc::new(UnifiedWriter::tcp(write_half)),
             accepted.unwrap().0,
@@ -1392,7 +1394,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tls_flush_waiter_is_not_told_ok_after_the_flusher_is_cancelled_mid_tls_flush() {
         use tokio::io::AsyncReadExt;
-        let (writer, _read_half, mut server) = tls_writer_pair().await;
+        let (writer, read_half, mut server) = tls_writer_pair().await;
         loop {
             let end = writer.commit(&kib_publish()).unwrap();
             if tokio::time::timeout(Duration::from_millis(100), writer.flush_through(end))
@@ -1436,5 +1438,6 @@ mod tests {
             received >= waiter_end,
             "the flush returned Ok, yet the server received only {received} of the {waiter_end} bytes it covers and no more arrived (cancelled flusher had taken the waiter's bytes: {taken_by_flusher})"
         );
+        drop(read_half);
     }
 }

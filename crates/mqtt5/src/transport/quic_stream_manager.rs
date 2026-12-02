@@ -21,11 +21,68 @@ struct StreamInfo {
     last_used: Mutex<Instant>,
     reserved: AtomicUsize,
     opened: AtomicBool,
+    flow_bound: AtomicBool,
 }
 
 impl StreamInfo {
+    fn new(stream: SharedWriter, flow_id: FlowId) -> Self {
+        Self {
+            stream,
+            flow_id,
+            last_used: Mutex::new(Instant::now()),
+            reserved: AtomicUsize::new(1),
+            opened: AtomicBool::new(false),
+            flow_bound: AtomicBool::new(false),
+        }
+    }
+
+    fn holds_peer_credit(&self) -> bool {
+        self.opened.load(Ordering::Acquire)
+    }
+
+    fn holds_flow_state(&self) -> bool {
+        self.flow_bound.load(Ordering::Acquire)
+    }
+
     fn evictable(&self) -> bool {
-        self.reserved.load(Ordering::Acquire) == 0 && self.stream.try_finish_idle()
+        !self.holds_flow_state()
+            && self.reserved.load(Ordering::Acquire) == 0
+            && self.stream.try_finish_idle()
+    }
+}
+
+struct CreditRelease {
+    batch: usize,
+    target: usize,
+    released: usize,
+    reached_at: Instant,
+    escalate_after: Duration,
+}
+
+impl CreditRelease {
+    fn new(open_streams: usize, rtt: Duration) -> Self {
+        let batch = open_streams / PEER_CREDIT_BATCH_DIVISOR + 1;
+        Self {
+            batch,
+            target: batch,
+            released: 0,
+            reached_at: Instant::now(),
+            escalate_after: CREDIT_ESCALATION_FLOOR.max(rtt * 4),
+        }
+    }
+
+    fn release(&mut self, manager: &QuicStreamManager) {
+        let now = Instant::now();
+        if self.released >= self.target {
+            if now.duration_since(self.reached_at) < self.escalate_after {
+                return;
+            }
+            self.target += self.batch;
+        }
+        self.released += manager.release_idle_topic_streams(self.target - self.released);
+        if self.released >= self.target {
+            self.reached_at = now;
+        }
     }
 }
 
@@ -37,6 +94,9 @@ struct FlowStreamInfo {
 const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_MAX_CACHED_STREAMS: usize = 100;
 const DEFAULT_FLOW_EXPIRE_INTERVAL: u64 = 300;
+const PEER_CREDIT_BATCH_DIVISOR: usize = 8;
+const CREDIT_ESCALATION_FLOOR: Duration = Duration::from_millis(100);
+const CREDIT_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
 pub struct QuicStreamManager {
     connection: Arc<Connection>,
@@ -218,11 +278,17 @@ impl QuicStreamManager {
                     info,
                     drained: Arc::clone(&self.drained),
                 };
-                if !reservation.info.opened.load(Ordering::Acquire) {
+                if !reservation.info.holds_peer_credit() {
+                    let mut credit =
+                        CreditRelease::new(self.open_topic_streams(), self.connection.rtt());
                     reservation
                         .info
                         .stream
-                        .open_quic(|| self.release_idle_topic_streams(), &self.drained)
+                        .open_quic(
+                            || credit.release(self),
+                            &self.drained,
+                            CREDIT_RETRY_INTERVAL,
+                        )
                         .await?;
                     reservation.info.opened.store(true, Ordering::Release);
                 }
@@ -275,7 +341,11 @@ impl QuicStreamManager {
             return Some(Arc::clone(info));
         }
 
-        if streams.len() >= self.max_cached_streams {
+        let unbound = streams
+            .values()
+            .filter(|info| !info.holds_flow_state())
+            .count();
+        if unbound >= self.max_cached_streams {
             let mut by_age: Vec<(Instant, String)> = streams
                 .iter()
                 .map(|(cached, info)| (*info.last_used.lock(), cached.clone()))
@@ -294,34 +364,46 @@ impl QuicStreamManager {
 
         debug!(topic = %topic, "Opening new stream for topic");
         let (stream, flow_id) = self.unopened_stream();
-        let info = Arc::new(StreamInfo {
-            stream,
-            flow_id,
-            last_used: Mutex::new(Instant::now()),
-            reserved: AtomicUsize::new(1),
-            opened: AtomicBool::new(false),
-        });
+        let info = Arc::new(StreamInfo::new(stream, flow_id));
         streams.insert(topic.to_string(), Arc::clone(&info));
         Some(info)
     }
 
-    fn release_idle_topic_streams(&self) {
+    fn open_topic_streams(&self) -> usize {
+        self.topic_streams
+            .lock()
+            .values()
+            .filter(|info| info.holds_peer_credit())
+            .count()
+    }
+
+    fn release_idle_topic_streams(&self, wanted: usize) -> usize {
         let mut streams = self.topic_streams.lock();
-        let cached = streams.len();
-        streams.retain(|topic, info| {
-            let idle = info.evictable();
-            if idle {
+        let mut by_age: Vec<(Instant, String)> = streams
+            .iter()
+            .filter(|(_, info)| info.holds_peer_credit() && !info.holds_flow_state())
+            .map(|(topic, info)| (*info.last_used.lock(), topic.clone()))
+            .collect();
+        by_age.sort();
+        let released: Vec<String> = by_age
+            .into_iter()
+            .map(|(_, topic)| topic)
+            .filter(|topic| streams.get(topic).is_some_and(|info| info.evictable()))
+            .take(wanted)
+            .collect();
+        for topic in &released {
+            if let Some(info) = streams.remove(topic) {
                 trace!(topic = %topic, flow_id = ?info.flow_id, "Finished idle stream to return stream credit");
             }
-            !idle
-        });
-        let released = cached - streams.len();
-        if released > 0 {
+        }
+        if !released.is_empty() {
             debug!(
-                released,
-                "Finished idle topic streams while the peer stream limit is reached"
+                released = released.len(),
+                wanted,
+                "Finished least recently used topic streams while the peer stream limit is reached"
             );
         }
+        released.len()
     }
 
     /// Sends a packet on a topic-specific stream.
@@ -512,6 +594,13 @@ pub(crate) enum PreparedStream {
 }
 
 impl PreparedStream {
+    pub(crate) fn bind_flow_state(&self) {
+        if let Self::Topic(reservation, _) = self {
+            reservation.info.flow_bound.store(true, Ordering::Release);
+            trace!(flow_id = ?reservation.info.flow_id, "Topic stream carries flow-bound state");
+        }
+    }
+
     pub(crate) fn commit_then(
         self,
         packet: &Packet,
@@ -574,15 +663,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_stream_strategy_variants() {
         assert_eq!(StreamStrategy::ControlOnly, StreamStrategy::default());
         assert_ne!(StreamStrategy::DataPerPublish, StreamStrategy::ControlOnly);
         assert_ne!(StreamStrategy::DataPerTopic, StreamStrategy::ControlOnly);
-        assert_ne!(
-            StreamStrategy::DataPerSubscription,
-            StreamStrategy::ControlOnly
-        );
     }
 
     #[test]
