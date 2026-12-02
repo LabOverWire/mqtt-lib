@@ -2,7 +2,7 @@ pub mod cli_helpers;
 
 use mqtt5::time::Duration;
 use mqtt5::{MessageProperties, MqttClient, QoS};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use ulid::Ulid;
 
@@ -24,39 +24,40 @@ pub fn find_workspace_root() -> PathBuf {
     }
 }
 
+pub fn build_cli(cargo: &Path, target_dir: &Path) -> Result<PathBuf, String> {
+    let output = std::process::Command::new(cargo)
+        .current_dir(find_workspace_root())
+        .args(["build", "--release", "-p", "mqttv5-cli", "--target-dir"])
+        .arg(target_dir)
+        .output()
+        .map_err(|error| format!("Failed to run cargo build for the CLI: {error}"))?;
+    if output.status.success() {
+        Ok(target_dir
+            .join("release")
+            .join(format!("mqttv5{}", std::env::consts::EXE_SUFFIX)))
+    } else {
+        Err(format!(
+            "Failed to build CLI ({}):\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
 #[allow(dead_code)]
 pub fn get_cli_binary_path() -> PathBuf {
-    static BUILT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-    let target_dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .parent()
-        .expect("CARGO_TARGET_TMPDIR is inside the target dir")
-        .to_path_buf();
-    let binary = target_dir
-        .join("release")
-        .join(format!("mqttv5{}", std::env::consts::EXE_SUFFIX));
+    static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     let built = BUILT.get_or_init(|| {
-        if binary.exists() {
-            return Ok(());
-        }
-        let output = std::process::Command::new("cargo")
-            .current_dir(find_workspace_root())
-            .args(["build", "--release", "-p", "mqttv5-cli", "--target-dir"])
-            .arg(&target_dir)
-            .output()
-            .map_err(|error| format!("Failed to run cargo build for the CLI: {error}"))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "Failed to build CLI: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ))
-        }
+        let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .parent()
+            .ok_or_else(|| "CARGO_TARGET_TMPDIR is not inside a target dir".to_string())?;
+        build_cli(Path::new("cargo"), target_dir)
     });
-    if let Err(error) = built {
-        panic!("{error}");
+    match built {
+        Ok(binary) => binary.clone(),
+        Err(error) => panic!("{error}"),
     }
-    binary
 }
 
 #[allow(dead_code)]

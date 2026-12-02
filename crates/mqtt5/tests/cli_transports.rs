@@ -118,3 +118,35 @@ async fn test_cli_transport_help() {
         "Should mention TCP transport"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn an_existing_cli_in_the_target_dir_is_still_rebuilt() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = tempfile::tempdir().expect("create temp dir");
+    let target_dir = scratch.path().join("target");
+    let release_dir = target_dir.join("release");
+    std::fs::create_dir_all(&release_dir).expect("create release dir");
+    std::fs::write(release_dir.join("mqttv5"), "stale").expect("write stale cli");
+    let log = scratch.path().join("cargo.log");
+    let cargo = scratch.path().join("cargo");
+    std::fs::write(
+        &cargo,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
+    )
+    .expect("write fake cargo");
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755))
+        .expect("make fake cargo executable");
+
+    let binary = common::build_cli(&cargo, &target_dir).expect("build succeeds");
+
+    assert_eq!(binary, release_dir.join("mqttv5"));
+    let invocation = std::fs::read_to_string(&log).expect("cargo was invoked");
+    assert_eq!(
+        invocation.trim_end(),
+        format!(
+            "build --release -p mqttv5-cli --target-dir {}",
+            target_dir.display()
+        )
+    );
+}
