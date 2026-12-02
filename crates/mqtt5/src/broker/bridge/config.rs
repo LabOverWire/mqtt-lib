@@ -381,6 +381,22 @@ impl BridgeConfig {
         self
     }
 
+    /// The error for a client certificate set without its key, or a key without its certificate.
+    #[must_use]
+    pub(crate) fn unpaired_client_auth_error(&self) -> Option<String> {
+        match (&self.client_cert_file, &self.client_key_file) {
+            (Some(_), None) => Some(format!(
+                "Bridge '{}' sets client_cert_file without client_key_file: the client certificate and key must be given together",
+                self.name
+            )),
+            (None, Some(_)) => Some(format!(
+                "Bridge '{}' sets client_key_file without client_cert_file: the client certificate and key must be given together",
+                self.name
+            )),
+            _ => None,
+        }
+    }
+
     /// Whether the password would be sent unencrypted: the primary protocol is encrypted, a
     /// fallback reaches plain TCP, `use_tls` does not turn that fallback into TLS, a password is
     /// set and `allow_fallback_credentials_without_tls` is not.
@@ -402,8 +418,9 @@ impl BridgeConfig {
     /// `clean_start` set, a protocol version other than MQTT 5.0, a negative or non-finite
     /// `backoff_multiplier`, a zero `outbound_queue_capacity`, a zero
     /// `primary_health_check_interval` with failback enabled and backup brokers configured,
-    /// or a password that a plain TCP fallback from an encrypted protocol would send
-    /// unencrypted without `allow_fallback_credentials_without_tls`.
+    /// `client_cert_file` or `client_key_file` set without the other, or a password that a plain
+    /// TCP fallback from an encrypted protocol would send unencrypted without
+    /// `allow_fallback_credentials_without_tls`.
     pub fn validate(&self) -> crate::Result<()> {
         use crate::error::MqttError;
 
@@ -455,6 +472,10 @@ impl BridgeConfig {
                 "primary_health_check_interval must be greater than zero when failback to the primary is enabled with backup brokers"
                     .into(),
             ));
+        }
+
+        if let Some(message) = self.unpaired_client_auth_error() {
+            return Err(MqttError::Configuration(message));
         }
 
         if self.password_reaches_plain_fallback() {
