@@ -52,7 +52,12 @@ pub fn get_cli_binary_path() -> PathBuf {
         let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .parent()
             .ok_or_else(|| "CARGO_TARGET_TMPDIR is not inside a target dir".to_string())?;
-        build_cli(Path::new("cargo"), target_dir)
+        let cli_target_dir = if cfg!(debug_assertions) {
+            target_dir.to_path_buf()
+        } else {
+            target_dir.join("cli-for-release-tests")
+        };
+        build_cli(Path::new("cargo"), &cli_target_dir)
     });
     match built {
         Ok(binary) => binary.clone(),
