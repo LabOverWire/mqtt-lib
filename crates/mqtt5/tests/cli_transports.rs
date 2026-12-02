@@ -128,11 +128,20 @@ fn an_existing_cli_in_the_target_dir_is_still_rebuilt() {
     let release_dir = target_dir.join("release");
     std::fs::create_dir_all(&release_dir).expect("create release dir");
     std::fs::write(release_dir.join("mqttv5"), "stale").expect("write stale cli");
+    let built = target_dir.join("built-by-cargo").join("mqttv5");
     let log = scratch.path().join("cargo.log");
     let cargo = scratch.path().join("cargo");
+    let artifact = serde_json::json!({
+        "reason": "compiler-artifact",
+        "target": { "name": "mqttv5" },
+        "executable": built,
+    });
     std::fs::write(
         &cargo,
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\necho '{artifact}'\n",
+            log.display()
+        ),
     )
     .expect("write fake cargo");
     std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755))
@@ -140,12 +149,12 @@ fn an_existing_cli_in_the_target_dir_is_still_rebuilt() {
 
     let binary = common::build_cli(&cargo, &target_dir).expect("build succeeds");
 
-    assert_eq!(binary, release_dir.join("mqttv5"));
+    assert_eq!(binary, built);
     let invocation = std::fs::read_to_string(&log).expect("cargo was invoked");
     assert_eq!(
         invocation.trim_end(),
         format!(
-            "build --release -p mqttv5-cli --target-dir {}",
+            "build --release -p mqttv5-cli --message-format=json-render-diagnostics --target-dir {}",
             target_dir.display()
         )
     );

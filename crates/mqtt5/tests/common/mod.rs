@@ -27,22 +27,33 @@ pub fn find_workspace_root() -> PathBuf {
 pub fn build_cli(cargo: &Path, target_dir: &Path) -> Result<PathBuf, String> {
     let output = std::process::Command::new(cargo)
         .current_dir(find_workspace_root())
-        .args(["build", "--release", "-p", "mqttv5-cli", "--target-dir"])
+        .args([
+            "build",
+            "--release",
+            "-p",
+            "mqttv5-cli",
+            "--message-format=json-render-diagnostics",
+            "--target-dir",
+        ])
         .arg(target_dir)
         .output()
         .map_err(|error| format!("Failed to run cargo build for the CLI: {error}"))?;
-    if output.status.success() {
-        Ok(target_dir
-            .join("release")
-            .join(format!("mqttv5{}", std::env::consts::EXE_SUFFIX)))
-    } else {
-        Err(format!(
-            "Failed to build CLI ({}):\n{}{}",
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        return Err(format!(
+            "Failed to build CLI ({}):\n{stdout}{}",
             output.status,
-            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
-        ))
+        ));
     }
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| {
+            message["reason"] == "compiler-artifact" && message["target"]["name"] == "mqttv5"
+        })
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+        .ok_or_else(|| format!("cargo reported no mqttv5 executable:\n{stdout}"))
 }
 
 #[allow(dead_code)]
@@ -52,12 +63,7 @@ pub fn get_cli_binary_path() -> PathBuf {
         let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .parent()
             .ok_or_else(|| "CARGO_TARGET_TMPDIR is not inside a target dir".to_string())?;
-        let cli_target_dir = if cfg!(debug_assertions) {
-            target_dir.to_path_buf()
-        } else {
-            target_dir.join("cli-for-release-tests")
-        };
-        build_cli(Path::new("cargo"), &cli_target_dir)
+        build_cli(Path::new("cargo"), &target_dir.join("cli-tests"))
     });
     match built {
         Ok(binary) => binary.clone(),
