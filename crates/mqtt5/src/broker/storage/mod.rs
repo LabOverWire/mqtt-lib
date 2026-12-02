@@ -840,11 +840,9 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails during cleanup.
     pub async fn cleanup_expired(&self) -> Result<()> {
-        let now = SystemTime::now();
-
         {
             let mut cache = self.retained_cache.write().await;
-            cache.retain(|_, msg| msg.expires_at.is_none_or(|expiry| expiry > now));
+            cache.retain(|_, msg| !msg.is_expired());
         }
 
         {
