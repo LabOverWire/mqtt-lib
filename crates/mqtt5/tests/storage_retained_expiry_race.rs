@@ -301,9 +301,9 @@ impl StorageBackend for StoreAsTheReadMessageExpires {
     }
 }
 
-fn expiring_in_a_second() -> RetainedMessage {
+fn expiring_within_two_seconds() -> RetainedMessage {
     let mut packet = PublishPacket::new(TOPIC, &b"old"[..], QoS::AtMostOnce);
-    packet.properties.set_message_expiry_interval(1);
+    packet.properties.set_message_expiry_interval(2);
     RetainedMessage::new(packet)
 }
 
@@ -320,7 +320,7 @@ async fn default_expired_removal_keeps_a_message_stored_as_the_read_one_expires(
     let dir = tempfile::tempdir().expect("temp dir");
     let backend = Arc::new(FileBackend::new(dir.path()).await.expect("backend"));
     backend
-        .store_retained_message(TOPIC, expiring_in_a_second())
+        .store_retained_message(TOPIC, expiring_within_two_seconds())
         .await
         .expect("store expiring");
     let wrapper = StoreAsTheReadMessageExpires(Arc::clone(&backend));
@@ -331,4 +331,108 @@ async fn default_expired_removal_keeps_a_message_stored_as_the_read_one_expires(
     let left = stored_payload(&backend).await;
     backend.shutdown().await.expect("shutdown");
     assert_eq!(left.as_deref(), Some(&b"fresh"[..]));
+}
+
+struct KeepsExpiredRetained {
+    retained: std::sync::Mutex<std::collections::HashMap<String, RetainedMessage>>,
+    rest: MemoryBackend,
+}
+
+impl StorageBackend for KeepsExpiredRetained {
+    fn queue_handle(&self, client_id: &str) -> QueueHandle {
+        self.rest.queue_handle(client_id)
+    }
+
+    fn store_retained_message(
+        &self,
+        topic: &str,
+        message: RetainedMessage,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        self.retained
+            .lock()
+            .expect("retained map")
+            .insert(topic.to_string(), message);
+        std::future::ready(Ok(()))
+    }
+
+    fn get_retained_message(
+        &self,
+        topic: &str,
+    ) -> impl std::future::Future<Output = Result<Option<RetainedMessage>>> + Send {
+        std::future::ready(Ok(self
+            .retained
+            .lock()
+            .expect("retained map")
+            .get(topic)
+            .cloned()))
+    }
+
+    fn remove_retained_message(
+        &self,
+        topic: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        self.retained.lock().expect("retained map").remove(topic);
+        std::future::ready(Ok(()))
+    }
+
+    fn get_retained_messages(
+        &self,
+        topic_filter: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<(String, RetainedMessage)>>> + Send {
+        std::future::ready(Ok(self
+            .retained
+            .lock()
+            .expect("retained map")
+            .iter()
+            .filter(|(topic, _)| topic_filter == "#" || topic.as_str() == topic_filter)
+            .map(|(topic, message)| (topic.clone(), message.clone()))
+            .collect()))
+    }
+
+    async fn store_session(&self, session: ClientSession) -> Result<()> {
+        self.rest.store_session(session).await
+    }
+
+    async fn get_session(&self, client_id: &str) -> Result<Option<ClientSession>> {
+        self.rest.get_session(client_id).await
+    }
+
+    async fn remove_session(&self, client_id: &str) -> Result<()> {
+        self.rest.remove_session(client_id).await
+    }
+
+    async fn queue_message(&self, message: QueuedMessage) -> Result<()> {
+        self.rest.queue_message(message).await
+    }
+
+    async fn get_queued_messages(&self, client_id: &str) -> Result<Vec<QueuedMessage>> {
+        self.rest.get_queued_messages(client_id).await
+    }
+
+    async fn remove_queued_messages(&self, client_id: &str) -> Result<()> {
+        self.rest.remove_queued_messages(client_id).await
+    }
+
+    async fn cleanup_expired(&self) -> Result<()> {
+        self.rest.cleanup_expired().await
+    }
+}
+
+#[tokio::test]
+async fn storage_never_serves_an_expired_message_a_backend_still_holds() {
+    let storage = Storage::new(KeepsExpiredRetained {
+        retained: std::sync::Mutex::new(std::collections::HashMap::new()),
+        rest: MemoryBackend::new(),
+    });
+    storage
+        .store_retained(TOPIC, expired())
+        .await
+        .expect("store expired");
+    let first = storage.get_retained(TOPIC).await;
+    let second = storage.get_retained(TOPIC).await;
+    assert!(first.is_none(), "expired message served from the cache");
+    assert!(
+        second.is_none(),
+        "expired message served again from the backend"
+    );
 }

@@ -682,14 +682,15 @@ impl<B: StorageBackend + 'static> Storage<B> {
             return None;
         }
 
-        if let Ok(Some(msg)) = self.backend.get_retained_message(topic).await {
-            self.retained_cache
-                .write()
-                .await
-                .insert(topic.to_string(), msg.clone());
-            Some(msg)
-        } else {
-            None
+        match self.backend.get_retained_message(topic).await {
+            Ok(Some(msg)) if !msg.is_expired() => {
+                self.retained_cache
+                    .write()
+                    .await
+                    .insert(topic.to_string(), msg.clone());
+                Some(msg)
+            }
+            _ => None,
         }
     }
 
