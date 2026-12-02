@@ -128,10 +128,12 @@ fn files(dir: &Path) -> usize {
         .sum()
 }
 
-async fn subscribe(sub: &mut TcpStream) {
+async fn subscribe(sub: &mut TcpStream, buf: &mut Vec<u8>) {
     sub.write_all(&[0x82, 8, 0, 1, 0, 0, 2, b'a', b't', 1])
         .await
         .expect("SUBSCRIBE");
+    let (header, _) = read_packet(sub, buf).await.expect("SUBACK");
+    assert_eq!(header, 0x90);
 }
 
 async fn publish_all(addr: SocketAddr) -> usize {
@@ -173,8 +175,8 @@ async fn receive_all(stream: &mut TcpStream, buf: &mut Vec<u8>, until: usize) ->
 
 async fn stall_backlog_and_shut_down(dir: &Path) -> (usize, usize, TcpStream) {
     let (addr, shutdown, run) = start(dir).await.expect("broker");
-    let (mut sub, _) = connect(addr, "sub", true).await;
-    subscribe(&mut sub).await;
+    let (mut sub, mut buf) = connect(addr, "sub", true).await;
+    subscribe(&mut sub, &mut buf).await;
     let acked = publish_all(addr).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -298,7 +300,7 @@ async fn control_shutdown_with_a_reading_subscriber_delivers_and_returns_promptl
     let dir = tempfile::tempdir().expect("tempdir");
     let (addr, shutdown, run) = start(dir.path()).await.expect("broker");
     let (mut sub, mut sub_buf) = connect(addr, "sub", true).await;
-    subscribe(&mut sub).await;
+    subscribe(&mut sub, &mut sub_buf).await;
     let reader = tokio::spawn(async move {
         let seen = receive_all(&mut sub, &mut sub_buf, usize::from(MESSAGES)).await;
         (seen, sub)
@@ -332,9 +334,7 @@ fn with_hour_long_will(options: ConnectOptions) -> ConnectOptions {
 
 async fn park_offline_subscriber(addr: SocketAddr) {
     let (mut sub, mut buf) = connect(addr, "sub", true).await;
-    subscribe(&mut sub).await;
-    let (header, _) = read_packet(&mut sub, &mut buf).await.expect("SUBACK");
-    assert_eq!(header, 0x90);
+    subscribe(&mut sub, &mut buf).await;
     sub.write_all(&[0xE0, 0]).await.expect("DISCONNECT");
     assert!(read_packet(&mut sub, &mut buf).await.is_none());
 }
