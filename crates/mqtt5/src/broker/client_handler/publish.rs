@@ -26,6 +26,12 @@ use crate::broker::router::RoutableMessage;
 
 use super::{write_until_deadline, ClientHandler, InflightPublish};
 
+fn acknowledged_packet_id(publish: &PublishPacket) -> Result<u16> {
+    publish.packet_id.ok_or_else(|| {
+        MqttError::ProtocolError("PUBLISH with QoS above 0 has no packet identifier".to_string())
+    })
+}
+
 impl ClientHandler {
     #[cfg(feature = "opentelemetry")]
     pub(super) async fn route_with_trace_context(
@@ -54,7 +60,11 @@ impl ClientHandler {
     }
 
     pub(super) async fn handle_publish(&mut self, mut publish: PublishPacket) -> Result<()> {
-        let client_id = self.client_id.clone().unwrap();
+        let Some(client_id) = self.client_id.clone() else {
+            return Err(MqttError::ProtocolError(
+                "PUBLISH received before CONNECT".to_string(),
+            ));
+        };
 
         let resent = self.awaiting_pubrel(&publish);
         if resent.is_none() {
@@ -238,12 +248,12 @@ impl ClientHandler {
                 #[cfg(not(feature = "opentelemetry"))]
                 self.route_publish(&publish, Some(client_id)).await;
 
-                let mut puback = PubAckPacket::new(publish.packet_id.unwrap());
+                let mut puback = PubAckPacket::new(acknowledged_packet_id(&publish)?);
                 puback.reason_code = ReasonCode::Success;
                 self.write_to_client(Packet::PubAck(puback)).await?;
             }
             QoS::ExactlyOnce => {
-                let packet_id = publish.packet_id.unwrap();
+                let packet_id = acknowledged_packet_id(&publish)?;
                 if let Some(ref storage) = self.storage {
                     let inflight = InflightMessage::from_publish(
                         &publish,
@@ -269,12 +279,12 @@ impl ClientHandler {
         match publish.qos {
             QoS::AtMostOnce => {}
             QoS::AtLeastOnce => {
-                let mut puback = PubAckPacket::new(publish.packet_id.unwrap());
+                let mut puback = PubAckPacket::new(acknowledged_packet_id(&publish)?);
                 puback.reason_code = ReasonCode::Success;
                 self.write_to_client(Packet::PubAck(puback)).await?;
             }
             QoS::ExactlyOnce => {
-                let packet_id = publish.packet_id.unwrap();
+                let packet_id = acknowledged_packet_id(&publish)?;
                 self.inflight_publishes
                     .insert(packet_id, InflightPublish::Handled);
                 let mut pubrec = PubRecPacket::new(packet_id);
@@ -404,10 +414,10 @@ impl ClientHandler {
 
     pub(super) async fn handle_puback(&mut self, puback: &PubAckPacket) {
         if self.outbound_inflight.remove(&puback.packet_id).is_some() {
-            if let Some(ref storage) = self.storage {
+            if let (Some(storage), Some(client_id)) = (&self.storage, self.client_id.as_deref()) {
                 if let Err(e) = storage
                     .remove_inflight_message(
-                        self.client_id.as_ref().unwrap(),
+                        client_id,
                         puback.packet_id,
                         InflightDirection::Outbound,
                     )
@@ -449,10 +459,11 @@ impl ClientHandler {
     pub(super) async fn handle_pubrec(&mut self, pubrec: PubRecPacket) -> Result<()> {
         if pubrec.reason_code.is_error() {
             if self.outbound_inflight.remove(&pubrec.packet_id).is_some() {
-                if let Some(ref storage) = self.storage {
+                if let (Some(storage), Some(client_id)) = (&self.storage, self.client_id.as_deref())
+                {
                     if let Err(e) = storage
                         .remove_inflight_message(
-                            self.client_id.as_ref().unwrap(),
+                            client_id,
                             pubrec.packet_id,
                             InflightDirection::Outbound,
                         )
@@ -473,10 +484,10 @@ impl ClientHandler {
 
         if let Some(routable) = self.outbound_inflight.get(&pubrec.packet_id) {
             self.awaiting_pubcomp.insert(pubrec.packet_id);
-            if let Some(ref storage) = self.storage {
+            if let (Some(storage), Some(client_id)) = (&self.storage, self.client_id.as_ref()) {
                 let inflight = InflightMessage::from_publish(
                     &routable.publish,
-                    self.client_id.as_ref().unwrap().clone(),
+                    client_id.clone(),
                     InflightDirection::Outbound,
                     InflightPhase::AwaitingPubcomp,
                 )
@@ -495,13 +506,16 @@ impl ClientHandler {
     }
 
     pub(super) async fn handle_pubrel(&mut self, pubrel: PubRelPacket) -> Result<()> {
+        let Some(client_id) = self.client_id.clone() else {
+            return Err(MqttError::ProtocolError(
+                "PUBREL received before CONNECT".to_string(),
+            ));
+        };
         let reason_code = if let Some(entry) = self.inflight_publishes.remove(&pubrel.packet_id) {
-            let client_id = self.client_id.as_ref().unwrap();
-
             if let Some(ref storage) = self.storage {
                 if let Err(e) = storage
                     .remove_inflight_message(
-                        client_id,
+                        &client_id,
                         pubrel.packet_id,
                         InflightDirection::Inbound,
                     )
@@ -516,9 +530,9 @@ impl ClientHandler {
 
             if let InflightPublish::Pending(publish) = entry {
                 #[cfg(feature = "opentelemetry")]
-                self.route_with_trace_context(&publish, client_id).await?;
+                self.route_with_trace_context(&publish, &client_id).await?;
                 #[cfg(not(feature = "opentelemetry"))]
-                self.route_publish(&publish, Some(client_id)).await;
+                self.route_publish(&publish, Some(&client_id)).await;
             }
 
             ReasonCode::Success
@@ -534,10 +548,10 @@ impl ClientHandler {
 
     pub(super) async fn handle_pubcomp(&mut self, pubcomp: &PubCompPacket) {
         if self.outbound_inflight.remove(&pubcomp.packet_id).is_some() {
-            if let Some(ref storage) = self.storage {
+            if let (Some(storage), Some(client_id)) = (&self.storage, self.client_id.as_deref()) {
                 if let Err(e) = storage
                     .remove_inflight_message(
-                        self.client_id.as_ref().unwrap(),
+                        client_id,
                         pubcomp.packet_id,
                         InflightDirection::Outbound,
                     )
@@ -678,10 +692,10 @@ impl ClientHandler {
         }
         if let Packet::Publish(publish) = packet {
             if let (Some(packet_id), true) = (publish.packet_id, qos != QoS::AtMostOnce) {
-                if let Some(ref storage) = self.storage {
+                if let (Some(storage), Some(client_id)) = (&self.storage, self.client_id.as_ref()) {
                     let inflight = InflightMessage::from_publish(
                         &publish,
-                        self.client_id.as_ref().unwrap().clone(),
+                        client_id.clone(),
                         InflightDirection::Outbound,
                         InflightPhase::AwaitingPubrec,
                     )
@@ -773,8 +787,8 @@ impl ClientHandler {
     #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
     fn build_server_stream_manager(
         &self,
+        conn: Arc<quinn::Connection>,
     ) -> crate::broker::server_stream_manager::ServerStreamManager {
-        let conn = self.quic_connection.clone().unwrap();
         let manager = crate::broker::server_stream_manager::ServerStreamManager::new(
             conn,
             self.protocol_version,
@@ -795,29 +809,25 @@ impl ClientHandler {
     async fn write_publish_bytes(&mut self, topic: &str, qos: QoS) -> Result<()> {
         use crate::broker::config::ServerDeliveryStrategy;
 
-        if self.quic_connection.is_some() {
-            if let Some(flow_id) = self.pending_target_flow {
-                if self.server_stream_manager.is_none() {
-                    self.server_stream_manager = Some(self.build_server_stream_manager());
-                }
-                return self
-                    .server_stream_manager
-                    .as_mut()
-                    .unwrap()
-                    .write_publish_to_flow(flow_id, &self.write_buffer)
-                    .await;
-            }
-            if self.server_delivery_strategy == ServerDeliveryStrategy::ControlOnly {
+        if let Some(conn) = self.quic_connection.clone() {
+            if self.pending_target_flow.is_none()
+                && self.server_delivery_strategy == ServerDeliveryStrategy::ControlOnly
+            {
                 return self.transport.write(&self.write_buffer).await;
             }
-            if self.server_stream_manager.is_none() {
-                self.server_stream_manager = Some(self.build_server_stream_manager());
+            let manager = match self.server_stream_manager.take() {
+                Some(manager) => manager,
+                None => self.build_server_stream_manager(conn),
+            };
+            let manager = self.server_stream_manager.insert(manager);
+            match self.pending_target_flow {
+                Some(flow_id) => {
+                    manager
+                        .write_publish_to_flow(flow_id, &self.write_buffer)
+                        .await
+                }
+                None => manager.write_publish(topic, &self.write_buffer, qos).await,
             }
-            self.server_stream_manager
-                .as_mut()
-                .unwrap()
-                .write_publish(topic, &self.write_buffer, qos)
-                .await
         } else {
             self.transport.write(&self.write_buffer).await
         }
