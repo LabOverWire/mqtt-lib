@@ -290,8 +290,8 @@ Both come from Table 4, where the numbers are correct but not explained.
 
 - [x] D1 to D4 decided
 - [x] Phase 0: extension requested (sent 2026-12-01, asks for Jan 02, 2027)
-- [ ] Phase 1: sizing and harness (sizing, pacing check and script rescue done; runner phases open)
-- [ ] Phase 2: campaign
-- [ ] Investigations I1 and I2
-- [ ] Phase 3: numbers and presentation
-- [ ] Phase 4: letter, deposit, submission
+- [x] Phase 1: sizing and harness
+- [x] Phase 2: campaign (6,314 runs, 14 phases, finished 2026-12-03)
+- [x] Investigations I1 and I2
+- [x] Phase 3: numbers and presentation
+- [ ] Phase 4: letter updated on disk; deposit and submission open
