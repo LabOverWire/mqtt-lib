@@ -18,7 +18,7 @@ LOSS = 1
 REFERENCE_TOPICS = 8
 REFERENCE_RATE = 500
 TOPICS = [2, 4, 8, 16, 32]
-RATES = [125, 250, 500, 1000, 2000]
+RATES = [125, 250, 500, 1000]
 
 
 def cell(data, config, topics, rate):
@@ -53,35 +53,55 @@ def plot_series(ax, data, field, points):
     ax.set_xticks(range(len(points)))
 
 
-def draw(data, output_dir: Path):
-    apply_style()
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(5, 6.4))
-
-    plot_series(ax1, data, "E", [(topics, REFERENCE_RATE) for topics in TOPICS])
-    ax1.set_xlabel("Topics (streams)")
-    ax1.set_ylabel("Excess co-occurrence $E$")
-    ax1.set_xticklabels([str(t) for t in TOPICS])
-    ax1.set_ylim(0, 1.0)
-    ax1.text(
-        0.03,
-        0.06,
+def isolation_hint(ax, x, align):
+    ax.text(
+        x,
+        0.05,
         "more isolated",
-        transform=ax1.transAxes,
+        ha=align,
+        transform=ax.transAxes,
         fontsize=8,
         style="italic",
         color="0.4",
     )
-    ax1.legend(loc="lower right", framealpha=0.9, fontsize=8)
-    ax1.set_title("(a) Excess vs. topic count (500 msg/s)", fontsize=9)
 
-    plot_series(ax2, data, "R0", [(REFERENCE_TOPICS, rate) for rate in RATES])
-    ax2.set_xlabel("Offered rate (msg/s, 8 topics)")
-    ax2.set_ylabel("Chance level $R_0$")
-    ax2.set_xticklabels([str(r) for r in RATES])
-    ax2.set_ylim(0, 0.6)
-    ax2.set_title("(b) Chance level vs. offered rate", fontsize=9)
 
-    fig.tight_layout()
+def draw(data, output_dir: Path):
+    apply_style()
+    fig, (ax_topics, ax_rate, ax_chance) = plt.subplots(1, 3, figsize=(7.0, 2.6))
+    by_topics = [(topics, REFERENCE_RATE) for topics in TOPICS]
+    by_rate = [(REFERENCE_TOPICS, rate) for rate in RATES]
+
+    plot_series(ax_topics, data, "E", by_topics)
+    ax_topics.set_xlabel(f"(a)  Topics\n{REFERENCE_RATE} msg/s")
+    ax_topics.set_ylabel("Excess co-occurrence $E$")
+    ax_topics.set_xticklabels([str(t) for t in TOPICS])
+    ax_topics.set_ylim(0, 1.0)
+    isolation_hint(ax_topics, 0.04, "left")
+
+    plot_series(ax_rate, data, "E", by_rate)
+    ax_rate.set_xlabel(f"(b)  Offered rate (msg/s)\n{REFERENCE_TOPICS} topics")
+    ax_rate.set_ylabel("Excess co-occurrence $E$")
+    ax_rate.set_xticklabels([str(r) for r in RATES])
+    ax_rate.set_ylim(0, 1.0)
+    isolation_hint(ax_rate, 0.96, "right")
+
+    plot_series(ax_chance, data, "R0", by_rate)
+    ax_chance.set_xlabel(f"(c)  Offered rate (msg/s)\n{REFERENCE_TOPICS} topics")
+    ax_chance.set_ylabel("Chance level $R_0$")
+    ax_chance.set_xticklabels([str(r) for r in RATES])
+    ax_chance.set_ylim(0, 0.6)
+
+    handles, labels = ax_topics.get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        ncol=len(labels),
+        fontsize=8,
+        frameon=False,
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.92))
     save_figure(fig, output_dir, "fig_hol_excess")
 
 

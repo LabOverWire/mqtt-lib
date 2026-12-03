@@ -492,6 +492,9 @@ def limit_summary(key, runs):
     limit = int(key["params"].get("streams", limits_model.DEFAULT_STREAM_LIMIT))
     window = int(key["params"].get("window", limits_model.DEFAULT_WINDOW))
     streams = 1 if strategy == "control-only" else topics
+    stream = limits_model.stream_bound(strategy, topics, limit, window, rtt)
+    connection = limits_model.connection_bound(rtt)
+    predicted = limits_model.predicted_rate(stream, connection)
     summary["model"] = {
         "strategy": strategy,
         "rtt_ms": rtt * 1000.0,
@@ -499,30 +502,18 @@ def limit_summary(key, runs):
         "stream_window": window,
         "credit_over_rtt": limit / rtt,
         "window_over_rtt": streams * window / rtt / limits_model.BYTES_PER_MESSAGE,
-        "bound": limits_model.transport_bound(strategy, topics, limit, window, rtt),
+        "stream_bound": stream,
+        "connection_bound": connection,
+        "predicted": predicted,
+        "binding": limits_model.binding_limit(strategy, stream, connection),
         "measured": rate,
+        "measured_over_predicted": rate / predicted,
         "in_flight": rate * rtt,
         "stream_data_blocked": max(nested(runs, "quic", "stream_data_blocked")),
         "data_blocked": max(nested(runs, "quic", "data_blocked")),
         "streams_blocked_uni": max(nested(runs, "quic", "streams_blocked_uni")),
     }
     return summary
-
-
-def apply_ceiling(cells):
-    models = [
-        cell["summary"]["model"]
-        for cell in cells.values()
-        if cell["summary"].get("model")
-    ]
-    ceiling = limits_model.rate_ceiling(
-        [(model["bound"], model["measured"]) for model in models]
-    )
-    for model in models:
-        predicted = limits_model.predicted_rate(model["bound"], ceiling)
-        model["ceiling"] = ceiling
-        model["predicted"] = predicted
-        model["measured_over_predicted"] = model["measured"] / predicted
 
 
 def summarise(key, runs):
@@ -758,7 +749,6 @@ def collect(results, jobs=1, phases=None) -> dict:
                 if "error" in run
             ]
             cell["summary"] = summarise(cell["key"], cell["runs"])
-        apply_ceiling(cells)
         numbers["phases"][phase] = {
             "cells": dict(sorted(cells.items())),
             "pairwise": pairwise(cells),
@@ -1023,12 +1013,15 @@ def limits_table(cells):
         "publish msg/s mean ±95%",
         "delivered msg/s",
         "RTT ms",
-        "credit / RTT",
-        "window / RTT",
-        "ceiling",
+        "stream bound",
+        "connection bound",
         "predicted",
+        "binding limit",
         "measured / predicted",
         "streams in flight",
+        "stream data blocked",
+        "data blocked",
+        "streams blocked",
     ]
     rows = []
     for cell in cells:
@@ -1042,12 +1035,15 @@ def limits_table(cells):
                 plus_minus(s.get("publish_rate"), 0),
                 plus_minus(s.get("unique"), 0),
                 number(model.get("rtt_ms")),
-                number(model.get("credit_over_rtt"), 0),
-                number(model.get("window_over_rtt"), 0),
-                number(model.get("ceiling"), 0),
+                number(model.get("stream_bound"), 0),
+                number(model.get("connection_bound"), 0),
                 number(model.get("predicted"), 0),
+                model.get("binding", "-"),
                 number(model.get("measured_over_predicted"), 2),
                 number(model.get("in_flight"), 1),
+                number(model.get("stream_data_blocked"), 0),
+                number(model.get("data_blocked"), 0),
+                number(model.get("streams_blocked_uni"), 0),
             ]
         )
     return table(header, rows)

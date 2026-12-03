@@ -437,7 +437,13 @@ def test_smoke_data_covers_every_cell_type(tmp_path):
     limits = numbers["phases"]["limits"]["cells"].values()
     modelled = [entry for entry in limits if entry["summary"].get("model")]
     assert len(modelled) == 20
-    assert all(entry["summary"]["model"]["predicted"] > 0 for entry in modelled)
+    for entry in modelled:
+        model = entry["summary"]["model"]
+        assert model["predicted"] == min(
+            model["stream_bound"], model["connection_bound"]
+        )
+        assert model["binding"] in rerun_numbers.limits_model.BINDING_LIMITS
+        assert 0.7 < model["measured_over_predicted"] < 1.1
     latency = numbers["phases"]["connlat"]["cells"].values()
     assert all(
         entry["summary"]["p95_ms"]["mean"] >= entry["summary"]["p50_ms"]["mean"]

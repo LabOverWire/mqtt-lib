@@ -35,27 +35,97 @@ def run_figure(name, results, out):
     )
 
 
-def test_ceiling_is_the_median_rate_of_cells_no_transport_limit_binds():
-    cells = [
-        (33_000.0, 34_700.0),
-        (3_900.0, 3_700.0),
-        (265_000.0, 130_000.0),
-        (132_000.0, 126_000.0),
-        (1_059_000.0, 129_700.0),
-    ]
-    ceiling = limits_model.rate_ceiling(cells)
-    assert ceiling == 129_700.0
-    assert limits_model.predicted_rate(265_000.0, ceiling) == 129_700.0
-    assert limits_model.predicted_rate(3_900.0, ceiling) == 3_900.0
+RTT = 0.0253
+MODEL_FIELDS = {
+    "strategy",
+    "rtt_ms",
+    "stream_limit",
+    "stream_window",
+    "credit_over_rtt",
+    "window_over_rtt",
+    "stream_bound",
+    "connection_bound",
+    "predicted",
+    "binding",
+    "measured",
+    "measured_over_predicted",
+    "in_flight",
+    "stream_data_blocked",
+    "data_blocked",
+    "streams_blocked_uni",
+}
 
 
-def test_ceiling_is_absent_when_a_transport_limit_binds_every_cell():
-    assert limits_model.rate_ceiling([(33_000.0, 34_700.0)]) is None
-    assert limits_model.rate_ceiling([]) is None
-    assert limits_model.predicted_rate(33_000.0, None) == 33_000.0
+def model_cell(numbers, label):
+    return numbers["phases"]["limits"]["cells"][label]["summary"]["model"]
 
 
-def test_limits_cells_share_one_ceiling():
+def test_per_publish_is_bound_by_stream_credit():
+    stream = limits_model.stream_bound("per-publish", 8, 100, 262_144, RTT)
+    connection = limits_model.connection_bound(RTT)
+    assert stream == pytest.approx(100 / RTT)
+    assert connection == pytest.approx(1_048_576 / RTT / 274)
+    assert limits_model.predicted_rate(stream, connection) == stream
+    assert limits_model.binding_limit("per-publish", stream, connection) == (
+        "stream credit"
+    )
+
+
+def test_stream_window_binds_until_it_reaches_the_connection_window():
+    connection = limits_model.connection_bound(RTT)
+    narrow = limits_model.stream_bound("control-only", 8, 100, 262_144, RTT)
+    assert narrow == pytest.approx(connection / 4)
+    assert limits_model.predicted_rate(narrow, connection) == narrow
+    assert limits_model.binding_limit("control-only", narrow, connection) == (
+        "stream window"
+    )
+    wide = limits_model.stream_bound("per-topic", 8, 100, 262_144, RTT)
+    assert wide == pytest.approx(2 * connection)
+    assert limits_model.predicted_rate(wide, connection) == connection
+    assert limits_model.binding_limit("per-topic", wide, connection) == (
+        "connection window"
+    )
+
+
+@pytest.mark.parametrize(
+    "strategy,topics,window",
+    [
+        ("per-topic", 4, 262_144),
+        ("per-topic", 8, 131_072),
+        ("control-only", 8, 1_048_576),
+    ],
+)
+def test_equal_stream_and_connection_bounds_are_reported_together(
+    strategy, topics, window
+):
+    connection = limits_model.connection_bound(RTT)
+    stream = limits_model.stream_bound(strategy, topics, 100, window, RTT)
+    assert stream == pytest.approx(connection)
+    assert limits_model.predicted_rate(stream, connection) == pytest.approx(connection)
+    assert limits_model.binding_limit(strategy, stream, connection) == (
+        "stream and connection window"
+    )
+
+
+def test_bounds_within_one_percent_coincide():
+    assert limits_model.binding_limit("per-topic", 99_500.0, 100_000.0) == (
+        "stream and connection window"
+    )
+    assert limits_model.binding_limit("per-topic", 100_500.0, 100_000.0) == (
+        "stream and connection window"
+    )
+    assert limits_model.binding_limit("per-topic", 98_000.0, 100_000.0) == (
+        "stream window"
+    )
+    assert limits_model.binding_limit("per-topic", 102_000.0, 100_000.0) == (
+        "connection window"
+    )
+    assert limits_model.binding_limit("per-publish", 99_500.0, 100_000.0) == (
+        "stream credit"
+    )
+
+
+def test_limits_cells_carry_both_bounds_and_the_binding_limit():
     numbers = rerun_numbers.collect(SMOKE, phases=("limits",))
     assert set(numbers["phases"]) == {"limits"}
     models = [
@@ -63,12 +133,49 @@ def test_limits_cells_share_one_ceiling():
         for entry in numbers["phases"]["limits"]["cells"].values()
         if entry["summary"].get("model")
     ]
-    assert len({model["ceiling"] for model in models}) == 1
-    ceiling = models[0]["ceiling"]
-    unbound = [model["measured"] for model in models if model["bound"] >= ceiling]
-    assert unbound and min(unbound) <= ceiling <= max(unbound)
+    assert len(models) == 20
     for model in models:
-        assert model["predicted"] == min(model["bound"], ceiling)
+        assert set(model) == MODEL_FIELDS
+        rtt = model["rtt_ms"] / 1000.0
+        assert model["connection_bound"] == pytest.approx(1_048_576 / rtt / 274)
+        assert model["predicted"] == min(
+            model["stream_bound"], model["connection_bound"]
+        )
+        assert model["measured_over_predicted"] == pytest.approx(
+            model["measured"] / model["predicted"]
+        )
+        assert 0.7 < model["measured_over_predicted"] < 1.1
+    assert {model["binding"] for model in models} == set(limits_model.BINDING_LIMITS)
+
+
+def test_limits_cells_name_the_limit_the_blocked_counters_show():
+    numbers = rerun_numbers.collect(SMOKE, phases=("limits",))
+    credit = model_cell(
+        numbers, "limits_router_quic-ppub_topics8_streams100_delay10_loss2pct"
+    )
+    assert credit["binding"] == "stream credit"
+    assert credit["predicted"] == credit["stream_bound"] == credit["credit_over_rtt"]
+    assert credit["connection_bound"] > 30 * credit["stream_bound"]
+    window = model_cell(
+        numbers, "limits_router_quic-ctl_topics8_window262144_delay25_loss2pct"
+    )
+    assert window["binding"] == "stream window"
+    assert window["predicted"] == window["stream_bound"] == window["window_over_rtt"]
+    assert window["stream_data_blocked"] > 0 and window["data_blocked"] == 0
+    connection = model_cell(
+        numbers, "limits_router_quic-ptopic_topics8_window262144_delay25_loss2pct"
+    )
+    assert connection["binding"] == "connection window"
+    assert connection["predicted"] == connection["connection_bound"]
+    assert connection["stream_bound"] == pytest.approx(2 * connection["predicted"])
+    assert connection["data_blocked"] > 0 and connection["stream_data_blocked"] == 0
+    both = model_cell(
+        numbers, "limits_router_quic-ptopic_topics8_window131072_delay25_loss2pct"
+    )
+    assert both["binding"] == "stream and connection window"
+    assert both["stream_bound"] == pytest.approx(both["connection_bound"])
+    assert both["data_blocked"] > 0 and both["stream_data_blocked"] > 0
+    assert both["measured_over_predicted"] < connection["measured_over_predicted"]
 
 
 @pytest.mark.parametrize("script", SCRIPTS)

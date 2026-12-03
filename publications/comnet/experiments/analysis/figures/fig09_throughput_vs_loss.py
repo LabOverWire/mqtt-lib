@@ -19,6 +19,7 @@ from style import (
 PHASES = ("tput", "tputmethod")
 LOSS_RATES = [0, 1, 2, 5, 10]
 LOSS_LABELS = ["0%", "1%", "2%", "5%", "10%"]
+LOSSY_RATES = [1, 2, 5, 10]
 Y_TICKS = [500, 1000, 2000, 5000, 10000, 20000, 50000]
 CONFIGS = {
     "tcp": "tcp",
@@ -34,7 +35,7 @@ RATIO_NUMERATOR = "quic-control-only"
 RATIO_DENOMINATOR = "tls"
 
 
-def series(data, source, strategy):
+def series(data, source, strategy, losses):
     phase, mode = source
     points = [
         (
@@ -45,12 +46,12 @@ def series(data, source, strategy):
                 ]
             ),
         )
-        for loss in LOSS_RATES
+        for loss in losses
     ]
     return [np.array(column) for column in zip(*points)]
 
 
-def ratios(data, source):
+def ratios(data, source, losses):
     phase, mode = source
     by_loss = {
         row["loss"]: row["ratio"]
@@ -59,26 +60,39 @@ def ratios(data, source):
         and row["numerator"] == CONFIGS[RATIO_NUMERATOR]
         and row["denominator"] == CONFIGS[RATIO_DENOMINATOR]
     }
-    absent = [loss for loss in LOSS_RATES if loss not in by_loss]
+    absent = [loss for loss in losses if loss not in by_loss]
     if absent:
         raise MissingData(
             f"phase {phase} has no {mode} QUIC/TLS ratio at {absent}% loss"
         )
-    return [by_loss[loss] for loss in LOSS_RATES]
+    return [by_loss[loss] for loss in losses]
 
 
 def draw(data, output_dir: Path):
     apply_style()
     per_packet = {
-        strategy: series(data, PER_PACKET, strategy) for strategy in THROUGHPUT_ORDER
+        strategy: series(data, PER_PACKET, strategy, LOSS_RATES)
+        for strategy in THROUGHPUT_ORDER
     }
     per_buffer = {
-        strategy: series(data, PER_BUFFER, strategy)
+        strategy: series(data, PER_BUFFER, strategy, LOSSY_RATES)
         for strategy in PER_BUFFER_STRATEGIES
     }
     ratio_lines = [
-        (ratios(data, PER_PACKET), "-", "Per-packet loss", -11),
-        (ratios(data, PER_BUFFER), "--", "Per-buffer loss on broker egress", 7),
+        (
+            LOSS_RATES,
+            ratios(data, PER_PACKET, LOSS_RATES),
+            "-",
+            "Per-packet loss",
+            -11,
+        ),
+        (
+            LOSSY_RATES,
+            ratios(data, PER_BUFFER, LOSSY_RATES),
+            "--",
+            "Per-buffer loss on broker egress",
+            7,
+        ),
     ]
 
     fig, (ax, ratio_ax) = plt.subplots(
@@ -121,10 +135,10 @@ def draw(data, output_dir: Path):
     ax.set_title("(a) Delivered throughput", fontsize=10)
 
     quic_color = THROUGHPUT_COLORS[RATIO_NUMERATOR]
-    for values, style, label, offset in ratio_lines:
+    for losses, values, style, label, offset in ratio_lines:
         print(f"  quic/tls {label}: " + " ".join(f"{r:.2f}" for r in values))
         ratio_ax.plot(
-            LOSS_RATES,
+            losses,
             values,
             linestyle=style,
             marker=THROUGHPUT_MARKERS[RATIO_NUMERATOR],
@@ -134,7 +148,7 @@ def draw(data, output_dir: Path):
             markersize=5,
             label=label,
         )
-        for loss, ratio in zip(LOSS_RATES, values):
+        for loss, ratio in zip(losses, values):
             ratio_ax.annotate(
                 f"{ratio:.2f}",
                 (loss, ratio),
