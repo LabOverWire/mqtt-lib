@@ -912,16 +912,21 @@ impl MessageRouter {
     /// Returns an error if the storage fails to load retained messages.
     pub async fn initialize(&self) -> Result<()> {
         if let Some(ref storage) = self.storage {
-            let stored_messages = storage.get_retained_messages("#").await?;
+            let stored_messages = storage.get_all_retained_messages().await?;
             let mut retained = self.retained_messages.write().await;
+            let mut skipped_sys = 0usize;
 
             for (topic, msg) in stored_messages {
-                retained.insert(topic, msg, false);
+                if topic.starts_with("$SYS/") {
+                    skipped_sys += 1;
+                } else {
+                    retained.insert(topic, msg, false);
+                }
             }
 
             debug!(
-                "Loaded {} retained messages from storage",
-                retained.messages.len()
+                loaded = retained.messages.len(),
+                skipped_sys, "Loaded retained messages from storage"
             );
         }
         Ok(())
