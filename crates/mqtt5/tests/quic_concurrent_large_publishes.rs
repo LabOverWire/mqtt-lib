@@ -22,19 +22,27 @@ const DEADLINE: Duration = Duration::from_secs(30);
 const WINDOW_BEFORE_CONNECT: u64 = 1 << 20;
 const BROKER_STREAM_LIMIT: usize = 100;
 const BROKER_STREAM_WINDOW: usize = 256 << 10;
+const RELOADED_KEEP_ALIVE: Duration = Duration::from_secs(1234);
 
-async fn start_broker(max_packet_size: usize) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let quic_config = BrokerQuicConfig::new(
-        PathBuf::from("../../test_certs/server.pem"),
-        PathBuf::from("../../test_certs/server.key"),
-    )
-    .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap());
-    let config = BrokerConfig::default()
+fn broker_config(max_packet_size: usize, quic_config: BrokerQuicConfig) -> BrokerConfig {
+    BrokerConfig::default()
         .with_storage(StorageConfig::default().with_backend(StorageBackend::Memory))
         .with_bind_address(([127, 0, 0, 1], 0))
         .with_max_packet_size(max_packet_size)
-        .with_quic(quic_config);
+        .with_quic(quic_config)
+}
+
+fn quic_listener() -> BrokerQuicConfig {
+    BrokerQuicConfig::new(
+        PathBuf::from("../../test_certs/server.pem"),
+        PathBuf::from("../../test_certs/server.key"),
+    )
+    .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+}
+
+async fn start_broker(max_packet_size: usize) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let config = broker_config(max_packet_size, quic_listener());
     let mut broker = MqttBroker::with_config(config).await.unwrap();
     let quic_addr = broker
         .quic_local_addr()
@@ -45,21 +53,22 @@ async fn start_broker(max_packet_size: usize) -> (SocketAddr, tokio::task::JoinH
     (quic_addr, handle)
 }
 
-async fn concurrent_large_publishes(
-    strategy: StreamStrategy,
-    publishes: usize,
-    payload_bytes: usize,
-    max_packet_size: usize,
-) {
-    let (addr, broker) = start_broker(max_packet_size).await;
+async fn connect_client(addr: SocketAddr, strategy: StreamStrategy) -> Arc<MqttClient> {
     let client = Arc::new(MqttClient::new(format!("budget-{}", Ulid::new())));
     client.set_insecure_tls(true).await;
     client.set_quic_stream_strategy(strategy).await;
     client.connect(&format!("quic://{addr}")).await.unwrap();
+    client
+}
 
+async fn completed_publishes(
+    client: &Arc<MqttClient>,
+    publishes: usize,
+    payload_bytes: usize,
+) -> Result<usize, tokio::time::error::Elapsed> {
     let tasks: Vec<_> = (0..publishes)
         .map(|index| {
-            let client = Arc::clone(&client);
+            let client = Arc::clone(client);
             tokio::spawn(async move {
                 client
                     .publish_qos0(format!("budget/{index}"), vec![3u8; payload_bytes])
@@ -68,7 +77,7 @@ async fn concurrent_large_publishes(
         })
         .collect();
 
-    let completed = tokio::time::timeout(DEADLINE, async {
+    tokio::time::timeout(DEADLINE, async {
         let mut completed = 0;
         for task in tasks {
             if matches!(task.await, Ok(Ok(_))) {
@@ -77,7 +86,18 @@ async fn concurrent_large_publishes(
         }
         completed
     })
-    .await;
+    .await
+}
+
+async fn concurrent_large_publishes(
+    strategy: StreamStrategy,
+    publishes: usize,
+    payload_bytes: usize,
+    max_packet_size: usize,
+) {
+    let (addr, broker) = start_broker(max_packet_size).await;
+    let client = connect_client(addr, strategy).await;
+    let completed = completed_publishes(&client, publishes, payload_bytes).await;
 
     broker.abort();
     assert_eq!(
@@ -123,6 +143,57 @@ async fn hundred_concurrent_large_publishes_per_topic_complete() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_stream_waiting_behind_a_one_frame_budget_completes() {
     concurrent_large_publishes(StreamStrategy::DataPerPublish, 120, 600 << 10, 1 << 20).await;
+}
+
+async fn connect_after_reload(addr: SocketAddr) -> Arc<MqttClient> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let client = connect_client(addr, StreamStrategy::DataPerPublish).await;
+        if client.keep_alive().await == RELOADED_KEEP_ALIVE {
+            return client;
+        }
+        client.disconnect().await.unwrap();
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the reloaded config never reached new connections"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifty_large_publishes_complete_after_a_reload_lowers_the_quic_stream_limit() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broker.json");
+    let initial = broker_config(DEFAULT_MAX_PACKET_SIZE, quic_listener());
+    std::fs::write(&path, serde_json::to_string(&initial).unwrap()).unwrap();
+    let mut broker = MqttBroker::with_config_file(initial, path.clone())
+        .await
+        .unwrap();
+    let addr = broker.quic_local_addr().unwrap();
+    let reload = broker.manual_reload_sender().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = broker.run().await;
+    });
+
+    let mut reloaded = broker_config(
+        DEFAULT_MAX_PACKET_SIZE,
+        quic_listener().with_max_concurrent_streams(1),
+    );
+    reloaded.server_keep_alive = Some(RELOADED_KEEP_ALIVE);
+    std::fs::write(&path, serde_json::to_string(&reloaded).unwrap()).unwrap();
+    reload.send(()).await.unwrap();
+
+    let client = connect_after_reload(addr).await;
+    let completed = completed_publishes(&client, 50, LARGE_PAYLOAD).await;
+
+    handle.abort();
+    assert_eq!(
+        completed,
+        Ok(50),
+        "large publishes stalled after the reload"
+    );
 }
 
 fn raw_quic_endpoint() -> quinn::Endpoint {
