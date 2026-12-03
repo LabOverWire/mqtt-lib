@@ -167,14 +167,15 @@
   \bibinfo{author}{Schinazi, D.}, \bibinfo{year}{2022}.
 \newblock \bibinfo{title}{An unreliable datagram extension to {QUIC}}.
 \newblock \bibinfo{howpublished}{RFC 9221}.
-%Type = Misc
-\bibitem[{Saif and Matrawy(2023)}]{saif2023quic-pubsub}
+%Type = Article
+\bibitem[{Saif and Matrawy(2024)}]{saif2023quic-pubsub}
 \bibinfo{author}{Saif, D.}, \bibinfo{author}{Matrawy, A.},
-  \bibinfo{year}{2023}.
+  \bibinfo{year}{2024}.
 \newblock \bibinfo{title}{An experimental investigation of tuning {QUIC}-based
-  publish-subscribe architectures in {IoT}}.
-\newblock \bibinfo{howpublished}{arXiv:2208.11178}.
-\newblock \DOIprefix\doi{10.48550/arXiv.2208.11178}.
+  publish--subscribe architectures in {IoT}}.
+\newblock \bibinfo{journal}{IEEE Internet of Things Journal}
+  \bibinfo{volume}{11}, \bibinfo{pages}{4924--4933}.
+\newblock \DOIprefix\doi{10.1109/JIOT.2023.3302160}.
 %Type = Inproceedings
 \bibitem[{Scharf and Kiesel(2006)}]{scharf2006hol}
 \bibinfo{author}{Scharf, M.}, \bibinfo{author}{Kiesel, S.},
