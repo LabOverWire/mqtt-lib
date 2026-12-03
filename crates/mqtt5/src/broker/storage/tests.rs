@@ -223,6 +223,41 @@ async fn test_file_backend_persistence() {
 }
 
 #[tokio::test]
+async fn test_file_backend_initialize_loads_dollar_retained() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    {
+        let storage = Storage::new(FileBackend::new(dir.path()).await.expect("backend"));
+        for topic in ["$app/state", "app/state"] {
+            let packet = PublishPacket::new(topic, &b"kept"[..], QoS::AtLeastOnce);
+            storage
+                .store_retained(topic, RetainedMessage::new(packet))
+                .await
+                .expect("store");
+        }
+        storage.backend.shutdown().await.expect("shutdown");
+    }
+
+    let storage = Storage::new(FileBackend::new(dir.path()).await.expect("backend"));
+    storage.initialize().await.expect("initialize");
+
+    let dollar: Vec<String> = storage
+        .get_retained_matching("$app/#")
+        .await
+        .into_iter()
+        .map(|(topic, _)| topic)
+        .collect();
+    let all: Vec<String> = storage
+        .get_retained_matching("#")
+        .await
+        .into_iter()
+        .map(|(topic, _)| topic)
+        .collect();
+    assert_eq!(dollar, vec!["$app/state".to_string()]);
+    assert_eq!(all, vec!["app/state".to_string()]);
+}
+
+#[tokio::test]
 async fn test_file_backend_retained_v5_properties_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let backend_path = dir.path().to_path_buf();
