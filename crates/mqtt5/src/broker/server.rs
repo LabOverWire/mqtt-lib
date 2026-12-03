@@ -31,13 +31,12 @@ const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_mill
 #[cfg(feature = "transport-quic")]
 use crate::broker::quic_acceptor::{
     run_pending_quic_connection_handler, QuicAcceptorConfig, QuicHandlerContext,
+    QuicListenerEndpoint,
 };
 #[cfg(feature = "opentelemetry")]
 use crate::telemetry;
 #[cfg(feature = "opentelemetry")]
 use opentelemetry::metrics::MeterProvider;
-#[cfg(feature = "transport-quic")]
-use quinn::Endpoint;
 
 #[cfg(feature = "transport-quic")]
 enum QuicAdmission {
@@ -108,11 +107,11 @@ struct BrokerListeners {
     #[cfg(feature = "transport-websocket")]
     ws_tls_acceptor: Option<TlsAcceptor>,
     #[cfg(feature = "transport-quic")]
-    quic: Vec<Endpoint>,
+    quic: Vec<QuicListenerEndpoint>,
     cluster: Vec<TcpListener>,
     cluster_tls_acceptor: Option<TlsAcceptor>,
     #[cfg(feature = "transport-quic")]
-    cluster_quic: Vec<Endpoint>,
+    cluster_quic: Vec<QuicListenerEndpoint>,
 }
 
 impl Drop for AbortOnDrop {
@@ -298,11 +297,11 @@ pub struct MqttBroker {
     #[cfg(feature = "transport-websocket")]
     ws_tls_acceptor: Option<TlsAcceptor>,
     #[cfg(feature = "transport-quic")]
-    quic_endpoints: Vec<Endpoint>,
+    quic_endpoints: Vec<QuicListenerEndpoint>,
     cluster_listeners: Vec<TcpListener>,
     cluster_tls_acceptor: Option<TlsAcceptor>,
     #[cfg(feature = "transport-quic")]
-    cluster_quic_endpoints: Vec<Endpoint>,
+    cluster_quic_endpoints: Vec<QuicListenerEndpoint>,
     shutdown_tx: tokio::sync::broadcast::Sender<()>,
     ready_tx: Option<watch::Sender<bool>>,
     ready_rx: watch::Receiver<bool>,
@@ -795,7 +794,7 @@ impl MqttBroker {
     }
 
     #[cfg(feature = "transport-quic")]
-    async fn setup_quic(config: &BrokerConfig) -> Result<Vec<Endpoint>> {
+    async fn setup_quic(config: &BrokerConfig) -> Result<Vec<QuicListenerEndpoint>> {
         if let Some(ref quic_config) = config.quic_config {
             let cert_chain =
                 QuicAcceptorConfig::load_cert_chain_from_file(&quic_config.cert_file).await?;
@@ -831,7 +830,7 @@ impl MqttBroker {
             let mut endpoints = Vec::new();
             let mut failures = Vec::new();
             for addr in &quic_config.bind_addresses {
-                match acceptor_config.build_endpoint(*addr) {
+                match acceptor_config.build_listener_endpoint(*addr) {
                     Ok(endpoint) => {
                         info!("QUIC endpoint bound to {}", addr);
                         endpoints.push(endpoint);
@@ -859,7 +858,11 @@ impl MqttBroker {
     #[cfg(feature = "transport-quic")]
     async fn setup_cluster_listener(
         config: &BrokerConfig,
-    ) -> Result<(Vec<TcpListener>, Option<TlsAcceptor>, Vec<Endpoint>)> {
+    ) -> Result<(
+        Vec<TcpListener>,
+        Option<TlsAcceptor>,
+        Vec<QuicListenerEndpoint>,
+    )> {
         if let Some(ref cluster_config) = config.cluster_listener_config {
             if let Err(e) = cluster_config.validate() {
                 return Err(MqttError::Configuration(e));
@@ -889,7 +892,7 @@ impl MqttBroker {
                 let mut endpoints = Vec::new();
                 let mut failures = Vec::new();
                 for addr in &cluster_config.bind_addresses {
-                    match acceptor_config.build_endpoint(*addr) {
+                    match acceptor_config.build_listener_endpoint(*addr) {
                         Ok(endpoint) => {
                             info!("Cluster QUIC endpoint bound to {}", addr);
                             endpoints.push(endpoint);
@@ -1521,7 +1524,7 @@ impl MqttBroker {
 
     #[cfg(feature = "transport-quic")]
     fn spawn_quic_accept_tasks(
-        quic_endpoints: Vec<Endpoint>,
+        quic_endpoints: Vec<QuicListenerEndpoint>,
         state: &AcceptLoopState,
         task_handles: &mut Vec<tokio::task::JoinHandle<()>>,
     ) {
@@ -1529,7 +1532,11 @@ impl MqttBroker {
             "Number of QUIC endpoints to start: {}",
             quic_endpoints.len()
         );
-        for quic_endpoint in quic_endpoints {
+        for QuicListenerEndpoint {
+            endpoint: quic_endpoint,
+            connected_receive_window,
+        } in quic_endpoints
+        {
             let state = state.clone();
             let mut shutdown_rx_quic = state.shutdown_tx.subscribe();
 
@@ -1607,6 +1614,7 @@ impl MqttBroker {
                                     },
                                     pending,
                                     false,
+                                    connected_receive_window,
                                 )
                                 .await;
                             });
@@ -1775,7 +1783,7 @@ impl MqttBroker {
 
     #[cfg(feature = "transport-quic")]
     fn spawn_cluster_quic_accept_tasks(
-        cluster_quic_endpoints: Vec<Endpoint>,
+        cluster_quic_endpoints: Vec<QuicListenerEndpoint>,
         state: &AcceptLoopState,
         task_handles: &mut Vec<tokio::task::JoinHandle<()>>,
     ) {
@@ -1786,7 +1794,11 @@ impl MqttBroker {
             );
         }
 
-        for cluster_quic_endpoint in cluster_quic_endpoints {
+        for QuicListenerEndpoint {
+            endpoint: cluster_quic_endpoint,
+            connected_receive_window,
+        } in cluster_quic_endpoints
+        {
             let state = state.clone();
             let mut shutdown_rx_quic_cluster = state.shutdown_tx.subscribe();
 
@@ -1864,6 +1876,7 @@ impl MqttBroker {
                                     },
                                     pending,
                                     true,
+                                    connected_receive_window,
                                 )
                                 .await;
                             });
@@ -2360,7 +2373,7 @@ impl MqttBroker {
     #[cfg(feature = "transport-quic")]
     #[must_use]
     pub fn quic_local_addr(&self) -> Option<std::net::SocketAddr> {
-        self.quic_endpoints.first()?.local_addr().ok()
+        self.quic_endpoints.first()?.endpoint.local_addr().ok()
     }
 
     /// Returns a receiver that signals when the broker is ready to accept connections

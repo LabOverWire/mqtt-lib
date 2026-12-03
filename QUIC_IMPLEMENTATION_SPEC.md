@@ -165,7 +165,7 @@ client.connect("quics://broker.example.com:14567").await?;   // explicit cert ve
 |-----------|--------|--------|
 | Max idle timeout | 120s | 60s |
 | Stream receive window | 256 KiB | 256 KiB |
-| Connection receive window | 1 MiB | 1 MiB |
+| Connection receive window | 1 MiB | 1 MiB until CONNECT is accepted, then 2 × stream receive window × (stream limit + 1), at least 1 MiB (50.5 MiB with the defaults) |
 | Send window | 1 MiB | 1 MiB |
 | Datagram send buffer | 64 KiB (configurable) | 64 KiB |
 | Datagram receive buffer | 64 KiB (configurable) | 64 KiB |
@@ -287,7 +287,7 @@ The broker spawns three concurrent tasks per QUIC connection: a **client handler
 
 Data stream readers detect flow headers by inspecting the first byte (0x11-0x13). A reader sends a client data flow header to the client handler and waits for its answer before it reads the stream's packets, and reports the end of the stream on the same channel as the packets.
 
-The control stream, client data streams and the return direction of streams the broker opens share one budget per connection, equal to `max_packet_size`. A reader that sees a fixed header announcing more than 4096 bytes reserves that size from the budget before it reads the rest, and waits while the budget is taken. The reservation is held until the client handler has processed the packet, including while it waits in the handler's input queue. A waiting reader stops reading its stream, so QUIC flow control slows the client down instead of the broker buffering more. Packets of 4096 bytes or less are not reserved, so pings and acks are never held behind a large packet.
+The control stream, client data streams and the return direction of streams the broker opens share one budget per connection, equal to `max_packet_size`. A reader that sees a fixed header announcing more than 4096 bytes reserves that size from the budget before it reads the rest, and waits while the budget is taken. The reservation is held until the client handler has processed the packet, including while it waits in the handler's input queue. A waiting reader stops reading its stream, so QUIC flow control slows the client down instead of the broker buffering more. Packets of 4096 bytes or less are not reserved, so pings and acks are never held behind a large packet. The data a waiting stream has received but not read still counts against the connection receive window, up to one stream receive window per stream. The connection receive window is 1 MiB until the broker accepts CONNECT, because stream readers do not read before then and a client that never connects must not hold more unread data than that. Once CONNECT is accepted and the CONNACK is sent, the broker raises the window to 2 × stream receive window × (stream limit + 1), counting the client streams and the control stream, so even when every other stream waits for the budget, half of the connection window stays open to the streams that hold it and they can finish their packets. A rejected CONNECT leaves the window at 1 MiB.
 
 ### Internal Types
 
