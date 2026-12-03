@@ -59,20 +59,20 @@ impl StorageBackend for MemoryBackend {
         std::future::ready(Ok(()))
     }
 
-    async fn get_retained_message(&self, topic: &str) -> Result<Option<RetainedMessage>> {
-        let message = {
-            let retained = self.retained.lock();
+    fn get_retained_message(
+        &self,
+        topic: &str,
+    ) -> impl std::future::Future<Output = Result<Option<RetainedMessage>>> + Send {
+        let mut retained = self.retained.lock();
+        let message = if retained.get(topic).is_some_and(RetainedMessage::is_expired) {
+            retained.remove(topic);
+            debug!("Removed expired retained message for topic: {topic}");
+            None
+        } else {
             retained.get(topic).cloned()
         };
-
-        if let Some(ref msg) = message {
-            if msg.is_expired() {
-                self.remove_retained_message(topic).await?;
-                return Ok(None);
-            }
-        }
-
-        Ok(message)
+        drop(retained);
+        std::future::ready(Ok(message))
     }
 
     fn remove_retained_message(
@@ -82,6 +82,19 @@ impl StorageBackend for MemoryBackend {
         let mut retained = self.retained.lock();
         retained.remove(topic);
         debug!("Removed retained message for topic: {}", topic);
+        std::future::ready(Ok(()))
+    }
+
+    fn remove_expired_retained_message(
+        &self,
+        topic: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        let mut retained = self.retained.lock();
+        if retained.get(topic).is_some_and(RetainedMessage::is_expired) {
+            retained.remove(topic);
+            debug!("Removed expired retained message for topic: {topic}");
+        }
+        drop(retained);
         std::future::ready(Ok(()))
     }
 
