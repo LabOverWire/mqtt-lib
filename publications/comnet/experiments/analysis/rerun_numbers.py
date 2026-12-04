@@ -30,7 +30,7 @@ DEFAULT_RESULTS = ANALYSIS.parent / "results-revision"
 DIRECTORY = re.compile(r"^\d\d[a-z]_[a-z0-9_]+_g(\d+)$")
 RUN_SUFFIX = re.compile(r"_run(\d+)$")
 LABEL_PAYLOAD = re.compile(r"_p(\d+)_loss")
-RATED_PHASES = ("capped", "paced")
+RATED_PHASES = ("capped", "paced", "cleanrate")
 SECTIONS = [
     ("Experiment 1: connection latency", ["connlat"]),
     (
@@ -39,7 +39,7 @@ SECTIONS = [
     ),
     (
         "Experiment 3: throughput under loss",
-        ["tput", "tputmethod", "tputwindow", "qos1", "capped", "paced"],
+        ["tput", "tputmethod", "tputwindow", "qos1", "capped", "paced", "cleanrate"],
     ),
     ("Experiment 4: single-connection limits", ["limits"]),
 ]
@@ -204,6 +204,7 @@ def co_occurrence(messages, topics):
         "R": observed,
         "R0": chance,
         "E": observed - chance,
+        "C": (observed - chance) / (1 - chance) if chance < 1 else 0.0,
     }
 
 
@@ -400,7 +401,7 @@ def hol_summary(runs):
             run["label"] for run in runs if run.get("emulation_applied") is False
         ],
     }
-    for field in ("R", "R0", "E"):
+    for field in ("R", "R0", "E", "C"):
         summary[field] = mean_interval(run[field] for run in applied)
     quic = [run for run in runs if run.get("quic")]
     if quic:
@@ -827,6 +828,7 @@ def hol_table(cells):
         "R",
         "R0",
         "E",
+        "C",
     ]
     rows = []
     for cell in cells:
@@ -848,6 +850,7 @@ def hol_table(cells):
                 plus_minus(s.get("R")),
                 plus_minus(s.get("R0")),
                 plus_minus(s.get("E")),
+                plus_minus(s.get("C")),
             ]
         )
     return table(header, rows)

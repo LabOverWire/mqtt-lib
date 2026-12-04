@@ -411,6 +411,7 @@ def test_smoke_data_covers_every_cell_type(tmp_path):
             assert run["p99_ms"] > 25 and 0 < run["delivered"] <= 1.01
             assert run["ooo"] is not None and run["emulation_applied"] is True
             assert -1 <= run["E"] <= 1 and 0 <= run["R0"] <= 1
+            assert run["C"] <= 1 and (run["C"] >= run["E"] or run["E"] < 0)
     quic = [r for r in runs if r["label"].startswith("holref_router_quic")]
     assert quic and all(
         r["quic"]["sent_packets"] > r["quic"]["lost_packets"] > 0 for r in quic
