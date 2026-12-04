@@ -32,6 +32,7 @@ FIELDS = [
 CAPPED_CONFIGS = ["quic-ppub", "quic-main-ppub", "quic-ctl"]
 CAPPED_RATES = [1250, 2500, 5000, 10000, 20000]
 PACED_RATES = [2500, 20000, 0]
+CLEAN_RATES = [20000, 30000, 35000, 40000, 45000, 50000, 0]
 PAYLOADS = [64, 256, 1024, 4096]
 PAYLOAD_LOSSES = [0, 1, 5]
 HOL_LOSSES = [0, 1, 2, 5]
@@ -83,6 +84,7 @@ PARAM_PHASES = [
 DEFAULT_RUNS = {
     "capped": 3,
     "paced": 2,
+    "cleanrate": 3,
     "qos1": 5,
     "payload": 5,
     "holref": 5,
@@ -210,6 +212,19 @@ def paced(rng, runs):
             for config in LEGACY_CONFIGS
             for loss in (1, 10)
             for rate in PACED_RATES
+        ]
+        rng.shuffle(block)
+        rows += block
+    return rows
+
+
+def cleanrate(rng, runs):
+    rows = []
+    for run in range(1, runs + 1):
+        block = [
+            row("cleanrate", "router", config, 0, run, rate=rate)
+            for config in LEGACY_CONFIGS
+            for rate in CLEAN_RATES
         ]
         rng.shuffle(block)
         rows += block
@@ -486,6 +501,7 @@ def build(phase, group, block, runs=None):
         "routercheck": lambda: router_check(rng),
         "capped": lambda: capped(rng, runs),
         "paced": lambda: paced(rng, runs),
+        "cleanrate": lambda: cleanrate(rng, runs),
         "hol": lambda: hol(rng),
         "bcfleet": lambda: buildcheck("bcfleet", block, rng),
         "bclater": lambda: buildcheck("bclater", block, rng),
@@ -518,6 +534,7 @@ def main():
             "hol",
             "capped",
             "paced",
+            "cleanrate",
             "bcfleet",
             "bclater",
             "qos1",

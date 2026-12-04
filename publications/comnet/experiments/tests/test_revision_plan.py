@@ -144,6 +144,7 @@ def test_runs_override_scales_every_cell(phase):
 def test_existing_fixed_run_plans_keep_their_size():
     assert len(PLAN.build("capped", 1, 1)) == 108
     assert len(PLAN.build("paced", 1, 1)) == 36
+    assert len(PLAN.build("cleanrate", 1, 1)) == 63
     assert len(PLAN.build("qos1", 1, 1)) == 150
     assert len(PLAN.build("payload", 1, 1)) == 240
     assert all("params" not in row for row in PLAN.build("capped", 1, 1))

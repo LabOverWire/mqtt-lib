@@ -11,7 +11,7 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 source "$(dirname "${BASH_SOURCE[0]}")/common_parallel.sh"
 
-: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|tput|tputmethod|tputwindow|limits|connlat}"
+: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|tput|tputmethod|tputwindow|limits|connlat}"
 : "${ROUTER_IP:?Set ROUTER_IP in group${GROUP}.env}"
 : "${ROUTER_HOP_US:?Set ROUTER_HOP_US (measured router one-way delay, microseconds) in group${GROUP}.env}"
 : "${PUB_INTERNAL_IP:?Set PUB_INTERNAL_IP in group${GROUP}.env}"
@@ -32,7 +32,7 @@ param_phase() {
 }
 revision_phase() {
     case "$1" in
-        qos1|payload) return 0 ;;
+        qos1|payload|cleanrate) return 0 ;;
         capped|paced) [ "${REVISION:-0}" = "1" ] ;;
         *) param_phase "$1" ;;
     esac
@@ -50,6 +50,7 @@ case "$PHASE" in
     payload) EXPERIMENT="03j_payload_g${GROUP}" ;;
     capped) EXPERIMENT="03f_capped_g${GROUP}" ;;
     paced) EXPERIMENT="03g_paced_g${GROUP}" ;;
+    cleanrate) EXPERIMENT="03n_cleanrate_g${GROUP}" ;;
     bcfleet|bclater) EXPERIMENT="03h_buildcheck_g${GROUP}" ;;
     holref) EXPERIMENT="02j_holref_g${GROUP}" ;;
     holsweep) EXPERIMENT="02k_holsweep_g${GROUP}" ;;
@@ -156,7 +157,7 @@ RERUN_SHA="7c65659d5e768d8a38f251bfbdb96c0ee9bdcaa79e2fd5eda36ac4f644377a07"
 FOLLOWUP_SHA="f7f2afe469b3328b0b4929dfc14031c47d889b655c9c04f9956bc86912f734d7"
 rated_phase() {
     case "$1" in
-        capped|paced|bcfleet|bclater) return 0 ;;
+        capped|paced|cleanrate|bcfleet|bclater) return 0 ;;
         *) return 1 ;;
     esac
 }
