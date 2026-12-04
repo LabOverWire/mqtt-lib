@@ -17,10 +17,9 @@ from style import (
 )
 
 PHASES = ("tput", "tputmethod")
-LOSS_RATES = [0, 1, 2, 5, 10]
-LOSS_LABELS = ["0%", "1%", "2%", "5%", "10%"]
-LOSSY_RATES = [1, 2, 5, 10]
-Y_TICKS = [500, 1000, 2000, 5000, 10000, 20000, 50000]
+LOSS_RATES = [1, 2, 5, 10]
+LOSS_LABELS = ["1%", "2%", "5%", "10%"]
+Y_TICKS = [500, 1000, 2000, 5000, 10000]
 CONFIGS = {
     "tcp": "tcp",
     "tls": "tls",
@@ -75,7 +74,7 @@ def draw(data, output_dir: Path):
         for strategy in THROUGHPUT_ORDER
     }
     per_buffer = {
-        strategy: series(data, PER_BUFFER, strategy, LOSSY_RATES)
+        strategy: series(data, PER_BUFFER, strategy, LOSS_RATES)
         for strategy in PER_BUFFER_STRATEGIES
     }
     ratio_lines = [
@@ -87,8 +86,8 @@ def draw(data, output_dir: Path):
             -11,
         ),
         (
-            LOSSY_RATES,
-            ratios(data, PER_BUFFER, LOSSY_RATES),
+            LOSS_RATES,
+            ratios(data, PER_BUFFER, LOSS_RATES),
             "--",
             "Per-buffer loss on broker egress",
             7,
@@ -129,7 +128,7 @@ def draw(data, output_dir: Path):
     ax.yaxis.set_major_locator(FixedLocator(Y_TICKS))
     ax.yaxis.set_minor_locator(NullLocator())
     ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value / 1000:g}K"))
-    ax.set_ylim(Y_TICKS[0], 80000)
+    ax.set_ylim(Y_TICKS[0], 16000)
     ax.set_ylabel("Delivered throughput (unique msg/s)")
     ax.legend(loc="best", framealpha=0.9)
     ax.set_title("(a) Delivered throughput", fontsize=10)
