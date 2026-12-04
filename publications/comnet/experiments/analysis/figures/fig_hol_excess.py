@@ -20,7 +20,7 @@ REFERENCE_RATE = 500
 TOPICS = [2, 4, 8, 16, 32]
 RATES = [125, 250, 500, 1000]
 LOSSES = [1, 2, 5]
-Y_LABEL = "Coupling index $C$"
+Y_LABEL = "Stall share $P$"
 
 
 def cell(data, config, topics, rate, loss):
@@ -75,14 +75,14 @@ def draw(data, output_dir: Path):
     by_rate = [(REFERENCE_TOPICS, rate, LOSS) for rate in RATES]
     by_loss = [(REFERENCE_TOPICS, REFERENCE_RATE, loss) for loss in LOSSES]
 
-    plot_series(ax_topics, data, "C", by_topics)
+    plot_series(ax_topics, data, "P", by_topics)
     ax_topics.set_xlabel(f"(a)  Topics\n{REFERENCE_RATE} msg/s, {LOSS}% loss")
     ax_topics.set_ylabel(Y_LABEL)
     ax_topics.set_xticklabels([str(t) for t in TOPICS])
     ax_topics.set_ylim(0, 1.05)
     isolation_hint(ax_topics, 0.04, "left")
 
-    plot_series(ax_rate, data, "C", by_rate)
+    plot_series(ax_rate, data, "P", by_rate)
     ax_rate.set_xlabel(
         f"(b)  Offered rate (msg/s)\n{REFERENCE_TOPICS} topics, {LOSS}% loss"
     )
@@ -90,7 +90,7 @@ def draw(data, output_dir: Path):
     ax_rate.set_ylim(0, 1.05)
     isolation_hint(ax_rate, 0.96, "right")
 
-    plot_series(ax_loss, data, "C", by_loss)
+    plot_series(ax_loss, data, "P", by_loss)
     ax_loss.set_xlabel(
         f"(c)  Packet loss (%)\n{REFERENCE_TOPICS} topics, {REFERENCE_RATE} msg/s"
     )

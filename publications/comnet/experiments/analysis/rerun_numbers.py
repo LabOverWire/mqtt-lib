@@ -198,6 +198,8 @@ def co_occurrence(messages, topics):
     spikes = excess.spikes_of(arrays)
     observed = excess.observed(spikes)
     chance = excess.null_ratio(spikes, random.Random(EXCESS_SEED))
+    share = excess.stall_share(spikes)
+    share_chance = excess.null_share(spikes, random.Random(EXCESS_SEED))
     return {
         "emulation_applied": True,
         "spikes": int(sum(len(s) for s in spikes)),
@@ -205,6 +207,9 @@ def co_occurrence(messages, topics):
         "R0": chance,
         "E": observed - chance,
         "C": (observed - chance) / (1 - chance) if chance < 1 else 0.0,
+        "S": share,
+        "S0": share_chance,
+        "P": (share - share_chance) / (1 - share_chance) if share_chance < 1 else 0.0,
     }
 
 
@@ -401,7 +406,7 @@ def hol_summary(runs):
             run["label"] for run in runs if run.get("emulation_applied") is False
         ],
     }
-    for field in ("R", "R0", "E", "C"):
+    for field in ("R", "R0", "E", "C", "S", "S0", "P"):
         summary[field] = mean_interval(run[field] for run in applied)
     quic = [run for run in runs if run.get("quic")]
     if quic:
@@ -829,6 +834,8 @@ def hol_table(cells):
         "R0",
         "E",
         "C",
+        "S0",
+        "P",
     ]
     rows = []
     for cell in cells:
@@ -851,6 +858,8 @@ def hol_table(cells):
                 plus_minus(s.get("R0")),
                 plus_minus(s.get("E")),
                 plus_minus(s.get("C")),
+                plus_minus(s.get("S0")),
+                plus_minus(s.get("P")),
             ]
         )
     return table(header, rows)

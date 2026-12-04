@@ -15,6 +15,7 @@ class Decomp(NamedTuple):
     null: tuple[float, float]
     excess: tuple[float, float]
 
+
 SW = 50
 TH = 2.0
 COW = 10_000_000
@@ -36,7 +37,7 @@ def load_topics(path, nt):
     for d in cols:
         d.sort(key=lambda x: x[0])
         recv = np.array([r for r, _ in d], dtype=np.int64)
-        lat = np.array([l for _, l in d], dtype=np.float64)
+        lat = np.array([latency for _, latency in d], dtype=np.float64)
         out.append((recv, lat))
     return out
 
@@ -103,9 +104,49 @@ def null_ratio(per_topic, rng):
     span = max(hi - lo, 1)
     vals = []
     for _ in range(N_SHIFTS):
-        pt = [((arr - lo + rng.randrange(span)) % span).astype(np.int64) for arr in per_topic]
+        pt = [
+            ((arr - lo + rng.randrange(span)) % span).astype(np.int64)
+            for arr in per_topic
+        ]
         t, tp = flatten(pt)
         vals.append(co_ratio(t, tp))
+    return sum(vals) / len(vals)
+
+
+def stall_share(per_topic):
+    ordered = [np.sort(arr) for arr in per_topic]
+    total = sum(len(arr) for arr in ordered)
+    others = len(ordered) - 1
+    if total == 0 or others < 1:
+        return 0.0
+    hits = 0
+    for own, spikes in enumerate(ordered):
+        if len(spikes) == 0:
+            continue
+        for other, candidates in enumerate(ordered):
+            if other == own or len(candidates) == 0:
+                continue
+            first = np.searchsorted(candidates, spikes - COW, side="left")
+            last = np.searchsorted(candidates, spikes + COW, side="right")
+            hits += int((last > first).sum())
+    return hits / (total * others)
+
+
+def null_share(per_topic, rng):
+    allt = [v for arr in per_topic for v in arr]
+    if not allt:
+        return 0.0
+    lo, hi = min(allt), max(allt)
+    span = max(hi - lo, 1)
+    vals = [
+        stall_share(
+            [
+                ((arr - lo + rng.randrange(span)) % span).astype(np.int64)
+                for arr in per_topic
+            ]
+        )
+        for _ in range(N_SHIFTS)
+    ]
     return sum(vals) / len(vals)
 
 
@@ -121,7 +162,9 @@ def ci(vals):
 def cell_files(key, topics, rate, loss):
     if topics == 8 and rate == 500:
         return sorted(glob.glob(str(D02 / f"{key}_loss{loss}pct_run*_messages.csv")))
-    return sorted(glob.glob(str(DSW / f"{key}_t{topics}_r{rate}_loss{loss}pct_run*_messages.csv")))
+    return sorted(
+        glob.glob(str(DSW / f"{key}_t{topics}_r{rate}_loss{loss}pct_run*_messages.csv"))
+    )
 
 
 def emulation_applied(topic_arrays):
@@ -139,7 +182,9 @@ def decompose(key, topics, rate, loss):
     for fp in files:
         pt = load_topics(fp, topics)
         if not emulation_applied(pt):
-            print(f"  excluded (median latency below the emulated delay, netem not applied): {fp}")
+            print(
+                f"  excluded (median latency below the emulated delay, netem not applied): {fp}"
+            )
             continue
         kept += 1
         sp = spikes_of(pt)
@@ -178,7 +223,9 @@ def main():
 
     for loss in (1, 5):
         print(f"\n########## LOSS {loss}% ##########")
-        print("=== AXIS 1: topics @ rate 500  [obs / null / excess (mean±95%CI over runs)] ===")
+        print(
+            "=== AXIS 1: topics @ rate 500  [obs / null / excess (mean±95%CI over runs)] ==="
+        )
         for key in transports:
             print(f"  {key}")
             for t in (2, 4, 8, 16, 32):
