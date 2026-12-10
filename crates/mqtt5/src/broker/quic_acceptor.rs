@@ -1,6 +1,6 @@
 use crate::broker::auth::AuthProvider;
 use crate::broker::client_handler::{ClientHandler, ExternalInput};
-use crate::broker::config::BrokerConfig;
+use crate::broker::config::{BrokerConfig, QuicConfig};
 use crate::broker::pending_connections::PendingConnection;
 use crate::broker::quic_flows::{FlowAnswer, FlowInput, FlowOpening};
 use crate::broker::resource_monitor::ResourceMonitor;
@@ -32,6 +32,35 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{debug, error, instrument, trace, warn};
 
 use super::tls_acceptor::TlsAcceptorConfig;
+
+const DEFAULT_STREAM_RECEIVE_WINDOW: u32 = 262_144;
+const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 100;
+const INITIAL_CONNECTION_RECEIVE_WINDOW: u32 = 1_048_576;
+
+fn connection_receive_window(max_streams: u32, stream_window: u32) -> quinn::VarInt {
+    let budget_readers = u64::from(max_streams) + 1;
+    let window = budget_readers
+        .saturating_mul(u64::from(stream_window))
+        .saturating_mul(2)
+        .max(u64::from(INITIAL_CONNECTION_RECEIVE_WINDOW));
+    quinn::VarInt::from_u64(window).unwrap_or(quinn::VarInt::MAX)
+}
+
+fn configured_receive_window(listener: Option<&QuicConfig>) -> quinn::VarInt {
+    connection_receive_window(
+        listener
+            .and_then(|quic| quic.max_concurrent_streams)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS),
+        listener
+            .and_then(|quic| quic.stream_receive_window)
+            .unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW),
+    )
+}
+
+pub(crate) struct QuicListenerEndpoint {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) connected_receive_window: quinn::VarInt,
+}
 
 pub struct QuicAcceptorConfig {
     pub cert_chain: Vec<CertificateDer<'static>>,
@@ -199,15 +228,11 @@ impl QuicAcceptorConfig {
         transport_config.datagram_receive_buffer_size(Some(65536));
         transport_config.datagram_send_buffer_size(65536);
 
-        transport_config
-            .stream_receive_window(self.stream_receive_window.unwrap_or(262_144).into());
-        transport_config.receive_window(1_048_576u32.into());
+        transport_config.stream_receive_window(self.stream_window().into());
+        transport_config.receive_window(INITIAL_CONNECTION_RECEIVE_WINDOW.into());
         transport_config.send_window(1_048_576);
-
-        if let Some(max) = self.max_concurrent_streams {
-            transport_config.max_concurrent_uni_streams(max.into());
-            transport_config.max_concurrent_bidi_streams(max.into());
-        }
+        transport_config.max_concurrent_uni_streams(self.stream_limit().into());
+        transport_config.max_concurrent_bidi_streams(self.stream_limit().into());
 
         if self.disable_segmentation_offload {
             transport_config.enable_segmentation_offload(false);
@@ -226,6 +251,30 @@ impl QuicAcceptorConfig {
         let server_config = self.build_server_config()?;
         Endpoint::server(server_config, bind_addr)
             .map_err(|e| MqttError::ConnectionError(format!("Failed to bind QUIC endpoint: {e}")))
+    }
+
+    pub(crate) fn build_listener_endpoint(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<QuicListenerEndpoint> {
+        Ok(QuicListenerEndpoint {
+            endpoint: self.build_endpoint(bind_addr)?,
+            connected_receive_window: self.connected_receive_window(),
+        })
+    }
+
+    fn connected_receive_window(&self) -> quinn::VarInt {
+        connection_receive_window(self.stream_limit(), self.stream_window())
+    }
+
+    fn stream_limit(&self) -> u32 {
+        self.max_concurrent_streams
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS)
+    }
+
+    fn stream_window(&self) -> u32 {
+        self.stream_receive_window
+            .unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW)
     }
 }
 
@@ -477,7 +526,17 @@ pub async fn run_quic_connection_handler(
     peer_addr: SocketAddr,
     context: QuicHandlerContext,
 ) {
-    run_quic_handler_inner(connection, peer_addr, context, None, false, "QUIC").await;
+    let receive_window = configured_receive_window(context.config.quic_config.as_ref());
+    run_quic_handler_inner(
+        connection,
+        peer_addr,
+        context,
+        None,
+        false,
+        receive_window,
+        "QUIC",
+    )
+    .await;
 }
 
 pub async fn run_quic_cluster_connection_handler(
@@ -485,7 +544,16 @@ pub async fn run_quic_cluster_connection_handler(
     peer_addr: SocketAddr,
     context: QuicHandlerContext,
 ) {
-    run_quic_handler_inner(connection, peer_addr, context, None, true, "Cluster QUIC").await;
+    run_quic_handler_inner(
+        connection,
+        peer_addr,
+        context,
+        None,
+        true,
+        configured_receive_window(None),
+        "Cluster QUIC",
+    )
+    .await;
 }
 
 #[instrument(skip(connection, context, pending), fields(peer_addr = %peer_addr))]
@@ -495,6 +563,7 @@ pub(crate) async fn run_pending_quic_connection_handler(
     context: QuicHandlerContext,
     pending: PendingConnection,
     cluster: bool,
+    connected_receive_window: quinn::VarInt,
 ) {
     let label = if cluster { "Cluster QUIC" } else { "QUIC" };
     run_quic_handler_inner(
@@ -503,6 +572,7 @@ pub(crate) async fn run_pending_quic_connection_handler(
         context,
         Some(pending),
         cluster,
+        connected_receive_window,
         label,
     )
     .await;
@@ -514,6 +584,7 @@ async fn run_quic_handler_inner(
     mut context: QuicHandlerContext,
     pending: Option<PendingConnection>,
     skip_bridge_forwarding: bool,
+    connected_receive_window: quinn::VarInt,
     label: &'static str,
 ) {
     let (packet_tx, packet_rx) = mpsc::channel::<ExternalInput>(100);
@@ -606,6 +677,7 @@ async fn run_quic_handler_inner(
     );
     spawn_bi_accept_loop(connection.clone(), packet_tx.clone(), peer_addr, label);
     spawn_quic_stats_sampler(connection.clone(), peer_addr);
+    raise_window_after_connect(&connection, &protocol_version_rx, connected_receive_window);
     spawn_uni_accept_loop(
         DataStreamContext {
             connection,
@@ -687,6 +759,28 @@ async fn negotiated_protocol_version(mut rx: watch::Receiver<Option<u8>>) -> Opt
         .await
         .ok()
         .and_then(|version| *version)
+}
+
+fn raise_window_after_connect(
+    connection: &Arc<Connection>,
+    protocol_version_rx: &watch::Receiver<Option<u8>>,
+    receive_window: quinn::VarInt,
+) {
+    let connection = Arc::clone(connection);
+    let protocol_version_rx = protocol_version_rx.clone();
+    tokio::spawn(async move {
+        if negotiated_protocol_version(protocol_version_rx)
+            .await
+            .is_some()
+        {
+            connection.set_receive_window(receive_window);
+            debug!(
+                peer_addr = %connection.remote_address(),
+                receive_window = receive_window.into_inner(),
+                "QUIC connection receive window raised after CONNECT"
+            );
+        }
+    });
 }
 
 fn spawn_datagram_reader(
@@ -1115,6 +1209,66 @@ mod tests {
         assert_eq!(config.alpn_protocols[0], b"MQTT-next");
         assert_eq!(config.alpn_protocols[1], b"mqtt");
         assert_eq!(config.cert_chain.len(), 1);
+    }
+
+    #[test]
+    fn connection_window_leaves_half_free_when_every_stream_reader_waits() {
+        let window = connection_receive_window(100, 262_144).into_inner();
+        let waiting_readers_unread = 101 * 262_144;
+        assert_eq!(window, 2 * waiting_readers_unread);
+    }
+
+    #[test]
+    fn connection_window_keeps_its_floor_and_saturates() {
+        assert_eq!(
+            connection_receive_window(1, 2048).into_inner(),
+            u64::from(INITIAL_CONNECTION_RECEIVE_WINDOW)
+        );
+        assert_eq!(
+            connection_receive_window(u32::MAX, u32::MAX),
+            quinn::VarInt::MAX
+        );
+    }
+
+    #[test]
+    fn connected_window_follows_the_limits_the_endpoint_is_built_with() {
+        let cert = CertificateDer::from(vec![0x30, 0x82, 0x01, 0x00]);
+        let key = PrivateKeyDer::from(rustls::pki_types::PrivatePkcs8KeyDer::from(vec![
+            0x30, 0x48, 0x02, 0x01,
+        ]));
+        let defaults = QuicAcceptorConfig::new(vec![cert.clone()], key.clone_key());
+        let limited = QuicAcceptorConfig::new(vec![cert], key)
+            .with_max_concurrent_streams(8)
+            .with_stream_receive_window(1_048_576);
+        assert_eq!(
+            limited.connected_receive_window().into_inner(),
+            2 * 9 * 1_048_576
+        );
+        assert_eq!(
+            defaults.connected_receive_window(),
+            connection_receive_window(
+                DEFAULT_MAX_CONCURRENT_STREAMS,
+                DEFAULT_STREAM_RECEIVE_WINDOW
+            )
+        );
+    }
+
+    #[test]
+    fn configured_window_follows_the_quic_config_or_the_defaults() {
+        let quic = QuicConfig::new("cert.pem".into(), "key.pem".into())
+            .with_max_concurrent_streams(8)
+            .with_stream_receive_window(1_048_576);
+        assert_eq!(
+            configured_receive_window(Some(&quic)).into_inner(),
+            2 * 9 * 1_048_576
+        );
+        assert_eq!(
+            configured_receive_window(None),
+            connection_receive_window(
+                DEFAULT_MAX_CONCURRENT_STREAMS,
+                DEFAULT_STREAM_RECEIVE_WINDOW
+            )
+        );
     }
 
     #[test]

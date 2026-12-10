@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **About 42 or more concurrent large QUIC publishes no longer stall the connection** (#337). Streams waiting for the broker's per-connection read budget filled the fixed 1 MiB connection receive window, so the streams holding the budget could not finish. Once CONNECT is accepted, the broker now raises the connection receive window to 2 x `stream_receive_window` x (`max_concurrent_streams` + 1), 50.5 MiB with the defaults, sized from the limits its QUIC listener was built with. Before CONNECT the window stays at 1 MiB.
+
 ## [mqtt5 0.55.0] - 2026-12-01
 
 ### Breaking
