@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`StorageBackend::remove_expired_retained_message`** (#452) removes a retained topic only if the message stored there has expired. Its default reads the topic through the backend's own `get_retained_message` and removes nothing itself; `MemoryBackend` checks and removes under one lock.
 - **`StorageBackend::get_all_retained_messages`** (#403) loads every stored retained message with no topic filter, `$` topics included. Its default calls `get_retained_messages("#")`, so other backends behave as before.
 - **`MessageRouter::settle_retained_removals`** (#404) waits for the background writes that remove expired retained messages from storage. Code that drives a `MessageRouter` with file storage without `MqttBroker::run` must call it before dropping the storage and reopening its directory. `MqttBroker::run` calls it on shutdown.
+- **`MessageRouter::publish_pending_wills_now` and `MessageRouter::will_settle_signal`** (#438). `publish_pending_wills_now` asks every connection with a pending delayed will to publish it now and waits until they have; `MqttBroker::run` calls it on shutdown, before the storage flush. Code that drives a `MessageRouter` without `MqttBroker::run` calls it to get the same behaviour.
+- **`BridgeConfig::allow_fallback_credentials_without_tls`** (#289). See Breaking.
 
 ### Changed
 
