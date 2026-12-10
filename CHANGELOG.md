@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **With `StreamStrategy::DataPerTopic`, publishing to more distinct topics than the broker's stream limit no longer stalls** (#338). When the limit blocks a new topic stream, the client sends that topic's packets on the control stream instead of waiting, and keeps them there while the topic stays in the stream cache, so each topic keeps its order. SUBSCRIBE and UNSUBSCRIBE with flow headers fall back the same way.
+
 ## [mqtt5 0.55.0] - 2026-12-01
 
 ### Breaking

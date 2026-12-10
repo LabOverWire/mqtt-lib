@@ -341,7 +341,7 @@ Disconnect sequence:
 
 Manages client-side data streams using `Arc<Connection>`:
 - **DataPerPublish**: opens unidirectional stream, writes optional flow header + packet, calls `finish()`, then `yield_now()` to allow I/O driver to transmit
-- **DataPerTopic**: uses `get_or_create_topic_stream()` with LRU eviction (300s idle timeout, max 100 cached streams)
+- **DataPerTopic**: caches one stream per topic with LRU eviction (300s idle timeout, max 100 cached entries); when the broker's stream limit blocks a new stream, the topic is sent on the control stream (see Stream Lifecycle)
 - **Flow headers**: when enabled, writes `DataFlowHeader` (type 0x12) at beginning of each new data stream
 - **Topic aliases**: with DataPerPublish, DataPerTopic or datagrams enabled, the client sends every PUBLISH with its full topic name and no Topic Alias, and routes it by that topic. The broker keeps one alias table per connection (MQTT-3.3.2-7) and QUIC orders data only within a stream, so an alias set on one stream or datagram could be used on another before it arrived
 
@@ -390,7 +390,7 @@ Flow headers use RFC 9000 encoding (2-bit length prefix), distinct from MQTT's v
 
 - **DataPerPublish (client):** open_uni → write flow header → write packet → finish() → yield_now()
 - **DataPerTopic (client/broker):** Cached with 300s idle timeout and LRU eviction at 100 streams. Streams are finished on eviction.
-- **Peer stream limit (client):** when the broker's concurrent stream limit holds back a new topic stream, the client finishes idle cached topic streams in least-recently-used order, `open/8 + 1` of them, where `open` is the number of opened topic streams (a stand-in for the broker's limit, which Quinn does not expose). A peer may return stream credit only in batches (Quinn waits until more than 1/8 of its limit is freed), so finishing a single evicted stream is not enough. If the credit has not arrived within `max(100 ms, 4 × RTT)`, the client finishes another batch. A topic stream that carried a SUBSCRIBE with flow headers on is never finished this way, by LRU eviction or by the idle timeout, because ending its flow drops the subscription at the broker; such streams do not count toward the 100-stream cache. Replacing a topic's stream can still reorder that topic if a publish on the old stream is still being read when the new stream's first publish arrives. A busy topic is the most recently used, so its stream is finished last.
+- **Peer stream limit (client):** a new topic stream is opened only if the broker's concurrent stream limit allows it right away. Otherwise the packet goes on the control stream, and the cache keeps a control-stream entry for that topic, so the topic's later packets follow it on the control stream and keep their order. The entry counts toward the 100-entry cache and leaves it by the same rules as a stream entry (LRU eviction at the cap, 300s idle timeout), but only once its last packet has been flushed to the control stream; the next packet for that topic then opens a stream if credit allows. A topic that already has its own stream keeps it. SUBSCRIBE and UNSUBSCRIBE on a topic flow are routed the same way, so a SUBSCRIBE that cannot get a stream is sent on the control stream as an ordinary subscription. No stream is finished to make room.
 - **Control stream:** Persists for connection lifetime. Only closed on disconnect.
 
 ### Disconnect Draining

@@ -273,57 +273,30 @@ impl UnifiedWriter {
         drained: Arc<tokio::sync::Notify>,
         header: Option<BytesMut>,
     ) -> Self {
-        let mut writer = Self::new(WriterStream::QuicUnopened(connection));
+        Self::quic_data(WriterStream::QuicUnopened(connection), drained, header)
+    }
+
+    #[cfg(feature = "transport-quic")]
+    pub fn quic_opened(
+        stream: SendStream,
+        drained: Arc<tokio::sync::Notify>,
+        header: Option<BytesMut>,
+    ) -> Self {
+        Self::quic_data(WriterStream::Quic(stream), drained, header)
+    }
+
+    #[cfg(feature = "transport-quic")]
+    fn quic_data(
+        stream: WriterStream,
+        drained: Arc<tokio::sync::Notify>,
+        header: Option<BytesMut>,
+    ) -> Self {
+        let mut writer = Self::new(stream);
         writer.drained = Some(drained);
         if let Some(header) = header {
             writer.transport.get_mut().prefix = header;
         }
         writer
-    }
-
-    #[cfg(feature = "transport-quic")]
-    pub async fn open_quic(
-        &self,
-        mut release_idle_streams: impl FnMut(),
-        streams_idle: &tokio::sync::Notify,
-        retry_interval: Duration,
-    ) -> Result<()> {
-        let mut transport = self.transport.lock().await;
-        let WriterStream::QuicUnopened(connection) = &transport.stream else {
-            return Ok(());
-        };
-        let connection = Arc::clone(connection);
-        let opening = connection.open_uni();
-        tokio::pin!(opening);
-        let mut progress = self.progress.subscribe();
-        let mut blocked = false;
-        loop {
-            let became_idle = streams_idle.notified();
-            tokio::pin!(became_idle);
-            became_idle.as_mut().enable();
-            if blocked {
-                release_idle_streams();
-            }
-            tokio::select! {
-                biased;
-                opened = &mut opening => {
-                    let stream = opened.map_err(|e| {
-                        MqttError::ConnectionError(format!("Failed to open QUIC stream: {e}"))
-                    })?;
-                    transport.stream = WriterStream::Quic(stream);
-                    return Ok(());
-                }
-                _ = progress.wait_for(|progress| progress.closed) => {
-                    return Err(MqttError::NotConnected);
-                }
-                () = std::future::ready(()), if !blocked => {
-                    tracing::debug!("Peer stream limit reached; releasing idle data streams");
-                    blocked = true;
-                }
-                () = became_idle, if blocked => {}
-                () = tokio::time::sleep(retry_interval), if blocked => {}
-            }
-        }
     }
 
     #[cfg(feature = "transport-quic")]
@@ -636,7 +609,7 @@ impl UnifiedWriter {
         }
     }
 
-    fn is_flushed(&self, end: u64) -> bool {
+    pub fn is_flushed(&self, end: u64) -> bool {
         self.progress.borrow().flushed >= end
     }
 

@@ -13,7 +13,7 @@ use ulid::Ulid;
 
 const DISTINCT_TOPICS: usize = 160;
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(15);
-const COLD_TOPIC_BOUND: usize = 1_000_000;
+const COLD_PUBLISH_BOUND: usize = 1_000_000;
 
 async fn start_quic_broker(max_streams: Option<u32>) -> (BrokerShutdownHandle, SocketAddr) {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -196,9 +196,19 @@ async fn an_evicted_topic_opens_a_new_stream_and_keeps_its_order() {
     shutdown.shutdown();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_busy_topic_keeps_its_order_while_cold_topics_exhaust_a_small_broker_stream_limit() {
-    let (shutdown, addr) = start_quic_broker(Some(10)).await;
+struct HotTopicRun {
+    inversions: Vec<usize>,
+    received: Vec<usize>,
+    cold_sent: usize,
+}
+
+async fn hot_topics_under_cold_churn(
+    max_streams: u32,
+    hot_topics: usize,
+    per_topic: u32,
+    cold_topics: usize,
+) -> HotTopicRun {
+    let (shutdown, addr) = start_quic_broker(Some(max_streams)).await;
     let url = format!("quic://{addr}");
 
     let subscriber = MqttClient::new(format!("topic-credit-sub-{}", Ulid::new()));
@@ -206,14 +216,19 @@ async fn a_busy_topic_keeps_its_order_while_cold_topics_exhaust_a_small_broker_s
     Box::pin(subscriber.connect(&url))
         .await
         .expect("subscriber connects");
-    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(vec![Vec::new(); hot_topics]));
     let recorder = Arc::clone(&seen);
     subscriber
-        .subscribe("hot", move |message| {
+        .subscribe("hot/#", move |message| {
+            let topic: usize = message
+                .topic
+                .trim_start_matches("hot/")
+                .parse()
+                .expect("numeric topic");
             let value: u32 = String::from_utf8_lossy(&message.payload)
                 .parse()
                 .expect("numeric payload");
-            recorder.lock().expect("recorder lock").push(value);
+            recorder.lock().expect("recorder lock")[topic].push(value);
         })
         .await
         .expect("subscribe");
@@ -223,8 +238,8 @@ async fn a_busy_topic_keeps_its_order_while_cold_topics_exhaust_a_small_broker_s
     let cold_completed = Arc::new(AtomicUsize::new(0));
     let cold_counter = Arc::clone(&cold_completed);
     let cold = tokio::spawn(async move {
-        for index in 0..COLD_TOPIC_BOUND {
-            let topic = format!("cold/{index}");
+        for index in 0..COLD_PUBLISH_BOUND {
+            let topic = format!("cold/{}", index % cold_topics);
             let outcome = tokio::time::timeout(
                 PUBLISH_TIMEOUT,
                 cold_publisher.publish_qos(topic, b"c".to_vec(), QoS::AtMostOnce),
@@ -236,58 +251,111 @@ async fn a_busy_topic_keeps_its_order_while_cold_topics_exhaust_a_small_broker_s
         }
     });
 
-    let hot_count: u32 = 5000;
-    for value in 0..hot_count {
-        tokio::time::timeout(
-            PUBLISH_TIMEOUT,
-            publisher.publish_qos("hot", value.to_string().into_bytes(), QoS::AtMostOnce),
-        )
-        .await
-        .expect("hot publish completes")
-        .expect("hot publish succeeds");
+    let early = hot_topics / 2;
+    let start_hot = |topic: usize| {
+        let publisher = Arc::clone(&publisher);
+        tokio::spawn(async move {
+            for value in 0..per_topic {
+                tokio::time::timeout(
+                    PUBLISH_TIMEOUT,
+                    publisher.publish_qos(
+                        format!("hot/{topic}"),
+                        value.to_string().into_bytes(),
+                        QoS::AtMostOnce,
+                    ),
+                )
+                .await
+                .expect("hot publish completes")
+                .expect("hot publish succeeds");
+            }
+        })
+    };
+    let mut hot: Vec<_> = (0..early).map(start_hot).collect();
+    let pressure = usize::try_from(max_streams).expect("stream limit fits usize") * 2;
+    for _ in 0..400 {
+        if cold_completed.load(Ordering::Relaxed) > pressure {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    hot.extend((early..hot_topics).map(start_hot));
+    for task in hot {
+        task.await.expect("hot publisher task");
     }
     cold.abort();
-    let cold_topics = cold_completed.load(Ordering::Relaxed);
+    let cold_sent = cold_completed.load(Ordering::Relaxed);
 
-    for _ in 0..200 {
-        if seen.lock().expect("seen lock").len() >= hot_count as usize {
+    let expected = hot_topics * per_topic as usize;
+    for _ in 0..400 {
+        if seen
+            .lock()
+            .expect("seen lock")
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>()
+            >= expected
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let seen = seen.lock().expect("seen lock").clone();
-    let inversions: Vec<(u32, u32)> = seen
-        .windows(2)
-        .filter(|pair| pair[1] < pair[0])
-        .map(|pair| (pair[0], pair[1]))
-        .collect();
-    assert!(
-        cold_topics > 20,
-        "only {cold_topics} cold topics completed; the broker stream limit was never under pressure"
-    );
-    assert!(
-        inversions.is_empty(),
-        "{} hot publishes arrived out of order while {cold_topics} cold topics churned, first: {:?}",
-        inversions.len(),
-        inversions.iter().take(10).collect::<Vec<_>>()
-    );
-    assert_eq!(seen.len(), hot_count as usize);
     shutdown.shutdown();
+    HotTopicRun {
+        inversions: seen
+            .iter()
+            .map(|values| values.windows(2).filter(|pair| pair[1] < pair[0]).count())
+            .collect(),
+        received: seen.iter().map(Vec::len).collect(),
+        cold_sent,
+    }
+}
+
+fn assert_stream_limit_was_under_pressure(run: &HotTopicRun, max_streams: u32) {
+    let limit = usize::try_from(max_streams).expect("stream limit fits usize");
+    assert!(
+        run.cold_sent > limit * 2,
+        "only {} cold publishes completed; the broker stream limit was never under pressure",
+        run.cold_sent
+    );
+}
+
+fn assert_every_hot_message_arrived(run: &HotTopicRun, per_topic: u32) {
+    assert!(
+        run.received
+            .iter()
+            .all(|&count| count == per_topic as usize),
+        "hot topics lost messages, received per topic: {:?}",
+        run.received
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_topics_keep_their_order_while_cold_topics_exhaust_a_small_broker_stream_limit() {
+    let run = hot_topics_under_cold_churn(10, 4, 3000, 40).await;
+    assert_stream_limit_was_under_pressure(&run, 10);
+    assert!(
+        run.inversions.iter().all(|&count| count == 0),
+        "hot topics arrived out of order while {} cold publishes churned, inversions per topic: {:?}",
+        run.cold_sent,
+        run.inversions
+    );
+    assert_every_hot_message_arrived(&run, 3000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_topics_deliver_everything_while_cold_topics_exhaust_the_default_broker_stream_limit()
+{
+    let run = hot_topics_under_cold_churn(100, 60, 300, COLD_PUBLISH_BOUND).await;
+    assert_stream_limit_was_under_pressure(&run, 100);
+    assert_every_hot_message_arrived(&run, 300);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscription_sent_on_a_topic_flow_survives_broker_stream_limit_pressure() {
     let (shutdown, addr) = start_quic_broker(Some(10)).await;
     let url = format!("quic://{addr}");
-    let client = MqttClient::new(format!("topic-credit-flowsub-{}", Ulid::new()));
-    client.set_insecure_tls(true).await;
-    client
-        .set_quic_stream_strategy(StreamStrategy::DataPerTopic)
-        .await;
-    client.set_quic_flow_headers(true).await;
-    Box::pin(client.connect(&url))
-        .await
-        .expect("client connects");
+    let client = flow_client(&url, "flowsub").await;
     let received = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&received);
     client
@@ -303,15 +371,36 @@ async fn a_subscription_sent_on_a_topic_flow_survives_broker_stream_limit_pressu
         None
     );
 
+    let sent = received_from_sender(&url, "flow/sub", &received).await;
+    assert_eq!(received.load(Ordering::Relaxed), sent);
+
+    client.disconnect().await.expect("client disconnect");
+    shutdown.shutdown();
+}
+
+async fn flow_client(url: &str, role: &str) -> MqttClient {
+    let client = MqttClient::new(format!("topic-credit-{role}-{}", Ulid::new()));
+    client.set_insecure_tls(true).await;
+    client
+        .set_quic_stream_strategy(StreamStrategy::DataPerTopic)
+        .await;
+    client.set_quic_flow_headers(true).await;
+    Box::pin(client.connect(url))
+        .await
+        .expect("client connects");
+    client
+}
+
+async fn received_from_sender(url: &str, topic: &str, received: &AtomicUsize) -> usize {
     let sender = MqttClient::new(format!("topic-credit-sender-{}", Ulid::new()));
     sender.set_insecure_tls(true).await;
-    Box::pin(sender.connect(&url))
+    Box::pin(sender.connect(url))
         .await
         .expect("sender connects");
     let sent = 5;
     for _ in 0..sent {
         sender
-            .publish_qos("flow/sub", b"m".to_vec(), QoS::AtLeastOnce)
+            .publish_qos(topic, b"m".to_vec(), QoS::AtLeastOnce)
             .await
             .expect("sender publish");
     }
@@ -321,9 +410,65 @@ async fn a_subscription_sent_on_a_topic_flow_survives_broker_stream_limit_pressu
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    sender.disconnect().await.expect("sender disconnect");
+    sent
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flow_subscription_sent_after_the_broker_stream_limit_is_exhausted_receives_messages() {
+    let (shutdown, addr) = start_quic_broker(Some(10)).await;
+    let url = format!("quic://{addr}");
+    let client = flow_client(&url, "late-flowsub").await;
+
+    let topics: Vec<String> = (0..30).map(|index| format!("other/{index}")).collect();
+    assert_eq!(
+        first_stalled_publish(&client, &topics, QoS::AtMostOnce).await,
+        None
+    );
+
+    let received = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&received);
+    tokio::time::timeout(
+        PUBLISH_TIMEOUT,
+        client.subscribe("late/sub", move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }),
+    )
+    .await
+    .expect("subscribe completes")
+    .expect("subscribe succeeds");
+
+    let sent = received_from_sender(&url, "late/sub", &received).await;
     assert_eq!(received.load(Ordering::Relaxed), sent);
 
-    sender.disconnect().await.expect("sender disconnect");
+    client.disconnect().await.expect("client disconnect");
+    shutdown.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flow_subscriptions_beyond_the_broker_stream_limit_do_not_stall_later_publishes() {
+    let (shutdown, addr) = start_quic_broker(Some(120)).await;
+    let url = format!("quic://{addr}");
+    let client = flow_client(&url, "many-flowsubs").await;
+
+    for index in 0..130 {
+        let filter = format!("filter/{index}");
+        tokio::time::timeout(PUBLISH_TIMEOUT, client.subscribe(filter.as_str(), |_| {}))
+            .await
+            .unwrap_or_else(|_| panic!("subscribe {index} stalled"))
+            .unwrap_or_else(|e| panic!("subscribe {index} failed: {e}"));
+        tokio::time::timeout(PUBLISH_TIMEOUT, client.unsubscribe(filter.as_str()))
+            .await
+            .unwrap_or_else(|_| panic!("unsubscribe {index} stalled"))
+            .unwrap_or_else(|e| panic!("unsubscribe {index} failed: {e}"));
+    }
+
+    let topics: Vec<String> = (0..30).map(|index| format!("fresh/{index}")).collect();
+    assert_eq!(
+        first_stalled_publish(&client, &topics, QoS::AtLeastOnce).await,
+        None
+    );
+
     client.disconnect().await.expect("client disconnect");
     shutdown.shutdown();
 }

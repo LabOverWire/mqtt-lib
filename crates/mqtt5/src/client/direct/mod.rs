@@ -2044,7 +2044,11 @@ impl DirectClientInner {
                 };
                 if let Some(target) = target {
                     return manager
-                        .prepare(&target, packet_size(&Packet::Publish(publish.clone())))
+                        .prepare(
+                            &target,
+                            packet_size(&Packet::Publish(publish.clone())),
+                            self.writer.as_ref(),
+                        )
                         .await
                         .map(PublishTarget::Data);
                 }
@@ -2236,15 +2240,15 @@ impl DirectClientInner {
 
         #[cfg(feature = "transport-quic")]
         let target = match self.subscribe_data_flow_manager(&packet) {
-            Some(manager) => {
-                let prepared = manager
-                    .prepare(&DataStream::Topic(packet.filters[0].filter.clone()), 0)
-                    .await?;
-                if manager.flow_headers_enabled() {
-                    prepared.bind_flow_state();
-                }
-                CommitTarget::Data(prepared)
-            }
+            Some(manager) => CommitTarget::Data(
+                manager
+                    .prepare(
+                        &DataStream::Topic(packet.filters[0].filter.clone()),
+                        size,
+                        Some(writer),
+                    )
+                    .await?,
+            ),
             None => CommitTarget::Control(writer.reserve_room(size).await),
         };
         #[cfg(not(feature = "transport-quic"))]
@@ -2343,7 +2347,11 @@ impl DirectClientInner {
         let target = match self.unsubscribe_data_flow_manager(&packet) {
             Some(manager) => CommitTarget::Data(
                 manager
-                    .prepare(&DataStream::Topic(packet.filters[0].clone()), 0)
+                    .prepare(
+                        &DataStream::Topic(packet.filters[0].clone()),
+                        size,
+                        Some(writer),
+                    )
                     .await?,
             ),
             None => CommitTarget::Control(writer.reserve_room(size).await),
