@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- **A bridge that sets only one of `client_cert_file` and `client_key_file` is refused** (#425). `BridgeConfig::validate()` refuses it for every protocol, so such a bridge fails at broker startup and in `add_bridge` and `reload_bridge` with a configuration error. Before, a TLS bridge with a certificate but no key connected without presenting the certificate, and a QUIC bridge was refused only when it connected.
+
+### Added
+
+- **`StorageBackend::remove_expired_retained_message`** (#452) removes a retained topic only if the message stored there has expired. Its default reads the topic through the backend's own `get_retained_message` and removes nothing itself; `MemoryBackend` checks and removes under one lock.
+- **`StorageBackend::get_all_retained_messages`** (#403) loads every stored retained message with no topic filter, `$` topics included. Its default calls `get_retained_messages("#")`, so other backends behave as before.
+- **`MessageRouter::settle_retained_removals`** (#404) waits for the background writes that remove expired retained messages from storage. Code that drives a `MessageRouter` with file storage without `MqttBroker::run` must call it before dropping the storage and reopening its directory. `MqttBroker::run` calls it on shutdown.
+
+### Fixed
+
+- **An expired retained message no longer holds a `max_retained_messages` slot or counts in `$SYS/broker/retained/count`** (#404). When a retained publish would be refused by the limit, the broker first removes expired retained messages and writes the removals to storage.
+- **With file storage, a retained message keeps its Message Expiry Interval across a broker restart** (#445). Before, it never expired after a restart and was delivered without the interval. An unreadable retained file is now skipped with a warning at startup instead of stopping the broker from starting.
+- **Retained messages on `$` topics survive a broker restart with file storage** (#403). Stored `$SYS/` values from an earlier run are not served; the broker publishes its own `$SYS` topics again.
+- **Reading an expired retained message through `MemoryBackend::get_retained_message` or `Storage::get_retained` no longer deletes a newer message stored for the same topic** (#452). The broker's own retained store was not affected.
+- **Reloading a bridge with an invalid configuration returns the error and keeps the running bridge** (#449). Before, `reload_bridge` removed the running bridge first. Bridge configuration errors no longer show their prefix twice.
+- **`BridgeStats::last_error` keeps a QUIC configuration error instead of the error of a later fallback protocol** (#420). A QUIC TLS setup failure is also logged with `warn!`.
+
 ## [mqtt5 0.55.0] - 2026-12-01
 
 ### Breaking
