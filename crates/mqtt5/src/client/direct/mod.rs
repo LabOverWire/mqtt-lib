@@ -1265,16 +1265,14 @@ impl DirectClientInner {
                 self.cached_quic_client_config = split.client_config;
                 let effective_flow_headers =
                     split.flow_headers_enabled && split.negotiated_mqtt_next;
-                self.quic_stream_manager = Some(Arc::new(
-                    QuicStreamManager::new(Arc::clone(&conn_arc), split.strategy)
-                        .with_flow_headers(effective_flow_headers)
-                        .with_flow_expire_interval(split.flow_expire_interval)
-                        .with_flow_flags(split.flow_flags),
-                ));
-                (
-                    UnifiedReader::quic(split.recv, protocol_version),
-                    UnifiedWriter::quic_control(split.send, conn_arc),
-                )
+                let manager = QuicStreamManager::new(Arc::clone(&conn_arc), split.strategy)
+                    .with_flow_headers(effective_flow_headers)
+                    .with_flow_expire_interval(split.flow_expire_interval)
+                    .with_flow_flags(split.flow_flags);
+                let control = UnifiedWriter::quic_control(split.send, conn_arc)
+                    .with_drained(manager.drained());
+                self.quic_stream_manager = Some(Arc::new(manager));
+                (UnifiedReader::quic(split.recv, protocol_version), control)
             }
         };
         Ok(split)
@@ -2044,7 +2042,11 @@ impl DirectClientInner {
                 };
                 if let Some(target) = target {
                     return manager
-                        .prepare(&target, packet_size(&Packet::Publish(publish.clone())))
+                        .prepare(
+                            &target,
+                            packet_size(&Packet::Publish(publish.clone())),
+                            self.writer.as_ref(),
+                        )
                         .await
                         .map(PublishTarget::Data);
                 }
@@ -2238,7 +2240,11 @@ impl DirectClientInner {
         let target = match self.subscribe_data_flow_manager(&packet) {
             Some(manager) => CommitTarget::Data(
                 manager
-                    .prepare(&DataStream::Topic(packet.filters[0].filter.clone()), 0)
+                    .prepare(
+                        &DataStream::Topic(packet.filters[0].filter.clone()),
+                        size,
+                        Some(writer),
+                    )
                     .await?,
             ),
             None => CommitTarget::Control(writer.reserve_room(size).await),
@@ -2339,7 +2345,11 @@ impl DirectClientInner {
         let target = match self.unsubscribe_data_flow_manager(&packet) {
             Some(manager) => CommitTarget::Data(
                 manager
-                    .prepare(&DataStream::Topic(packet.filters[0].clone()), 0)
+                    .prepare(
+                        &DataStream::Topic(packet.filters[0].clone()),
+                        size,
+                        Some(writer),
+                    )
                     .await?,
             ),
             None => CommitTarget::Control(writer.reserve_room(size).await),

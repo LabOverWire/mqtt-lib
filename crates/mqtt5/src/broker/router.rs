@@ -9,12 +9,13 @@ use crate::broker::storage::{
 };
 use crate::packet::publish::PublishPacket;
 use crate::protocol::v5::properties::{Properties, PropertyId};
+use crate::time::SystemTime;
 use crate::types::ProtocolVersion;
 use crate::validation::{parse_shared_subscription, topic_matches_filter};
 use crate::QoS;
 use crate::Result;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Weak;
@@ -281,7 +282,7 @@ enum RetainedChange {
 
 #[derive(Default)]
 struct RetainedWrites {
-    topics: HashMap<Box<str>, RetainedTopicWrites>,
+    topics: HashMap<Arc<str>, RetainedTopicWrites>,
 }
 
 struct RetainedTopicWrites {
@@ -301,30 +302,31 @@ struct QueuedRetainedChange {
     change: Option<RetainedChange>,
 }
 
-struct RetainedWriteTicket<'a> {
-    writes: &'a parking_lot::Mutex<RetainedWrites>,
-    topic: &'a str,
+struct RetainedWriteTicket {
+    writes: Arc<parking_lot::Mutex<RetainedWrites>>,
+    topic: Arc<str>,
     sequence: u64,
     order: Arc<RetainedWriteOrder>,
 }
 
-impl<'a> RetainedWriteTicket<'a> {
+impl RetainedWriteTicket {
     fn issue(
-        writes: &'a parking_lot::Mutex<RetainedWrites>,
-        topic: &'a str,
+        writes: &Arc<parking_lot::Mutex<RetainedWrites>>,
+        topic: &str,
         change: RetainedChange,
     ) -> Self {
         let mut state = writes.lock();
-        let entry = match state.topics.get_mut(topic) {
-            Some(entry) => entry,
-            None => state
-                .topics
-                .entry(Box::from(topic))
-                .or_insert_with(|| RetainedTopicWrites {
-                    tickets: 0,
-                    order: Arc::default(),
-                }),
-        };
+        let topic = state
+            .topics
+            .get_key_value(topic)
+            .map_or_else(|| Arc::from(topic), |(key, _)| Arc::clone(key));
+        let entry = state
+            .topics
+            .entry(Arc::clone(&topic))
+            .or_insert_with(|| RetainedTopicWrites {
+                tickets: 0,
+                order: Arc::default(),
+            });
         entry.tickets += 1;
         let sequence = {
             let mut queued = entry.order.queued.lock();
@@ -333,7 +335,7 @@ impl<'a> RetainedWriteTicket<'a> {
             queued.sequence
         };
         Self {
-            writes,
+            writes: Arc::clone(writes),
             topic,
             sequence,
             order: Arc::clone(&entry.order),
@@ -356,9 +358,9 @@ impl<'a> RetainedWriteTicket<'a> {
             (queued.sequence, queued.change.take())
         };
         let outcome = match change {
-            Some(RetainedChange::Removed) => storage.remove_retained_message(self.topic).await,
+            Some(RetainedChange::Removed) => storage.remove_retained_message(&self.topic).await,
             Some(RetainedChange::Stored(msg)) => {
-                storage.store_retained_message(self.topic, msg).await
+                storage.store_retained_message(&self.topic, msg).await
             }
             None => {
                 debug!(
@@ -379,10 +381,10 @@ impl<'a> RetainedWriteTicket<'a> {
     }
 }
 
-impl Drop for RetainedWriteTicket<'_> {
+impl Drop for RetainedWriteTicket {
     fn drop(&mut self) {
         let mut state = self.writes.lock();
-        if let Some((topic, mut entry)) = state.topics.remove_entry(self.topic) {
+        if let Some((topic, mut entry)) = state.topics.remove_entry(&*self.topic) {
             entry.tickets -= 1;
             if entry.tickets > 0 {
                 state.topics.insert(topic, entry);
@@ -391,10 +393,63 @@ impl Drop for RetainedWriteTicket<'_> {
     }
 }
 
+struct ExpiryHint(AtomicU64);
+
+impl Default for ExpiryHint {
+    fn default() -> Self {
+        Self(AtomicU64::new(u64::MAX))
+    }
+}
+
+impl ExpiryHint {
+    fn unix_nanos(time: SystemTime) -> u64 {
+        time.duration_since(crate::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+            })
+    }
+
+    fn passed(&self) -> bool {
+        let hint = self.0.load(Ordering::Relaxed);
+        hint != u64::MAX && Self::unix_nanos(SystemTime::now()) >= hint
+    }
+
+    fn lower_to(&self, expiry: SystemTime) {
+        self.0
+            .fetch_min(Self::unix_nanos(expiry), Ordering::Relaxed);
+    }
+
+    fn set(&self, earliest: Option<SystemTime>) {
+        self.0.store(
+            earliest.map_or(u64::MAX, Self::unix_nanos),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RetainedRemovalsInFlight(Arc<tokio::sync::watch::Sender<usize>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RetainedRemovalsInFlight {
+    fn enter(in_flight: &Arc<tokio::sync::watch::Sender<usize>>) -> Self {
+        in_flight.send_modify(|count| *count += 1);
+        Self(Arc::clone(in_flight))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RetainedRemovalsInFlight {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
 #[derive(Default)]
 struct RetainedStore {
     messages: HashMap<String, RetainedMessage>,
     broker_topics: HashSet<String>,
+    earliest_expiry: ExpiryHint,
 }
 
 impl RetainedStore {
@@ -402,15 +457,83 @@ impl RetainedStore {
         self.messages.len() - self.broker_topics.len()
     }
 
+    fn may_hold_expired(&self) -> bool {
+        self.earliest_expiry.passed()
+    }
+
+    fn count_live(&self, counted: impl Fn(&str) -> bool) -> usize {
+        let now = SystemTime::now();
+        let mut earliest: Option<SystemTime> = None;
+        let mut live = 0;
+        for (topic, msg) in &self.messages {
+            if let Some(expiry) = msg.expires_at {
+                earliest = Some(earliest.map_or(expiry, |known| known.min(expiry)));
+                if now > expiry {
+                    continue;
+                }
+            }
+            if counted(topic) {
+                live += 1;
+            }
+        }
+        self.earliest_expiry.set(earliest);
+        live
+    }
+
+    fn live_count(&self) -> usize {
+        if self.may_hold_expired() {
+            self.count_live(|_| true)
+        } else {
+            self.messages.len()
+        }
+    }
+
+    fn live_client_count(&self) -> usize {
+        if self.may_hold_expired() {
+            self.count_live(|topic| !self.broker_topics.contains(topic))
+        } else {
+            self.client_count()
+        }
+    }
+
     fn holds_client_message(&self, topic: &str) -> bool {
         self.messages.contains_key(topic) && !self.broker_topics.contains(topic)
     }
 
-    fn full_for_client(&self, topic: &str, max_messages: usize) -> bool {
+    fn client_slot_taken(&self, topic: &str, max_messages: usize) -> bool {
         max_messages > 0 && !self.holds_client_message(topic) && self.client_count() >= max_messages
     }
 
+    fn full_for_client(&self, topic: &str, max_messages: usize) -> bool {
+        self.client_slot_taken(topic, max_messages) && self.live_client_count() >= max_messages
+    }
+
+    fn remove_expired_for_client(&mut self, topic: &str, max_messages: usize) -> Vec<String> {
+        if !self.client_slot_taken(topic, max_messages) || !self.may_hold_expired() {
+            return Vec::new();
+        }
+        let expired: Vec<String> = self
+            .messages
+            .iter()
+            .filter(|(_, msg)| msg.is_expired())
+            .map(|(topic, _)| topic.clone())
+            .collect();
+        for expired_topic in &expired {
+            self.remove(expired_topic);
+        }
+        self.earliest_expiry.set(
+            self.messages
+                .values()
+                .filter_map(|msg| msg.expires_at)
+                .min(),
+        );
+        expired
+    }
+
     fn insert(&mut self, topic: String, message: RetainedMessage, broker_owned: bool) {
+        if let Some(expiry) = message.expires_at {
+            self.earliest_expiry.lower_to(expiry);
+        }
         if broker_owned {
             self.broker_topics.insert(topic.clone());
         } else {
@@ -438,7 +561,9 @@ pub struct MessageRouter {
     exact_subscriptions: Arc<RwLock<HashMap<String, Vec<Subscription>>>>,
     wildcard_subscriptions: Arc<RwLock<HashMap<String, Vec<Subscription>>>>,
     retained_messages: RwLock<RetainedStore>,
-    retained_writes: parking_lot::Mutex<RetainedWrites>,
+    retained_writes: Arc<parking_lot::Mutex<RetainedWrites>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    retained_removals: Arc<tokio::sync::watch::Sender<usize>>,
     clients: Arc<RwLock<HashMap<String, ClientInfo>>>,
     storage: Option<Arc<DynamicStorage>>,
     share_group_counters: Arc<RwLock<ShareGroupCounters>>,
@@ -627,7 +752,9 @@ impl MessageRouter {
             exact_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             wildcard_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             retained_messages: RwLock::new(RetainedStore::default()),
-            retained_writes: parking_lot::Mutex::new(RetainedWrites::default()),
+            retained_writes: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            retained_removals: Arc::new(tokio::sync::watch::Sender::new(0)),
             clients: Arc::new(RwLock::new(HashMap::new())),
             storage: None,
             share_group_counters: Arc::new(RwLock::new(HashMap::new())),
@@ -668,7 +795,9 @@ impl MessageRouter {
             exact_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             wildcard_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             retained_messages: RwLock::new(RetainedStore::default()),
-            retained_writes: parking_lot::Mutex::new(RetainedWrites::default()),
+            retained_writes: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            retained_removals: Arc::new(tokio::sync::watch::Sender::new(0)),
             clients: Arc::new(RwLock::new(HashMap::new())),
             storage: Some(storage),
             share_group_counters: Arc::new(RwLock::new(HashMap::new())),
@@ -783,16 +912,21 @@ impl MessageRouter {
     /// Returns an error if the storage fails to load retained messages.
     pub async fn initialize(&self) -> Result<()> {
         if let Some(ref storage) = self.storage {
-            let stored_messages = storage.get_retained_messages("#").await?;
+            let stored_messages = storage.get_all_retained_messages().await?;
             let mut retained = self.retained_messages.write().await;
+            let mut skipped_sys = 0usize;
 
             for (topic, msg) in stored_messages {
-                retained.insert(topic, msg, false);
+                if topic.starts_with("$SYS/") {
+                    skipped_sys += 1;
+                } else {
+                    retained.insert(topic, msg, false);
+                }
             }
 
             debug!(
-                "Loaded {} retained messages from storage",
-                retained.messages.len()
+                loaded = retained.messages.len(),
+                skipped_sys, "Loaded retained messages from storage"
             );
         }
         Ok(())
@@ -1828,7 +1962,7 @@ impl MessageRouter {
             );
         }
 
-        let (plans, retained_write) = {
+        let (plans, retained_write, expired_removals) = {
             let retained = if publish.retain {
                 Some(self.retained_messages.write().await)
             } else {
@@ -1836,12 +1970,25 @@ impl MessageRouter {
             };
             let exact = self.exact_subscriptions.read().await;
             let wildcard = self.wildcard_subscriptions.read().await;
-            let retained_write = retained.and_then(|mut retained| {
-                let change = self.apply_retained(&mut retained, publish, retained_limits_apply)?;
-                Some(self.storage.as_ref().map(|_| {
-                    RetainedWriteTicket::issue(&self.retained_writes, &publish.topic_name, change)
-                }))
-            });
+            let (retained_write, expired_removals) = match retained {
+                Some(mut retained) => {
+                    let expired_removals =
+                        self.remove_expired_retained(&mut retained, publish, retained_limits_apply);
+                    let retained_write = self
+                        .apply_retained(&mut retained, publish, retained_limits_apply)
+                        .map(|change| {
+                            self.storage.as_ref().map(|_| {
+                                RetainedWriteTicket::issue(
+                                    &self.retained_writes,
+                                    &publish.topic_name,
+                                    change,
+                                )
+                            })
+                        });
+                    (retained_write, expired_removals)
+                }
+                None => (None, Vec::new()),
+            };
             let clients = self.clients.read().await;
 
             let (mut share_groups, regular_subs) =
@@ -1861,8 +2008,13 @@ impl MessageRouter {
                     plans.push(plan);
                 }
             }
-            (plans, retained_write)
+            (plans, retained_write, expired_removals)
         };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn_expired_removals(expired_removals);
+        #[cfg(target_arch = "wasm32")]
+        self.write_expired_removals(expired_removals).await;
 
         if let Some(ticket) = retained_write {
             self.persist_retained(publish, ticket).await;
@@ -1884,6 +2036,74 @@ impl MessageRouter {
             }
             #[cfg(not(feature = "opentelemetry"))]
             self.forward_to_bridges(publish).await;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_expired_removals(&self, removals: Vec<RetainedWriteTicket>) {
+        let Some(storage) = self.storage.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if removals.is_empty() {
+            return;
+        }
+        let in_flight = RetainedRemovalsInFlight::enter(&self.retained_removals);
+        tokio::spawn(async move {
+            for removal in removals {
+                removal.write(&storage).await;
+            }
+            drop(in_flight);
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn write_expired_removals(&self, removals: Vec<RetainedWriteTicket>) {
+        if let Some(storage) = &self.storage {
+            for removal in removals {
+                removal.write(storage).await;
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn settle_retained_removals(&self) {
+        let mut in_flight = self.retained_removals.subscribe();
+        if in_flight.wait_for(|count| *count == 0).await.is_err() {
+            debug!("Retained removal tracker closed before the removals settled");
+        }
+    }
+
+    fn remove_expired_retained(
+        &self,
+        retained: &mut RetainedStore,
+        publish: &PublishPacket,
+        retained_limits_apply: bool,
+    ) -> Vec<RetainedWriteTicket> {
+        if !retained_limits_apply || publish.payload.is_empty() {
+            return Vec::new();
+        }
+        let expired =
+            retained.remove_expired_for_client(&publish.topic_name, self.max_retained_messages());
+        if expired.is_empty() {
+            return Vec::new();
+        }
+        debug!(
+            topic = %publish.topic_name,
+            removed = expired.len(),
+            "Removed expired retained messages to free retained slots"
+        );
+        match self.storage {
+            Some(_) => expired
+                .iter()
+                .map(|topic| {
+                    RetainedWriteTicket::issue(
+                        &self.retained_writes,
+                        topic,
+                        RetainedChange::Removed,
+                    )
+                })
+                .collect(),
+            None => Vec::new(),
         }
     }
 
@@ -1922,11 +2142,7 @@ impl MessageRouter {
         Some(RetainedChange::Stored(retained_msg))
     }
 
-    async fn persist_retained(
-        &self,
-        publish: &PublishPacket,
-        ticket: Option<RetainedWriteTicket<'_>>,
-    ) {
+    async fn persist_retained(&self, publish: &PublishPacket, ticket: Option<RetainedWriteTicket>) {
         if let (Some(storage), Some(ticket)) = (&self.storage, ticket) {
             ticket.write(storage).await;
         }
@@ -2281,7 +2497,7 @@ impl MessageRouter {
     }
 
     pub async fn retained_count(&self) -> usize {
-        self.retained_messages.read().await.messages.len()
+        self.retained_messages.read().await.live_count()
     }
 
     pub async fn subscription_count_for_client(&self, client_id: &str) -> usize {
@@ -2335,7 +2551,10 @@ impl MessageRouter {
 
     pub async fn has_retained_message(&self, topic: &str) -> bool {
         let retained = self.retained_messages.read().await;
-        retained.messages.contains_key(topic)
+        retained
+            .messages
+            .get(topic)
+            .is_some_and(|msg| !msg.is_expired())
     }
 
     pub async fn retained_store_full(&self, topic: &str) -> bool {
@@ -3317,10 +3536,7 @@ mod tests {
             .map(|message| message.to_publish_packet().payload.to_vec())
     }
 
-    fn issue_stored<'a>(
-        router: &'a MessageRouter,
-        publish: &'a PublishPacket,
-    ) -> RetainedWriteTicket<'a> {
+    fn issue_stored(router: &MessageRouter, publish: &PublishPacket) -> RetainedWriteTicket {
         RetainedWriteTicket::issue(
             &router.retained_writes,
             &publish.topic_name,
@@ -3421,6 +3637,129 @@ mod tests {
         assert_eq!(
             stored_retained_payload(&storage, "order/removed").await,
             None
+        );
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_expired_retained_removal_does_not_undo_newer_store() {
+        let (router, storage) = memory_storage_router();
+        let router = router.with_retained_limits(1, 0);
+        let mut expired = RetainedMessage::new(retained_publish("slot/expired", b"old"));
+        expired.expires_at = Some(SystemTime::UNIX_EPOCH);
+        storage
+            .store_retained_message("slot/expired", expired.clone())
+            .await
+            .unwrap();
+        let removals = {
+            let mut store = router.retained_messages.write().await;
+            store.insert("slot/expired".to_owned(), expired, false);
+            router.remove_expired_retained(&mut store, &retained_publish("slot/new", b"v"), true)
+        };
+        assert_eq!(removals.len(), 1);
+        let newer = retained_publish("slot/expired", b"newer");
+        let newer_ticket = issue_stored(&router, &newer);
+
+        router.persist_retained(&newer, Some(newer_ticket)).await;
+        for removal in removals {
+            removal.write(&storage).await;
+        }
+
+        assert_eq!(
+            stored_retained_payload(&storage, "slot/expired").await,
+            Some(b"newer".to_vec())
+        );
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_scan_repairs_an_expiry_hint_left_by_an_overwritten_message() {
+        let router = MessageRouter::new().with_retained_limits(2, 0);
+        {
+            let mut store = router.retained_messages.write().await;
+            let mut expired = RetainedMessage::new(retained_publish("hint/a", b"old"));
+            expired.expires_at = Some(SystemTime::UNIX_EPOCH);
+            store.insert("hint/a".to_owned(), expired, false);
+            store.insert(
+                "hint/a".to_owned(),
+                RetainedMessage::new(retained_publish("hint/a", b"new")),
+                false,
+            );
+            let mut later = RetainedMessage::new(retained_publish("hint/c", b"later"));
+            later.expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+            store.insert("hint/c".to_owned(), later, false);
+            assert!(store.may_hold_expired());
+        }
+
+        assert!(router.retained_store_full("hint/b").await);
+        assert!(!router.retained_messages.read().await.may_hold_expired());
+        assert!(router.retained_store_full("hint/b").await);
+        assert_eq!(router.retained_count().await, 2);
+    }
+
+    #[tokio::test]
+    async fn test_reclaiming_publish_does_not_wait_for_expired_removals() {
+        const EXPIRED: usize = 500;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(DynamicStorage::File(
+            crate::broker::storage::FileBackend::new(dir.path())
+                .await
+                .unwrap(),
+        ));
+        let router =
+            MessageRouter::with_storage(Arc::clone(&storage)).with_retained_limits(EXPIRED, 0);
+        {
+            let mut store = router.retained_messages.write().await;
+            for i in 0..EXPIRED {
+                let topic = format!("expired/{i}");
+                let mut expired = RetainedMessage::new(retained_publish(&topic, b"old"));
+                storage
+                    .store_retained_message(&topic, expired.clone())
+                    .await
+                    .unwrap();
+                expired.expires_at = Some(SystemTime::UNIX_EPOCH);
+                store.insert(topic, expired, false);
+            }
+        }
+        let retained_dir = dir.path().join("retained");
+        let stored_files = || std::fs::read_dir(&retained_dir).unwrap().count();
+        assert_eq!(stored_files(), EXPIRED);
+
+        let mut subscriber = TestLanes::new(10);
+        register(&router, "sub", &subscriber).await;
+        router
+            .subscribe(SubscriptionRequest::new("sub", "fresh/#", QoS::AtMostOnce))
+            .await
+            .unwrap();
+
+        let gate = RetainedWriteTicket::issue(
+            &router.retained_writes,
+            "expired/0",
+            RetainedChange::Removed,
+        );
+        let held = gate.order.written_through.lock().await;
+
+        let publish_outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            router.route_message(&retained_publish("fresh/topic", b"v"), None),
+        )
+        .await;
+        assert!(
+            publish_outcome.is_ok(),
+            "publish waited for the expired removals"
+        );
+        let delivered = subscriber.try_recv().unwrap();
+        assert_eq!(delivered.publish.topic_name, "fresh/topic");
+        assert_eq!(router.retained_count().await, 1);
+        assert!(stored_files() > 1);
+
+        drop(held);
+        drop(gate);
+        router.settle_retained_removals().await;
+        assert_eq!(stored_files(), 1);
+        assert_eq!(
+            stored_retained_payload(&storage, "fresh/topic").await,
+            Some(b"v".to_vec())
         );
         assert!(router.retained_writes.lock().topics.is_empty());
     }

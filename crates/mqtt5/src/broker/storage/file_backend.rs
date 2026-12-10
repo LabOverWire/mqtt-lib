@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, info, warn};
 
 /// How long an inflight or queued row may sit unwritten so that its remove can cancel it.
@@ -80,6 +80,7 @@ impl Drop for DirectoryLock {
 pub struct FileBackend {
     directory_lock: Option<Arc<DirectoryLock>>,
     retained_dir: PathBuf,
+    retained_expiry: RwLock<()>,
     queues_dir: PathBuf,
     inflight_dir: PathBuf,
     sessions: SessionLog,
@@ -164,6 +165,7 @@ impl FileBackend {
         let backend = Self {
             directory_lock,
             retained_dir,
+            retained_expiry: RwLock::new(()),
             queues_dir,
             inflight_dir,
             sessions,
@@ -777,6 +779,76 @@ impl FileBackend {
         );
     }
 
+    fn retained_path(&self, topic: &str) -> PathBuf {
+        self.retained_dir
+            .join(format!("{}.json", Self::topic_to_filename(topic)))
+    }
+
+    async fn read_retained(&self, path: PathBuf) -> Result<Option<RetainedMessage>> {
+        Ok(self
+            .read_file::<RetainedMessage>(path)
+            .await?
+            .map(|mut message| {
+                message.recompute_expiry();
+                message
+            }))
+    }
+
+    async fn read_retained_where(
+        &self,
+        wanted: impl Fn(&str) -> bool + Send,
+    ) -> Result<Vec<(String, RetainedMessage)>> {
+        let files = self.list_files(&self.retained_dir, "json").await?;
+        let mut messages = Vec::new();
+
+        for file_path in files {
+            if let Some(filename) = file_path.file_stem().and_then(|s| s.to_str()) {
+                let topic = Self::filename_to_topic(filename);
+
+                if wanted(&topic) {
+                    match self.read_retained(file_path.clone()).await {
+                        Ok(Some(message)) if !message.is_expired() => {
+                            messages.push((topic, message));
+                        }
+                        Ok(_) => {}
+                        Err(e) => warn!(
+                            file = %file_path.display(),
+                            "Skipping unreadable retained message: {e}"
+                        ),
+                    }
+                }
+            }
+        }
+
+        Ok(messages)
+    }
+
+    async fn delete_retained_file(path: &Path) -> Result<()> {
+        match fs::remove_file(path).await {
+            Ok(()) => {
+                debug!("Removed retained message file {}", path.display());
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(MqttError::Io(format!(
+                "Failed to remove retained message file: {e}"
+            ))),
+        }
+    }
+
+    async fn remove_retained_if_expired(&self, path: &Path) -> Result<bool> {
+        let exclusive = self.retained_expiry.write().await;
+        let expired = self
+            .read_retained(path.to_path_buf())
+            .await?
+            .is_some_and(|message| message.is_expired());
+        if expired {
+            Self::delete_retained_file(path).await?;
+        }
+        drop(exclusive);
+        Ok(expired)
+    }
+
     async fn list_files(&self, dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
         let mut files = Vec::new();
 
@@ -846,68 +918,43 @@ impl FileBackend {
 
 impl StorageBackend for FileBackend {
     async fn store_retained_message(&self, topic: &str, message: RetainedMessage) -> Result<()> {
-        let filename = format!("{}.json", Self::topic_to_filename(topic));
-        let path = self.retained_dir.join(filename);
-
-        debug!("Storing retained message for topic: {}", topic);
-        self.write_file_atomic(path, &message).await?;
-
-        Ok(())
+        let shared = self.retained_expiry.read().await;
+        debug!("Storing retained message for topic: {topic}");
+        let written = self
+            .write_file_atomic(self.retained_path(topic), &message)
+            .await;
+        drop(shared);
+        written
     }
 
     async fn get_retained_message(&self, topic: &str) -> Result<Option<RetainedMessage>> {
-        let filename = format!("{}.json", Self::topic_to_filename(topic));
-        let path = self.retained_dir.join(filename);
-
-        let message: Option<RetainedMessage> = self.read_file(path).await?;
-
-        // Check if message has expired
-        if let Some(ref msg) = message {
-            if msg.is_expired() {
-                self.remove_retained_message(topic).await?;
-                return Ok(None);
+        let path = self.retained_path(topic);
+        match self.read_retained(path.clone()).await? {
+            Some(message) if message.is_expired() => {
+                self.remove_retained_if_expired(&path).await?;
+                Ok(None)
             }
+            message => Ok(message),
         }
-
-        Ok(message)
     }
 
     async fn remove_retained_message(&self, topic: &str) -> Result<()> {
-        let filename = format!("{}.json", Self::topic_to_filename(topic));
-        let path = self.retained_dir.join(filename);
-
-        if path.exists() {
-            fs::remove_file(&path).await.map_err(|e| {
-                MqttError::Io(format!("Failed to remove retained message file: {e}"))
-            })?;
-            debug!("Removed retained message for topic: {}", topic);
-        }
-
-        Ok(())
+        let shared = self.retained_expiry.read().await;
+        let removed = Self::delete_retained_file(&self.retained_path(topic)).await;
+        drop(shared);
+        removed
     }
 
     async fn get_retained_messages(
         &self,
         topic_filter: &str,
     ) -> Result<Vec<(String, RetainedMessage)>> {
-        let files = self.list_files(&self.retained_dir, "json").await?;
-        let mut messages = Vec::new();
+        self.read_retained_where(|topic| topic_matches_filter(topic, topic_filter))
+            .await
+    }
 
-        for file_path in files {
-            if let Some(filename) = file_path.file_stem().and_then(|s| s.to_str()) {
-                let topic = Self::filename_to_topic(filename);
-
-                if topic_matches_filter(&topic, topic_filter) {
-                    if let Some(message) = self.read_file::<RetainedMessage>(file_path).await? {
-                        if !message.is_expired() {
-                            messages.push((topic, message));
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(messages)
+    async fn get_all_retained_messages(&self) -> Result<Vec<(String, RetainedMessage)>> {
+        self.read_retained_where(|_| true).await
     }
 
     async fn store_session(&self, session: ClientSession) -> Result<()> {
@@ -1074,23 +1121,32 @@ impl StorageBackend for FileBackend {
     async fn cleanup_expired(&self) -> Result<()> {
         let mut removed_count = 0;
 
-        // Clean expired retained messages
         let retained_files = self.list_files(&self.retained_dir, "json").await?;
         for file_path in retained_files {
-            if let Some(message) = self.read_file::<RetainedMessage>(file_path.clone()).await? {
-                if message.is_expired() {
-                    if let Err(e) = fs::remove_file(&file_path).await {
-                        warn!("Failed to remove expired retained message: {e}");
-                    } else {
-                        removed_count += 1;
-                    }
+            let expired = match self.read_retained(file_path.clone()).await {
+                Ok(message) => message.is_some_and(|message| message.is_expired()),
+                Err(e) => {
+                    warn!(
+                        file = %file_path.display(),
+                        "Failed to read retained message during expiry cleanup: {e}"
+                    );
+                    continue;
                 }
+            };
+            if !expired {
+                continue;
+            }
+            match self.remove_retained_if_expired(&file_path).await {
+                Ok(true) => removed_count += 1,
+                Ok(false) => {}
+                Err(e) => warn!(
+                    file = %file_path.display(),
+                    "Failed to remove expired retained message: {e}"
+                ),
             }
         }
 
         for queue in self.queues.handles() {
-            // Scanned entries carry their expiry in memory (recorded during scan_queues), so
-            // purge_expired covers them too; no per-tick re-read of every queued file.
             removed_count += queue.purge_expired();
         }
         self.queues.evict_idle();

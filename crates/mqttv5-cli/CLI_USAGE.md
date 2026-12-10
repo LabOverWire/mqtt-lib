@@ -128,8 +128,8 @@ mqttv5 broker generate-config [--output FILE] [--format json|toml]
 | `--quic-host <ADDR>` | QUIC bind address(es), requires TLS cert/key | None |
 | `--quic-delivery-strategy <S>` | QUIC server delivery strategy: `control-only`, `per-topic`, `per-publish` | `per-topic` |
 | `--quic-early-data` | Enable QUIC 0-RTT early data | `false` |
-| `--quic-max-streams <N>` | Maximum concurrent QUIC streams a client may open, per direction | `100` |
-| `--quic-stream-window <BYTES>` | Per-stream QUIC receive window | `262144` |
+| `--quic-max-streams <N>` | Maximum concurrent QUIC streams a client may open, per direction. Also sizes the connection receive window after CONNECT: 2 x stream window x (N + 1), at least 1 MiB (1 MiB before CONNECT) | `100` |
+| `--quic-stream-window <BYTES>` | Per-stream QUIC receive window. Also sizes the connection receive window after CONNECT, see `--quic-max-streams` (50.5 MiB with both defaults) | `262144` |
 | `--quic-disable-offload` | Disable UDP segmentation offload (one datagram per send) | `false` |
 | `--storage-dir <DIR>` | Storage directory for persistence | `./mqtt_storage` |
 | `--storage-backend <TYPE>` | Storage backend: `memory` or `file` | `file` |
@@ -1300,8 +1300,8 @@ The backend URL scheme must match the transport the client should use for the ba
 | `use_tls` | `boolean` | Use TLS when `protocol` is `"tcp"` (deprecated: set `protocol` to `"tls"`) | `false` |
 | `tls_server_name` | `string\|null` | Override TLS server name for verification | `null` |
 | `ca_file` | `string\|null` | CA certificate file for TLS verification | `null` |
-| `client_cert_file` | `string\|null` | Client certificate for mTLS | `null` |
-| `client_key_file` | `string\|null` | Client private key for mTLS | `null` |
+| `client_cert_file` | `string\|null` | Client certificate for mTLS. Requires `client_key_file`: a bridge that sets only one of the two is refused at startup | `null` |
+| `client_key_file` | `string\|null` | Client private key for mTLS. Requires `client_cert_file` | `null` |
 | `insecure` | `boolean\|null` | Disable TLS certificate verification | `false` |
 | `quic_stream_strategy` | `string\|null` | QUIC stream strategy: `"control_only"`, `"data_per_publish"` or `"data_per_topic"` | `null` (`"control_only"`) |
 | `quic_flow_headers` | `boolean\|null` | Send MQoQ flow headers over QUIC | `null` (`false`) |
