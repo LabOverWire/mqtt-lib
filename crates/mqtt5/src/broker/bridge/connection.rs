@@ -652,6 +652,7 @@ pub struct BridgeConnection {
     failing_back: AtomicBool,
     /// Failbacks in a row that ended on a backup again, each doubling the wait before the next
     failed_failbacks: AtomicU32,
+    configuration_error_in_round: AtomicBool,
     /// Message counters for stats
     messages_sent: Arc<AtomicU64>,
     messages_received: Arc<AtomicU64>,
@@ -706,6 +707,7 @@ impl BridgeConnection {
             failback: Arc::new(Notify::new()),
             failing_back: AtomicBool::new(false),
             failed_failbacks: AtomicU32::new(0),
+            configuration_error_in_round: AtomicBool::new(false),
             messages_sent: Arc::new(AtomicU64::new(0)),
             messages_received: Arc::new(AtomicU64::new(0)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
@@ -799,13 +801,16 @@ impl BridgeConnection {
             })?;
         }
 
-        if let Some(ref cert_file) = self.config.client_cert_file {
+        if let Some(message) = self.config.unpaired_client_auth_error() {
+            return Err(BridgeError::ConfigurationError(message));
+        }
+
+        if let (Some(cert_file), Some(key_file)) =
+            (&self.config.client_cert_file, &self.config.client_key_file)
+        {
             tls_config.load_client_cert_pem(cert_file).map_err(|e| {
                 BridgeError::ConfigurationError(format!("Failed to load client cert: {e}"))
             })?;
-        }
-
-        if let Some(ref key_file) = self.config.client_key_file {
             tls_config.load_client_key_pem(key_file).map_err(|e| {
                 BridgeError::ConfigurationError(format!("Failed to load client key: {e}"))
             })?;
@@ -1048,7 +1053,8 @@ impl BridgeConnection {
         }
 
         if let Err(e) = self.configure_quic_tls().await {
-            self.update_error_stats(e.to_string()).await;
+            warn!("Bridge '{}' QUIC TLS setup failed: {e}", self.config.name);
+            self.update_configuration_error_stats(e.to_string()).await;
             return Err(e);
         }
 
@@ -1139,6 +1145,8 @@ impl BridgeConnection {
         options: &ConnectOptions,
     ) -> Result<(ConnectedBroker, Vec<BridgeProtocol>)> {
         let max_retries = self.config.connection_retries.max(1);
+        self.configuration_error_in_round
+            .store(false, Ordering::Relaxed);
 
         for attempt in 1..=max_retries {
             if let Ok(broker) = self
@@ -1841,7 +1849,15 @@ impl BridgeConnection {
         stats.connected = false;
         self.link.send_replace(false);
         stats.connected_since = None;
-        stats.last_error = Some(error);
+        if !self.configuration_error_in_round.load(Ordering::Relaxed) {
+            stats.last_error = Some(error);
+        }
+    }
+
+    async fn update_configuration_error_stats(&self, error: String) {
+        self.update_error_stats(error).await;
+        self.configuration_error_in_round
+            .store(true, Ordering::Relaxed);
     }
 
     /// Gets current statistics
@@ -2061,8 +2077,41 @@ impl BridgeConnection {
 
 #[cfg(test)]
 mod tests {
-    use super::{filters_overlap, subscriptions_without_identifiers, IngressFilter};
+    use super::{
+        filters_overlap, subscriptions_without_identifiers, BridgeConnection, IngressFilter,
+    };
+    use crate::broker::bridge::{BridgeConfig, BridgeDirection, BridgeError, BridgeProtocol};
+    use crate::broker::router::MessageRouter;
     use crate::QoS;
+    use std::sync::Arc;
+
+    #[test]
+    fn tls_config_refuses_a_lone_client_certificate_or_key_that_bypassed_validation() {
+        let mut config = BridgeConfig::new("unpaired", "127.0.0.1:8883").add_topic(
+            "t/#",
+            BridgeDirection::Both,
+            QoS::AtMostOnce,
+        );
+        config.protocol = BridgeProtocol::Tls;
+        let mut connection = BridgeConnection::new(config, Arc::new(MessageRouter::new())).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8883));
+        for (cert, key) in [
+            (Some("../../test_certs/client.pem"), None),
+            (None, Some("../../test_certs/client.key")),
+        ] {
+            connection.config.client_cert_file = cert.map(str::to_string);
+            connection.config.client_key_file = key.map(str::to_string);
+            match connection.build_tls_config("127.0.0.1:8883", addr) {
+                Err(BridgeError::ConfigurationError(message)) => {
+                    assert!(message.contains("'unpaired'"), "{message}");
+                }
+                other => {
+                    let succeeded = other.is_ok();
+                    panic!("an unpaired certificate or key was not refused, ok={succeeded}");
+                }
+            }
+        }
+    }
 
     fn filter(remote_filter: &str, qos: QoS) -> IngressFilter {
         IngressFilter {

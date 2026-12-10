@@ -794,6 +794,35 @@ impl FileBackend {
             }))
     }
 
+    async fn read_retained_where(
+        &self,
+        wanted: impl Fn(&str) -> bool + Send,
+    ) -> Result<Vec<(String, RetainedMessage)>> {
+        let files = self.list_files(&self.retained_dir, "json").await?;
+        let mut messages = Vec::new();
+
+        for file_path in files {
+            if let Some(filename) = file_path.file_stem().and_then(|s| s.to_str()) {
+                let topic = Self::filename_to_topic(filename);
+
+                if wanted(&topic) {
+                    match self.read_retained(file_path.clone()).await {
+                        Ok(Some(message)) if !message.is_expired() => {
+                            messages.push((topic, message));
+                        }
+                        Ok(_) => {}
+                        Err(e) => warn!(
+                            file = %file_path.display(),
+                            "Skipping unreadable retained message: {e}"
+                        ),
+                    }
+                }
+            }
+        }
+
+        Ok(messages)
+    }
+
     async fn delete_retained_file(path: &Path) -> Result<()> {
         match fs::remove_file(path).await {
             Ok(()) => {
@@ -920,29 +949,12 @@ impl StorageBackend for FileBackend {
         &self,
         topic_filter: &str,
     ) -> Result<Vec<(String, RetainedMessage)>> {
-        let files = self.list_files(&self.retained_dir, "json").await?;
-        let mut messages = Vec::new();
+        self.read_retained_where(|topic| topic_matches_filter(topic, topic_filter))
+            .await
+    }
 
-        for file_path in files {
-            if let Some(filename) = file_path.file_stem().and_then(|s| s.to_str()) {
-                let topic = Self::filename_to_topic(filename);
-
-                if topic_matches_filter(&topic, topic_filter) {
-                    match self.read_retained(file_path.clone()).await {
-                        Ok(Some(message)) if !message.is_expired() => {
-                            messages.push((topic, message));
-                        }
-                        Ok(_) => {}
-                        Err(e) => warn!(
-                            file = %file_path.display(),
-                            "Skipping unreadable retained message: {e}"
-                        ),
-                    }
-                }
-            }
-        }
-
-        Ok(messages)
+    async fn get_all_retained_messages(&self) -> Result<Vec<(String, RetainedMessage)>> {
+        self.read_retained_where(|_| true).await
     }
 
     async fn store_session(&self, session: ClientSession) -> Result<()> {
