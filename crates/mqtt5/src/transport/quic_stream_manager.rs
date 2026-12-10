@@ -240,6 +240,10 @@ impl QuicStreamManager {
         self.strategy
     }
 
+    pub(crate) fn drained(&self) -> Arc<Notify> {
+        Arc::clone(&self.drained)
+    }
+
     #[must_use]
     pub fn flow_headers_enabled(&self) -> bool {
         self.enable_flow_headers
@@ -599,10 +603,14 @@ impl PreparedStream {
                         trace!(flow_id = ?flow_id, "Committed packet to topic-specific stream");
                     }
                     TopicRoute::Control(last) => {
-                        *last.lock() = Some(ControlCommit {
-                            writer: Arc::downgrade(&writer),
-                            end,
-                        });
+                        let mut last = last.lock();
+                        if last.as_ref().is_none_or(|commit| commit.end < end) {
+                            *last = Some(ControlCommit {
+                                writer: Arc::downgrade(&writer),
+                                end,
+                            });
+                        }
+                        drop(last);
                         trace!("Committed topic packet to the control stream");
                     }
                 }

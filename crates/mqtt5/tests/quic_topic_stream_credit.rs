@@ -16,12 +16,23 @@ const PUBLISH_TIMEOUT: Duration = Duration::from_secs(15);
 const COLD_PUBLISH_BOUND: usize = 1_000_000;
 
 async fn start_quic_broker(max_streams: Option<u32>) -> (BrokerShutdownHandle, SocketAddr) {
+    start_quic_broker_with_window(max_streams, None).await
+}
+
+async fn start_quic_broker_with_window(
+    max_streams: Option<u32>,
+    stream_receive_window: Option<u32>,
+) -> (BrokerShutdownHandle, SocketAddr) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cert_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_certs");
     let quic = QuicConfig::new(cert_dir.join("server.pem"), cert_dir.join("server.key"))
         .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().expect("bind address"));
     let quic = match max_streams {
         Some(max) => quic.with_max_concurrent_streams(max),
+        None => quic,
+    };
+    let quic = match stream_receive_window {
+        Some(window) => quic.with_stream_receive_window(window),
         None => quic,
     };
     let config = BrokerConfig::default()
@@ -106,9 +117,17 @@ async fn qos2_publishes_to_more_distinct_topics_than_the_stream_cache_all_comple
 }
 
 #[tokio::test]
-async fn publishes_to_more_distinct_topics_than_a_small_broker_stream_limit_all_complete() {
+async fn qos1_publishes_to_more_distinct_topics_than_a_small_broker_stream_limit_all_complete() {
     assert_eq!(
         stall_on_distinct_topics(QoS::AtLeastOnce, Some(10), 40).await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn qos2_publishes_to_more_distinct_topics_than_a_small_broker_stream_limit_all_complete() {
+    assert_eq!(
+        stall_on_distinct_topics(QoS::ExactlyOnce, Some(10), 40).await,
         None
     );
 }
@@ -132,7 +151,7 @@ async fn concurrent_qos1_publishes_to_more_distinct_topics_than_the_stream_cache
 }
 
 #[tokio::test]
-async fn an_evicted_topic_opens_a_new_stream_and_keeps_its_order() {
+async fn a_revisited_topic_completes_in_order_after_its_route_was_evicted() {
     let (shutdown, addr) = start_quic_broker(None).await;
     let url = format!("quic://{addr}");
 
@@ -415,7 +434,7 @@ async fn received_from_sender(url: &str, topic: &str, received: &AtomicUsize) ->
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_flow_subscription_sent_after_the_broker_stream_limit_is_exhausted_receives_messages() {
+async fn a_flow_subscription_on_the_control_stream_receives_until_it_is_unsubscribed() {
     let (shutdown, addr) = start_quic_broker(Some(10)).await;
     let url = format!("quic://{addr}");
     let client = flow_client(&url, "late-flowsub").await;
@@ -441,34 +460,89 @@ async fn a_flow_subscription_sent_after_the_broker_stream_limit_is_exhausted_rec
     let sent = received_from_sender(&url, "late/sub", &received).await;
     assert_eq!(received.load(Ordering::Relaxed), sent);
 
-    client.disconnect().await.expect("client disconnect");
-    shutdown.shutdown();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn flow_subscriptions_beyond_the_broker_stream_limit_do_not_stall_later_publishes() {
-    let (shutdown, addr) = start_quic_broker(Some(120)).await;
-    let url = format!("quic://{addr}");
-    let client = flow_client(&url, "many-flowsubs").await;
-
-    for index in 0..130 {
-        let filter = format!("filter/{index}");
-        tokio::time::timeout(PUBLISH_TIMEOUT, client.subscribe(filter.as_str(), |_| {}))
-            .await
-            .unwrap_or_else(|_| panic!("subscribe {index} stalled"))
-            .unwrap_or_else(|e| panic!("subscribe {index} failed: {e}"));
-        tokio::time::timeout(PUBLISH_TIMEOUT, client.unsubscribe(filter.as_str()))
-            .await
-            .unwrap_or_else(|_| panic!("unsubscribe {index} stalled"))
-            .unwrap_or_else(|e| panic!("unsubscribe {index} failed: {e}"));
-    }
-
-    let topics: Vec<String> = (0..30).map(|index| format!("fresh/{index}")).collect();
+    tokio::time::timeout(PUBLISH_TIMEOUT, client.unsubscribe("late/sub"))
+        .await
+        .expect("unsubscribe completes")
+        .expect("unsubscribe succeeds");
+    received_from_sender(&url, "late/sub", &received).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        first_stalled_publish(&client, &topics, QoS::AtLeastOnce).await,
-        None
+        received.load(Ordering::Relaxed),
+        sent,
+        "messages arrived after the unsubscribe"
     );
 
     client.disconnect().await.expect("client disconnect");
     shutdown.shutdown();
+}
+
+async fn fresh_topics_wait_after_control_routes_flush(payload_size: usize) -> usize {
+    let (shutdown, addr) = start_quic_broker_with_window(Some(1), Some(8192)).await;
+    let client = per_topic_client(&format!("quic://{addr}"), "drain").await;
+    let cached: Vec<String> = (0..100).map(|index| format!("cached/{index}")).collect();
+    assert_eq!(
+        first_stalled_publish(&client, &cached, QoS::AtMostOnce).await,
+        None
+    );
+
+    let busy: Vec<_> = (1..100)
+        .map(|index| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .publish_qos(
+                        format!("cached/{index}"),
+                        vec![7u8; payload_size],
+                        QoS::AtMostOnce,
+                    )
+                    .await
+                    .is_ok()
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_micros(200)).await;
+    let fresh: Vec<_> = (0..5)
+        .map(|index| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .publish_qos(
+                        format!("fresh/{index}"),
+                        vec![7u8; payload_size],
+                        QoS::AtMostOnce,
+                    )
+                    .await
+                    .is_ok()
+            })
+        })
+        .collect();
+    for task in busy {
+        assert!(
+            tokio::time::timeout(PUBLISH_TIMEOUT, task)
+                .await
+                .expect("a publish to a cached topic completes")
+                .expect("cached publisher task"),
+            "a publish to a cached topic failed"
+        );
+    }
+    for _ in 0..80 {
+        if fresh.iter().all(tokio::task::JoinHandle::is_finished) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let waiting = fresh.iter().filter(|task| !task.is_finished()).count();
+    shutdown.shutdown();
+    waiting
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_topics_proceed_once_the_control_stream_flushes_a_cache_full_of_control_routes() {
+    for round in 0..4 {
+        let waiting = fresh_topics_wait_after_control_routes_flush(8000).await;
+        assert_eq!(
+            waiting, 0,
+            "round {round}: {waiting} publishes to new topics still waited 2 s after every cached publish completed"
+        );
+    }
 }

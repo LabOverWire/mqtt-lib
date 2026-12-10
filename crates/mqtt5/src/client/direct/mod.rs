@@ -1265,16 +1265,14 @@ impl DirectClientInner {
                 self.cached_quic_client_config = split.client_config;
                 let effective_flow_headers =
                     split.flow_headers_enabled && split.negotiated_mqtt_next;
-                self.quic_stream_manager = Some(Arc::new(
-                    QuicStreamManager::new(Arc::clone(&conn_arc), split.strategy)
-                        .with_flow_headers(effective_flow_headers)
-                        .with_flow_expire_interval(split.flow_expire_interval)
-                        .with_flow_flags(split.flow_flags),
-                ));
-                (
-                    UnifiedReader::quic(split.recv, protocol_version),
-                    UnifiedWriter::quic_control(split.send, conn_arc),
-                )
+                let manager = QuicStreamManager::new(Arc::clone(&conn_arc), split.strategy)
+                    .with_flow_headers(effective_flow_headers)
+                    .with_flow_expire_interval(split.flow_expire_interval)
+                    .with_flow_flags(split.flow_flags);
+                let control = UnifiedWriter::quic_control(split.send, conn_arc)
+                    .with_drained(manager.drained());
+                self.quic_stream_manager = Some(Arc::new(manager));
+                (UnifiedReader::quic(split.recv, protocol_version), control)
             }
         };
         Ok(split)

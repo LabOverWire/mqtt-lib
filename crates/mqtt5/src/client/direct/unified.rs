@@ -268,6 +268,13 @@ impl UnifiedWriter {
     }
 
     #[cfg(feature = "transport-quic")]
+    #[must_use]
+    pub fn with_drained(mut self, drained: Arc<tokio::sync::Notify>) -> Self {
+        self.drained = Some(drained);
+        self
+    }
+
+    #[cfg(feature = "transport-quic")]
     pub fn quic_unopened(
         connection: Arc<Connection>,
         drained: Arc<tokio::sync::Notify>,
@@ -525,13 +532,16 @@ impl UnifiedWriter {
     }
 
     fn advance_flushed(&self, flushed: u64) {
-        self.progress.send_if_modified(|progress| {
+        let advanced = self.progress.send_if_modified(|progress| {
             let advanced = progress.flushed < flushed;
             if advanced {
                 progress.flushed = flushed;
             }
             advanced
         });
+        if advanced {
+            self.notify_drained();
+        }
     }
 
     fn take_pending(&self, transport: &mut Transport, pending: &mut Pending) {
