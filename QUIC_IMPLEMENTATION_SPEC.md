@@ -22,7 +22,7 @@ QUIC multistream support allows different stream allocation strategies, each off
 |----------|-------------|----------|
 | `ControlOnly` | Single bidirectional stream for all packets | Simple deployments, maximum compatibility |
 | `DataPerPublish` | New unidirectional stream per QoS 1/2 publish | High-throughput publishing |
-| `DataPerTopic` | Dedicated cached stream per topic (LRU, max 100) | Topic isolation |
+| `DataPerTopic` | Cached stream per topic (LRU, max 100 entries); a topic falls back to the control stream when the broker's stream limit is reached | Topic isolation |
 
 > **Note:** `DataPerSubscription` is deprecated and architecturally identical to `DataPerTopic`. Use `DataPerTopic` instead.
 
@@ -271,7 +271,7 @@ graph TD
     subgraph "QuicStreamManager (client-side, unidirectional streams)"
         C1["ControlOnly<br/>all packets on control bidirectional stream"]
         C2["DataPerPublish<br/>open_uni() per publish, finish() after send"]
-        C3["DataPerTopic<br/>cached unidirectional streams per topic (LRU, max 100)"]
+        C3["DataPerTopic<br/>cached route per topic (LRU, max 100 entries):<br/>own unidirectional stream, or the control stream at the peer stream limit"]
     end
 
     subgraph "ServerStreamManager (broker-side)"
@@ -341,7 +341,7 @@ Disconnect sequence:
 
 Manages client-side data streams using `Arc<Connection>`:
 - **DataPerPublish**: opens unidirectional stream, writes optional flow header + packet, calls `finish()`, then `yield_now()` to allow I/O driver to transmit
-- **DataPerTopic**: uses `get_or_create_topic_stream()` with LRU eviction (300s idle timeout, max 100 cached streams)
+- **DataPerTopic**: caches one stream per topic with LRU eviction (300s idle timeout, max 100 cached entries); when the broker's stream limit blocks a new stream, the topic is sent on the control stream (see Stream Lifecycle)
 - **Flow headers**: when enabled, writes `DataFlowHeader` (type 0x12) at beginning of each new data stream
 - **Topic aliases**: with DataPerPublish, DataPerTopic or datagrams enabled, the client sends every PUBLISH with its full topic name and no Topic Alias, and routes it by that topic. The broker keeps one alias table per connection (MQTT-3.3.2-7) and QUIC orders data only within a stream, so an alias set on one stream or datagram could be used on another before it arrived
 
@@ -389,7 +389,8 @@ Flow headers use RFC 9000 encoding (2-bit length prefix), distinct from MQTT's v
 ### Stream Lifecycle
 
 - **DataPerPublish (client):** open_uni → write flow header → write packet → finish() → yield_now()
-- **DataPerTopic (client/broker):** Cached with 300s idle timeout and LRU eviction at 100 streams. Streams are finished on eviction.
+- **DataPerTopic (client/broker):** Cached with 300s idle timeout and LRU eviction at 100 entries. On the client an entry is either the topic's own stream or the control stream (see Peer stream limit). Streams are finished on eviction.
+- **Peer stream limit (client):** a new topic stream is opened only if the broker's concurrent stream limit allows it right away. Otherwise the packet goes on the control stream, and the cache keeps a control-stream entry for that topic, so the topic's later packets follow it on the control stream. The entry counts toward the 100-entry cache and leaves it by the same rules as a stream entry (LRU eviction at the cap, 300s idle timeout), but only once its last packet has been flushed to the control stream; the next packet for that topic then opens a stream if credit allows. A topic that already has its own stream keeps it. A topic keeps its order while it stays in the cache. When a busy topic is evicted, its next packets take a new route (a new stream, the control stream, or back), and the broker reads each route in its own task, so they can overtake packets still being read on the old route (#475). SUBSCRIBE and UNSUBSCRIBE on a topic flow are routed the same way, so a SUBSCRIBE that cannot get a stream is sent on the control stream as an ordinary subscription. No stream is finished to win stream credit. The standalone `QuicStreamManager::send_on_topic_stream` and `send_packet_on_stream`, which have no control stream, still wait for stream credit.
 - **Control stream:** Persists for connection lifetime. Only closed on disconnect.
 
 ### Disconnect Draining

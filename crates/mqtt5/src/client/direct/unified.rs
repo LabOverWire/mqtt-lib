@@ -268,12 +268,37 @@ impl UnifiedWriter {
     }
 
     #[cfg(feature = "transport-quic")]
+    #[must_use]
+    pub fn with_drained(mut self, drained: Arc<tokio::sync::Notify>) -> Self {
+        self.drained = Some(drained);
+        self
+    }
+
+    #[cfg(feature = "transport-quic")]
     pub fn quic_unopened(
         connection: Arc<Connection>,
         drained: Arc<tokio::sync::Notify>,
         header: Option<BytesMut>,
     ) -> Self {
-        let mut writer = Self::new(WriterStream::QuicUnopened(connection));
+        Self::quic_data(WriterStream::QuicUnopened(connection), drained, header)
+    }
+
+    #[cfg(feature = "transport-quic")]
+    pub fn quic_opened(
+        stream: SendStream,
+        drained: Arc<tokio::sync::Notify>,
+        header: Option<BytesMut>,
+    ) -> Self {
+        Self::quic_data(WriterStream::Quic(stream), drained, header)
+    }
+
+    #[cfg(feature = "transport-quic")]
+    fn quic_data(
+        stream: WriterStream,
+        drained: Arc<tokio::sync::Notify>,
+        header: Option<BytesMut>,
+    ) -> Self {
+        let mut writer = Self::new(stream);
         writer.drained = Some(drained);
         if let Some(header) = header {
             writer.transport.get_mut().prefix = header;
@@ -507,13 +532,16 @@ impl UnifiedWriter {
     }
 
     fn advance_flushed(&self, flushed: u64) {
-        self.progress.send_if_modified(|progress| {
+        let advanced = self.progress.send_if_modified(|progress| {
             let advanced = progress.flushed < flushed;
             if advanced {
                 progress.flushed = flushed;
             }
             advanced
         });
+        if advanced {
+            self.notify_drained();
+        }
     }
 
     fn take_pending(&self, transport: &mut Transport, pending: &mut Pending) {
@@ -591,7 +619,7 @@ impl UnifiedWriter {
         }
     }
 
-    fn is_flushed(&self, end: u64) -> bool {
+    pub fn is_flushed(&self, end: u64) -> bool {
         self.progress.borrow().flushed >= end
     }
 
@@ -973,7 +1001,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
-        let (_read_half, write_half) = client.unwrap().into_split();
+        let write_half = client.unwrap().into_split().1;
         (
             Arc::new(UnifiedWriter::tcp(write_half)),
             accepted.unwrap().0,
@@ -1349,7 +1377,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tls_flush_waiter_is_not_told_ok_after_the_flusher_is_cancelled_mid_tls_flush() {
         use tokio::io::AsyncReadExt;
-        let (writer, _read_half, mut server) = tls_writer_pair().await;
+        let (writer, read_half, mut server) = tls_writer_pair().await;
         loop {
             let end = writer.commit(&kib_publish()).unwrap();
             if tokio::time::timeout(Duration::from_millis(100), writer.flush_through(end))
@@ -1393,5 +1421,6 @@ mod tests {
             received >= waiter_end,
             "the flush returned Ok, yet the server received only {received} of the {waiter_end} bytes it covers and no more arrived (cancelled flusher had taken the waiter's bytes: {taken_by_flusher})"
         );
+        drop(read_half);
     }
 }

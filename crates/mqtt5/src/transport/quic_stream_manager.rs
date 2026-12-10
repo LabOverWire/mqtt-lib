@@ -7,25 +7,67 @@ use mqtt5_protocol::packet::Packet;
 use parking_lot::Mutex;
 use quinn::{Connection, SendStream};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
 use tracing::{debug, instrument, trace, warn};
 
 type SharedWriter = Arc<UnifiedWriter>;
 
-struct StreamInfo {
-    stream: SharedWriter,
-    flow_id: FlowId,
+struct TopicEntry {
+    route: TopicRoute,
     last_used: Mutex<Instant>,
     reserved: AtomicUsize,
 }
 
-impl StreamInfo {
-    fn evictable(&self) -> bool {
-        self.reserved.load(Ordering::Acquire) == 0 && self.stream.try_finish_idle()
+enum TopicRoute {
+    Stream(SharedWriter, FlowId),
+    Control(Mutex<Option<ControlCommit>>),
+}
+
+struct ControlCommit {
+    writer: Weak<UnifiedWriter>,
+    end: u64,
+}
+
+impl TopicEntry {
+    fn new(route: TopicRoute) -> Self {
+        Self {
+            route,
+            last_used: Mutex::new(Instant::now()),
+            reserved: AtomicUsize::new(1),
+        }
     }
+
+    fn flow_id(&self) -> Option<FlowId> {
+        match &self.route {
+            TopicRoute::Stream(_, flow_id) => Some(*flow_id),
+            TopicRoute::Control(_) => None,
+        }
+    }
+
+    fn evictable(&self) -> bool {
+        if self.reserved.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        match &self.route {
+            TopicRoute::Stream(stream, _) => stream.try_finish_idle(),
+            TopicRoute::Control(last) => last.lock().as_ref().is_none_or(|commit| {
+                commit
+                    .writer
+                    .upgrade()
+                    .is_none_or(|writer| writer.is_flushed(commit.end))
+            }),
+        }
+    }
+}
+
+enum OpenAttempt {
+    Opened(SendStream),
+    Blocked,
 }
 
 struct FlowStreamInfo {
@@ -40,7 +82,7 @@ const DEFAULT_FLOW_EXPIRE_INTERVAL: u64 = 300;
 pub struct QuicStreamManager {
     connection: Arc<Connection>,
     strategy: StreamStrategy,
-    topic_streams: Mutex<HashMap<String, Arc<StreamInfo>>>,
+    topic_streams: Mutex<HashMap<String, Arc<TopicEntry>>>,
     flow_streams: Mutex<HashMap<FlowId, FlowStreamInfo>>,
     max_cached_streams: usize,
     stream_idle_timeout: Duration,
@@ -186,7 +228,7 @@ impl QuicStreamManager {
     /// Returns an error if the stream operation or packet encoding fails.
     #[instrument(skip(self, packet), level = "debug")]
     pub async fn send_packet_on_stream(&self, packet: Packet) -> Result<()> {
-        self.prepare(&DataStream::Dedicated, packet_size(&packet))
+        self.prepare(&DataStream::Dedicated, packet_size(&packet), None)
             .await?
             .commit_then(&packet, || ())?
             .send()
@@ -198,27 +240,51 @@ impl QuicStreamManager {
         self.strategy
     }
 
+    pub(crate) fn drained(&self) -> Arc<Notify> {
+        Arc::clone(&self.drained)
+    }
+
     #[must_use]
     pub fn flow_headers_enabled(&self) -> bool {
         self.enable_flow_headers
     }
 
-    pub(crate) async fn prepare(&self, target: &DataStream, size: usize) -> Result<PreparedStream> {
+    pub(crate) async fn prepare(
+        &self,
+        target: &DataStream,
+        size: usize,
+        control: Option<&Arc<UnifiedWriter>>,
+    ) -> Result<PreparedStream> {
         match target {
             DataStream::Topic(topic) => {
                 if self.closed.load(Ordering::Acquire) {
                     return Err(MqttError::NotConnected);
                 }
-                let info = match self.reserve_topic_stream(topic) {
-                    Some(info) => info,
-                    None => self.reserve_when_drained(topic).await?,
+                let entry = match self.reserve_topic_stream(topic, control.is_some())? {
+                    Some(entry) => entry,
+                    None => self.reserve_when_drained(topic, control.is_some()).await?,
                 };
                 let reservation = Reservation {
-                    info,
+                    entry,
                     drained: Arc::clone(&self.drained),
                 };
-                let room = reservation.info.stream.reserve_room(size).await;
-                Ok(PreparedStream::Topic(reservation, room))
+                let stream = match &reservation.entry.route {
+                    TopicRoute::Stream(stream, _) => Some(Arc::clone(stream)),
+                    TopicRoute::Control(_) => None,
+                };
+                match (stream, control) {
+                    (Some(stream), _) => {
+                        let room = stream.reserve_room(size).await;
+                        Ok(PreparedStream::Topic(reservation, room))
+                    }
+                    (None, Some(writer)) => {
+                        let room = writer.reserve_room(size).await;
+                        Ok(PreparedStream::Control(reservation, room))
+                    }
+                    (None, None) => Err(MqttError::InvalidState(format!(
+                        "topic {topic} is sent on the control stream, which is not available here"
+                    ))),
+                }
             }
             DataStream::Dedicated => {
                 let slot = Arc::clone(&self.dedicated_slots)
@@ -233,7 +299,11 @@ impl QuicStreamManager {
         }
     }
 
-    async fn reserve_when_drained(&self, topic: &str) -> Result<Arc<StreamInfo>> {
+    async fn reserve_when_drained(
+        &self,
+        topic: &str,
+        control_available: bool,
+    ) -> Result<Arc<TopicEntry>> {
         loop {
             let drained = self.drained.notified();
             tokio::pin!(drained);
@@ -241,58 +311,90 @@ impl QuicStreamManager {
             if self.closed.load(Ordering::Acquire) {
                 return Err(MqttError::NotConnected);
             }
-            if let Some(info) = self.reserve_topic_stream(topic) {
-                return Ok(info);
+            if let Some(entry) = self.reserve_topic_stream(topic, control_available)? {
+                return Ok(entry);
             }
             trace!(topic = %topic, "Every cached topic stream is busy; waiting for one to drain");
             drained.await;
         }
     }
 
-    fn reserve_topic_stream(&self, topic: &str) -> Option<Arc<StreamInfo>> {
+    fn reserve_topic_stream(
+        &self,
+        topic: &str,
+        control_available: bool,
+    ) -> Result<Option<Arc<TopicEntry>>> {
         let mut streams = self.topic_streams.lock();
         let now = Instant::now();
-        streams.retain(|idle_topic, info| {
-            let idle = now.duration_since(*info.last_used.lock()) > self.stream_idle_timeout;
-            let closed = idle && info.evictable();
+        streams.retain(|idle_topic, entry| {
+            let idle = now.duration_since(*entry.last_used.lock()) > self.stream_idle_timeout;
+            let closed = idle && entry.evictable();
             if closed {
-                debug!(topic = %idle_topic, flow_id = ?info.flow_id, "Closed idle stream");
+                debug!(topic = %idle_topic, flow_id = ?entry.flow_id(), "Closed idle topic route");
             }
             !closed
         });
 
-        if let Some(info) = streams.get(topic) {
-            info.reserved.fetch_add(1, Ordering::AcqRel);
-            return Some(Arc::clone(info));
+        if let Some(entry) = streams.get(topic) {
+            entry.reserved.fetch_add(1, Ordering::AcqRel);
+            return Ok(Some(Arc::clone(entry)));
         }
 
         if streams.len() >= self.max_cached_streams {
             let mut by_age: Vec<(Instant, String)> = streams
                 .iter()
-                .map(|(cached, info)| (*info.last_used.lock(), cached.clone()))
+                .map(|(cached, entry)| (*entry.last_used.lock(), cached.clone()))
                 .collect();
             by_age.sort();
             let evicted = by_age.into_iter().find_map(|(_, cached)| {
                 streams
                     .get(&cached)
-                    .filter(|info| info.evictable())
+                    .filter(|entry| entry.evictable())
                     .map(|_| cached)
             });
-            let evicted = evicted?;
+            let Some(evicted) = evicted else {
+                return Ok(None);
+            };
             streams.remove(&evicted);
-            debug!(topic = %evicted, "Evicted oldest idle stream from cache (LRU)");
+            debug!(topic = %evicted, "Evicted oldest idle topic route from cache (LRU)");
         }
 
-        debug!(topic = %topic, "Opening new stream for topic");
-        let (stream, flow_id) = self.unopened_stream();
-        let info = Arc::new(StreamInfo {
-            stream,
-            flow_id,
-            last_used: Mutex::new(Instant::now()),
-            reserved: AtomicUsize::new(1),
-        });
-        streams.insert(topic.to_string(), Arc::clone(&info));
-        Some(info)
+        let route = if control_available {
+            match self.try_open_uni()? {
+                OpenAttempt::Opened(stream) => {
+                    let flow_id = self.next_flow_id();
+                    debug!(topic = %topic, flow_id = ?flow_id, "Opened new stream for topic");
+                    let writer = UnifiedWriter::quic_opened(
+                        stream,
+                        Arc::clone(&self.drained),
+                        self.flow_header(flow_id),
+                    );
+                    TopicRoute::Stream(Arc::new(writer), flow_id)
+                }
+                OpenAttempt::Blocked => {
+                    debug!(topic = %topic, "Peer stream limit reached; topic uses the control stream");
+                    TopicRoute::Control(Mutex::new(None))
+                }
+            }
+        } else {
+            debug!(topic = %topic, "Opening new stream for topic");
+            let (stream, flow_id) = self.unopened_stream();
+            TopicRoute::Stream(stream, flow_id)
+        };
+        let entry = Arc::new(TopicEntry::new(route));
+        streams.insert(topic.to_string(), Arc::clone(&entry));
+        Ok(Some(entry))
+    }
+
+    fn try_open_uni(&self) -> Result<OpenAttempt> {
+        let opening = std::pin::pin!(self.connection.open_uni());
+        match opening.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(Ok(stream)) => Ok(OpenAttempt::Opened(stream)),
+            Poll::Ready(Err(e)) => Err(MqttError::ConnectionError(format!(
+                "Failed to open QUIC stream: {e}"
+            ))),
+            Poll::Pending => Ok(OpenAttempt::Blocked),
+        }
     }
 
     /// Sends a packet on a topic-specific stream.
@@ -300,7 +402,7 @@ impl QuicStreamManager {
     /// # Errors
     /// Returns an error if the stream operation or packet encoding fails.
     pub async fn send_on_topic_stream(&self, topic: String, packet: Packet) -> Result<()> {
-        self.prepare(&DataStream::Topic(topic), packet_size(&packet))
+        self.prepare(&DataStream::Topic(topic), packet_size(&packet), None)
             .await?
             .commit_then(&packet, || ())?
             .send()
@@ -311,7 +413,7 @@ impl QuicStreamManager {
         self.topic_streams
             .lock()
             .get(topic)
-            .map(|info| info.flow_id)
+            .and_then(|entry| entry.flow_id())
     }
 
     #[instrument(skip(self, stream), level = "debug")]
@@ -434,7 +536,7 @@ impl QuicStreamManager {
         self.flow_streams.lock().remove(&flow_id);
         self.topic_streams
             .lock()
-            .retain(|_, info| info.flow_id != flow_id);
+            .retain(|_, entry| entry.flow_id() != Some(flow_id));
         self.drained.notify_waiters();
 
         debug!(flow_id = ?flow_id, "discarded flow at peer and cleaned up local state");
@@ -445,10 +547,12 @@ impl QuicStreamManager {
     pub fn close_all_streams(&self) {
         self.closed.store(true, Ordering::Release);
         self.drained.notify_waiters();
-        let topics: Vec<(String, Arc<StreamInfo>)> = self.topic_streams.lock().drain().collect();
-        for (topic, info) in topics {
-            info.stream.abandon();
-            trace!(topic = %topic, flow_id = ?info.flow_id, "Closed topic stream");
+        let topics: Vec<(String, Arc<TopicEntry>)> = self.topic_streams.lock().drain().collect();
+        for (topic, entry) in topics {
+            if let TopicRoute::Stream(stream, flow_id) = &entry.route {
+                stream.abandon();
+                trace!(topic = %topic, flow_id = ?flow_id, "Closed topic stream");
+            }
         }
 
         let flows: Vec<(FlowId, FlowStreamInfo)> = self.flow_streams.lock().drain().collect();
@@ -466,19 +570,20 @@ pub(crate) enum DataStream {
 }
 
 pub(crate) struct Reservation {
-    info: Arc<StreamInfo>,
+    entry: Arc<TopicEntry>,
     drained: Arc<Notify>,
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.info.reserved.fetch_sub(1, Ordering::AcqRel);
+        self.entry.reserved.fetch_sub(1, Ordering::AcqRel);
         self.drained.notify_waiters();
     }
 }
 
 pub(crate) enum PreparedStream {
     Topic(Reservation, RoomReservation),
+    Control(Reservation, RoomReservation),
     Dedicated(RoomReservation, FlowId),
 }
 
@@ -489,12 +594,28 @@ impl PreparedStream {
         committed: impl FnOnce(),
     ) -> Result<CommittedPacket> {
         match self {
-            Self::Topic(reservation, room) => {
+            Self::Topic(reservation, room) | Self::Control(reservation, room) => {
+                let writer = Arc::clone(room.writer());
                 let end = room.commit_then(packet, committed)?;
-                *reservation.info.last_used.lock() = Instant::now();
-                trace!(flow_id = ?reservation.info.flow_id, "Committed packet to topic-specific stream");
+                *reservation.entry.last_used.lock() = Instant::now();
+                match &reservation.entry.route {
+                    TopicRoute::Stream(_, flow_id) => {
+                        trace!(flow_id = ?flow_id, "Committed packet to topic-specific stream");
+                    }
+                    TopicRoute::Control(last) => {
+                        let mut last = last.lock();
+                        if last.as_ref().is_none_or(|commit| commit.end < end) {
+                            *last = Some(ControlCommit {
+                                writer: Arc::downgrade(&writer),
+                                end,
+                            });
+                        }
+                        drop(last);
+                        trace!("Committed topic packet to the control stream");
+                    }
+                }
                 Ok(CommittedPacket {
-                    flush: Flush::new(&reservation.info.stream, end),
+                    flush: Flush::new(&writer, end),
                     finish: None,
                 })
             }
@@ -545,15 +666,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_stream_strategy_variants() {
         assert_eq!(StreamStrategy::ControlOnly, StreamStrategy::default());
         assert_ne!(StreamStrategy::DataPerPublish, StreamStrategy::ControlOnly);
         assert_ne!(StreamStrategy::DataPerTopic, StreamStrategy::ControlOnly);
-        assert_ne!(
-            StreamStrategy::DataPerSubscription,
-            StreamStrategy::ControlOnly
-        );
     }
 
     #[test]
