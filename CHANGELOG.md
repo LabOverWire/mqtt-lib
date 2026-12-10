@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Reading an expired retained message through `MemoryBackend::get_retained_message` or `Storage::get_retained` no longer deletes a newer message stored for the same topic** (#452). The broker's own retained store was not affected.
 - **Reloading a bridge with an invalid configuration returns the error and keeps the running bridge** (#449). Before, `reload_bridge` removed the running bridge first. Bridge configuration errors no longer show their prefix twice.
 - **`BridgeStats::last_error` keeps a QUIC configuration error instead of the error of a later fallback protocol** (#420). A QUIC TLS setup failure is also logged with `warn!`.
+- **About 42 or more concurrent large QUIC publishes no longer stall the connection** (#337). Streams waiting for the broker's per-connection read budget filled the fixed 1 MiB connection receive window, so the streams holding the budget could not finish. Once CONNECT is accepted, the broker now raises the connection receive window to 2 x `stream_receive_window` x (`max_concurrent_streams` + 1), 50.5 MiB with the defaults, sized from the limits its QUIC listener was built with. Before CONNECT the window stays at 1 MiB.
 
 ## [mqtt5 0.55.0] - 2026-12-01
 
