@@ -111,9 +111,13 @@ impl ClientHandler {
         let client_id = client_id.to_string();
         let generation = self.generation;
         let skip_bridges = self.skip_bridge_forwarding;
+        let mut shutting_down = self.router.will_settle_signal();
         tokio::spawn(async move {
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(u64::from(delay))) => {}
+                true = async { shutting_down.wait_for(|now| *now).await.is_ok() } => {
+                    debug!(client_id, "Publishing delayed will early: the broker is shutting down");
+                }
                 _ = cancelled => {
                     debug!(client_id, "Delayed will cancelled by a new connection");
                     return;

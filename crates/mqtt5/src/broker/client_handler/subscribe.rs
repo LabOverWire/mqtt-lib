@@ -30,7 +30,6 @@ use super::ClientHandler;
 struct AcceptedFilter<'a> {
     filter: &'a crate::packet::subscribe::TopicFilter,
     stored: StoredSubscription,
-    is_new: bool,
 }
 
 impl ClientHandler {
@@ -75,17 +74,6 @@ impl ClientHandler {
             }
         }
         drop(slot);
-
-        let subscription_id = subscribe.properties.get_subscription_identifier();
-        for accepted in routed {
-            self.deliver_retained_for_filter(
-                &accepted.filter.filter,
-                &accepted.filter.options,
-                subscription_id,
-                accepted.is_new,
-            )
-            .await?;
-        }
 
         let reason_codes: Vec<crate::packet::suback::SubAckReasonCode> =
             reason_codes.into_iter().flatten().collect();
@@ -154,24 +142,21 @@ impl ClientHandler {
             };
             let outcome = self
                 .router
-                .subscribe_as(
+                .subscribe_offering_retained(
                     Some(self.generation),
                     MessageRouter::stored_subscription_request(client_id, &filter.filter, &stored),
+                    |retained| {
+                        self.offer_retained_snapshot(retained, stored.qos, subscription_id);
+                    },
                 )
                 .await?;
-            let is_new = match outcome {
-                Subscribed::New => true,
-                Subscribed::Updated => false,
-                Subscribed::Fenced => return Ok(None),
-            };
+            if outcome == Subscribed::Fenced {
+                return Ok(None);
+            }
             *reason_code = Some(crate::packet::suback::SubAckReasonCode::from_qos(
                 stored.qos,
             ));
-            routed.push(AcceptedFilter {
-                filter,
-                stored,
-                is_new,
-            });
+            routed.push(AcceptedFilter { filter, stored });
         }
         Ok(Some(routed))
     }
@@ -326,49 +311,36 @@ impl ClientHandler {
         Ok(())
     }
 
-    async fn deliver_retained_for_filter(
+    fn offer_retained_snapshot(
         &self,
-        topic_filter: &str,
-        options: &crate::packet::subscribe::SubscriptionOptions,
+        retained: Vec<crate::packet::publish::PublishPacket>,
+        granted_qos: QoS,
         subscription_id: Option<u32>,
-        is_new: bool,
-    ) -> Result<()> {
-        let should_send = match options.retain_handling {
-            crate::packet::subscribe::RetainHandling::SendAtSubscribe => true,
-            crate::packet::subscribe::RetainHandling::SendAtSubscribeIfNew => is_new,
-            crate::packet::subscribe::RetainHandling::DoNotSend => false,
-        };
-
-        if should_send {
-            let retained = self.router.get_retained_messages(topic_filter).await;
+    ) {
+        debug!(
+            count = retained.len(),
+            "Retained messages found for subscription"
+        );
+        for mut msg in retained {
             debug!(
-                topic = %topic_filter,
-                count = retained.len(),
-                "Retained messages found for subscription"
+                topic = %msg.topic_name,
+                qos = ?msg.qos,
+                payload_len = msg.payload.len(),
+                retain = msg.retain,
+                "Queuing retained message for delivery"
             );
-            for mut msg in retained {
-                debug!(
-                    topic = %msg.topic_name,
-                    qos = ?msg.qos,
-                    payload_len = msg.payload.len(),
-                    retain = msg.retain,
-                    "Queuing retained message for delivery"
-                );
-                msg.retain = true;
-                msg.qos = crate::broker::router::MessageRouter::effective_qos(msg.qos, options.qos);
-                if let Some(id) = subscription_id {
-                    msg.properties.set_subscription_identifier(id);
-                }
-                let routable = RoutableMessage {
-                    publish: msg,
-                    target_flow: None,
-                    subscription_instance: None,
-                    received_at_ms: crate::broker::storage::unix_millis_now(),
-                };
-                self.offer_retained(routable);
+            msg.retain = true;
+            msg.qos = MessageRouter::effective_qos(msg.qos, granted_qos);
+            if let Some(id) = subscription_id {
+                msg.properties.set_subscription_identifier(id);
             }
+            self.offer_retained(RoutableMessage {
+                publish: msg,
+                target_flow: None,
+                subscription_instance: None,
+                received_at_ms: crate::broker::storage::unix_millis_now(),
+            });
         }
-        Ok(())
     }
 
     /// Hands a retained message to this client's own delivery lanes without ever awaiting

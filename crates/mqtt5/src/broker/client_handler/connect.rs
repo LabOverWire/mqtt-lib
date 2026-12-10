@@ -38,10 +38,6 @@ impl ClientHandler {
         match protocol_version {
             4 | 5 => {
                 self.protocol_version = protocol_version;
-                #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
-                if let Some(tx) = &self.quic_protocol_version_tx {
-                    tx.send_replace(Some(protocol_version));
-                }
                 debug!(
                     protocol_version,
                     addr = %self.client_addr,
@@ -131,6 +127,7 @@ impl ClientHandler {
             connect,
             assigned_client_id,
         } = accepted;
+        self.refuse_connect_at_shutdown()?;
         self.validate_will_capabilities(&connect).await?;
 
         self.client_id = Some(connect.client_id.clone());
@@ -156,6 +153,8 @@ impl ClientHandler {
         #[cfg(not(feature = "opentelemetry"))]
         let session_present = self.handle_session(&connect).await?;
 
+        self.refuse_connect_at_shutdown()?;
+
         let mut connack = self.new_connack(session_present, ReasonCode::Success);
         if self.protocol_version == 5 {
             self.build_connack_properties(&mut connack, assigned_client_id.as_ref());
@@ -176,6 +175,10 @@ impl ClientHandler {
         trace!("CONNACK properties: {:?}", connack.properties);
         self.write_to_client(Packet::ConnAck(connack)).await?;
         debug!("CONNACK sent successfully");
+        #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
+        if let Some(tx) = &self.quic_protocol_version_tx {
+            tx.send_replace(Some(self.protocol_version));
+        }
 
         Ok(())
     }
@@ -290,7 +293,12 @@ impl ClientHandler {
 
                 let result = self
                     .auth_provider
-                    .authenticate_enhanced(method, auth_data_prop, &connect.client_id)
+                    .authenticate_enhanced_from(
+                        method,
+                        auth_data_prop,
+                        &connect.client_id,
+                        self.client_addr,
+                    )
                     .await?;
 
                 match result.status {

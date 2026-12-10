@@ -214,6 +214,7 @@ pub fn generate_scram_credential_line_with_iterations(
 }
 
 struct ScramServerState {
+    client_id: String,
     username: String,
     client_first_bare: String,
     server_first: String,
@@ -312,9 +313,7 @@ impl<S: ScramCredentialStore + 'static> AuthProvider for ScramSha256AuthProvider
 
             let msg = String::from_utf8_lossy(data);
 
-            let has_state = self.state.read().await.contains_key(&cid);
-
-            if has_state {
+            if msg.starts_with("c=") {
                 Ok(self.handle_client_final(&cid, &method, &msg).await)
             } else {
                 Ok(self.handle_client_first(&cid, &method, &msg).await)
@@ -330,9 +329,13 @@ impl<S: ScramCredentialStore + 'static> AuthProvider for ScramSha256AuthProvider
         _user_id: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<EnhancedAuthResult>> + Send + 'a>> {
         Box::pin(async move {
-            if self.state.write().await.remove(client_id).is_some() {
+            let mut states = self.state.write().await;
+            let before = states.len();
+            states.retain(|_, state| state.client_id != client_id);
+            if states.len() != before {
                 debug!(client_id = %client_id, "SCRAM re-authentication restarted");
             }
+            drop(states);
             self.authenticate_enhanced(auth_method, auth_data, client_id)
                 .await
         })
@@ -404,10 +407,11 @@ impl<S: ScramCredentialStore> ScramSha256AuthProvider<S> {
         );
 
         let state = ScramServerState {
+            client_id: client_id.to_string(),
             username: username.clone(),
             client_first_bare: client_first_bare.to_string(),
             server_first: server_first.clone(),
-            server_nonce: combined_nonce,
+            server_nonce: combined_nonce.clone(),
             credentials,
             created_at: Instant::now(),
         };
@@ -425,18 +429,7 @@ impl<S: ScramCredentialStore> ScramSha256AuthProvider<S> {
                     "Too many concurrent authentications".to_string(),
                 );
             }
-            if states.contains_key(client_id) {
-                warn!(
-                    client_id = %client_id,
-                    "SCRAM authentication rejected: concurrent authentication in progress"
-                );
-                return EnhancedAuthResult::fail_with_reason(
-                    method.to_string(),
-                    ReasonCode::NotAuthorized,
-                    "Authentication already in progress for this client".to_string(),
-                );
-            }
-            states.insert(client_id.to_string(), state);
+            states.insert(combined_nonce, state);
         }
 
         debug!(username = %username, "SCRAM client-first processed, sending server-first");
@@ -449,15 +442,30 @@ impl<S: ScramCredentialStore> ScramSha256AuthProvider<S> {
         method: &str,
         message: &str,
     ) -> EnhancedAuthResult {
-        let Some(state) = self.state.write().await.remove(client_id) else {
+        let attrs = parse_scram_attributes(message);
+
+        let Some(nonce) = attrs.get("r") else {
+            return EnhancedAuthResult::fail_with_reason(
+                method.to_string(),
+                ReasonCode::NotAuthorized,
+                "Missing nonce in client-final".to_string(),
+            );
+        };
+
+        let state = {
+            let mut states = self.state.write().await;
+            match states.get(nonce) {
+                Some(state) if state.client_id == client_id => states.remove(nonce),
+                _ => None,
+            }
+        };
+        let Some(state) = state else {
             return EnhancedAuthResult::fail_with_reason(
                 method.to_string(),
                 ReasonCode::NotAuthorized,
                 "SCRAM state not found".to_string(),
             );
         };
-
-        let attrs = parse_scram_attributes(message);
 
         let Some(channel_binding) = attrs.get("c") else {
             return EnhancedAuthResult::fail_with_reason(
@@ -474,14 +482,6 @@ impl<S: ScramCredentialStore> ScramSha256AuthProvider<S> {
                 "Invalid channel binding".to_string(),
             );
         }
-
-        let Some(nonce) = attrs.get("r") else {
-            return EnhancedAuthResult::fail_with_reason(
-                method.to_string(),
-                ReasonCode::NotAuthorized,
-                "Missing nonce in client-final".to_string(),
-            );
-        };
 
         if nonce != &state.server_nonce {
             return EnhancedAuthResult::fail_with_reason(

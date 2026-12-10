@@ -26,7 +26,7 @@ use crate::time::Duration;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use super::events::BrokerEventHandler;
@@ -41,6 +41,10 @@ fn default_max_outbound_inflight() -> u16 {
 
 fn default_drain_batch() -> usize {
     64
+}
+
+fn default_max_connect_packet_size() -> usize {
+    65_536
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,10 +81,13 @@ impl LoadBalancerConfig {
 pub struct BrokerConfig {
     pub bind_addresses: Vec<SocketAddr>,
     pub max_clients: usize,
+    pub max_pending_connections: Option<usize>,
     #[cfg_attr(not(target_arch = "wasm32"), serde(with = "humantime_serde"))]
     #[serde(skip_serializing_if = "is_unlimited_session_expiry")]
     pub session_expiry_interval: Duration,
     pub max_packet_size: usize,
+    #[serde(default = "default_max_connect_packet_size")]
+    pub max_connect_packet_size: usize,
     pub topic_alias_maximum: u16,
     pub retain_available: bool,
     pub maximum_qos: u8,
@@ -143,8 +150,10 @@ impl std::fmt::Debug for BrokerConfig {
         let mut d = f.debug_struct("BrokerConfig");
         d.field("bind_addresses", &self.bind_addresses)
             .field("max_clients", &self.max_clients)
+            .field("max_pending_connections", &self.max_pending_connections)
             .field("session_expiry_interval", &self.session_expiry_interval)
             .field("max_packet_size", &self.max_packet_size)
+            .field("max_connect_packet_size", &self.max_connect_packet_size)
             .field("topic_alias_maximum", &self.topic_alias_maximum)
             .field("retain_available", &self.retain_available)
             .field("maximum_qos", &self.maximum_qos)
@@ -210,12 +219,14 @@ impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
             bind_addresses: vec![
-                "0.0.0.0:1883".parse().unwrap(),
-                "[::]:1883".parse().unwrap(),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 1883)),
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 1883)),
             ],
             max_clients: 10000,
+            max_pending_connections: None,
             session_expiry_interval: Duration::from_secs(u64::from(u32::MAX)),
             max_packet_size: 268_435_456,
+            max_connect_packet_size: default_max_connect_packet_size(),
             topic_alias_maximum: 65535,
             retain_available: true,
             maximum_qos: 2,
@@ -287,6 +298,18 @@ impl BrokerConfig {
     }
 
     #[must_use]
+    pub fn with_max_pending_connections(mut self, max: usize) -> Self {
+        self.max_pending_connections = Some(max);
+        self
+    }
+
+    #[must_use]
+    pub fn pending_connection_limit(&self) -> usize {
+        self.max_pending_connections
+            .unwrap_or_else(|| (self.max_clients / 4).max(1))
+    }
+
+    #[must_use]
     pub fn with_session_expiry(mut self, interval: Duration) -> Self {
         self.session_expiry_interval = interval;
         self
@@ -296,6 +319,17 @@ impl BrokerConfig {
     pub fn with_max_packet_size(mut self, size: usize) -> Self {
         self.max_packet_size = size;
         self
+    }
+
+    #[must_use]
+    pub fn with_max_connect_packet_size(mut self, size: usize) -> Self {
+        self.max_connect_packet_size = size;
+        self
+    }
+
+    #[must_use]
+    pub fn connect_packet_limit(&self) -> usize {
+        self.max_connect_packet_size.min(self.max_packet_size)
     }
 
     #[must_use]
@@ -449,6 +483,16 @@ impl BrokerConfig {
         self
     }
 
+    #[must_use]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_code_only_fields_from(mut self, current: &Self) -> Self {
+        self.event_handler.clone_from(&current.event_handler);
+        #[cfg(feature = "opentelemetry")]
+        self.opentelemetry_config
+            .clone_from(&current.opentelemetry_config);
+        self
+    }
+
     /// Validates the configuration
     ///
     /// # Errors
@@ -461,9 +505,21 @@ impl BrokerConfig {
             ));
         }
 
+        if self.max_pending_connections == Some(0) {
+            return Err(crate::error::MqttError::Configuration(
+                "max_pending_connections must be greater than 0".to_string(),
+            ));
+        }
+
         if self.max_packet_size < 1024 {
             return Err(crate::error::MqttError::Configuration(
                 "max_packet_size must be at least 1024 bytes".to_string(),
+            ));
+        }
+
+        if self.max_connect_packet_size == 0 {
+            return Err(crate::error::MqttError::Configuration(
+                "max_connect_packet_size must be greater than 0".to_string(),
             ));
         }
 
@@ -477,6 +533,32 @@ impl BrokerConfig {
             return Err(crate::error::MqttError::Configuration(
                 "sys_topics_interval must be greater than zero".to_string(),
             ));
+        }
+
+        for ws in [&self.websocket_config, &self.websocket_tls_config]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(health_path) = &ws.health_path {
+                if !health_path.starts_with('/') {
+                    return Err(crate::error::MqttError::Configuration(format!(
+                        "WebSocket health_path '{health_path}' must start with '/'"
+                    )));
+                }
+                if health_path
+                    .chars()
+                    .any(|c| c == '?' || c == '#' || c.is_whitespace() || c.is_control())
+                {
+                    return Err(crate::error::MqttError::Configuration(format!(
+                        "WebSocket health_path '{health_path}' must be a plain path without a query, fragment or whitespace"
+                    )));
+                }
+                if *health_path == ws.path {
+                    return Err(crate::error::MqttError::Configuration(format!(
+                        "WebSocket health_path '{health_path}' must differ from the WebSocket path"
+                    )));
+                }
+            }
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -571,6 +653,35 @@ mod tests {
     }
 
     #[test]
+    fn pending_connection_limit_defaults_to_a_quarter_of_max_clients() {
+        assert_eq!(BrokerConfig::default().pending_connection_limit(), 2500);
+        assert_eq!(
+            BrokerConfig::default()
+                .with_max_clients(3)
+                .pending_connection_limit(),
+            1
+        );
+        assert_eq!(
+            BrokerConfig::default()
+                .with_max_clients(3)
+                .with_max_pending_connections(7)
+                .pending_connection_limit(),
+            7
+        );
+        let parsed: BrokerConfig =
+            serde_json::from_str(r#"{"max_pending_connections": 9}"#).unwrap();
+        assert_eq!(parsed.pending_connection_limit(), 9);
+    }
+
+    #[test]
+    fn zero_max_pending_connections_is_rejected() {
+        assert!(BrokerConfig::default()
+            .with_max_pending_connections(0)
+            .validate()
+            .is_err());
+    }
+
+    #[test]
     fn test_sys_topics_defaults() {
         let config = BrokerConfig::default();
         assert!(config.sys_topics_enabled);
@@ -607,6 +718,10 @@ mod tests {
 
         config.max_packet_size = 1024;
         config.maximum_qos = 3;
+        assert!(config.validate().is_err());
+
+        config.maximum_qos = 2;
+        config.max_connect_packet_size = 0;
         assert!(config.validate().is_err());
     }
 
@@ -681,6 +796,57 @@ mod tests {
         assert_eq!(ws.bind_addresses[0].to_string(), "0.0.0.0:8443");
         assert_eq!(ws.path, "/ws");
         assert!(ws.use_tls);
+        assert_eq!(ws.health_path, None);
+    }
+
+    #[test]
+    fn websocket_health_path_defaults_to_none_when_absent_from_the_config_file() {
+        let config: BrokerConfig = serde_json::from_str(
+            r#"{"websocket_config": {"bind_addresses": ["127.0.0.1:8080"], "path": "/mqtt"}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.websocket_config.unwrap().health_path, None);
+    }
+
+    #[test]
+    fn websocket_health_path_is_read_from_the_config_file() {
+        let config: BrokerConfig =
+            serde_json::from_str(r#"{"websocket_tls_config": {"health_path": "/health"}}"#)
+                .unwrap();
+        assert_eq!(
+            config.websocket_tls_config.unwrap().health_path.as_deref(),
+            Some("/health")
+        );
+    }
+
+    #[test]
+    fn websocket_health_path_must_start_with_a_slash() {
+        let config = BrokerConfig::default()
+            .with_websocket(WebSocketConfig::new().with_health_path("health"));
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn websocket_health_path_must_differ_from_the_websocket_path() {
+        let config = BrokerConfig::default()
+            .with_websocket_tls(WebSocketConfig::new().with_health_path("/mqtt"));
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn websocket_health_path_must_be_a_plain_path() {
+        for health_path in ["/health?x", "/health#x", "/he alth"] {
+            let config = BrokerConfig::default()
+                .with_websocket(WebSocketConfig::new().with_health_path(health_path));
+            assert!(config.validate().is_err(), "{health_path} was accepted");
+        }
+    }
+
+    #[test]
+    fn websocket_health_path_is_accepted_when_valid() {
+        let config = BrokerConfig::default()
+            .with_websocket(WebSocketConfig::new().with_health_path("/health"));
+        assert!(config.validate().is_ok());
     }
 
     #[test]

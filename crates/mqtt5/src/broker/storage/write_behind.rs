@@ -165,6 +165,10 @@ impl WriteBehind {
         batch
     }
 
+    pub(crate) fn pending_writes(&self) -> usize {
+        self.pending.lock().len()
+    }
+
     pub(crate) async fn filled(&self) {
         self.full.notified().await;
     }

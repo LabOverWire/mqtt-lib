@@ -203,9 +203,36 @@ struct Unsettled {
     publishes: Mutex<BTreeMap<u64, (Outbound, PublishHandle)>>,
     queue: Arc<OutboundQueue>,
     bridge_name: String,
+    in_flight: watch::Sender<usize>,
 }
 
 impl Unsettled {
+    fn add_in_flight(&self) {
+        self.in_flight.send_modify(|count| *count += 1);
+    }
+
+    fn remove_in_flight(&self, settled: usize) {
+        self.in_flight
+            .send_modify(|count| *count = count.saturating_sub(settled));
+    }
+
+    async fn all_settled(&self) {
+        let mut in_flight = self.in_flight.subscribe();
+        if in_flight.wait_for(|count| *count == 0).await.is_err() {
+            debug!(bridge = %self.bridge_name, "in-flight count closed before it settled");
+        }
+    }
+
+    fn exactly_once_pending(&self) -> bool {
+        self.publishes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|(outbound, handle)| {
+                outbound.options.qos == QoS::ExactlyOnce && handle.try_outcome().is_none()
+            })
+    }
+
     /// Puts the `QoS` 2 publishes the remote lost with its session back ahead of the queued
     /// messages, in the order they were sent, up to the first `QoS` 2 publish still pending.
     /// Returns whether one is still pending.
@@ -228,11 +255,12 @@ impl Unsettled {
                 _ => {}
             }
         }
-        let requeued = lost
+        let requeued: Vec<Outbound> = lost
             .into_iter()
             .filter_map(|sequence| publishes.remove(&sequence).map(|(outbound, _)| outbound))
             .collect();
         drop(publishes);
+        self.remove_in_flight(requeued.len());
         for dropped in self.queue.push_lost(requeued) {
             warn!(bridge = %self.bridge_name, topic = %dropped.topic, "outbound queue full, dropped the oldest message");
         }
@@ -241,6 +269,8 @@ impl Unsettled {
 }
 
 const EGRESS_RETRY_DELAY: Duration = Duration::from_millis(50);
+const FAILBACK_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+const FAILBACK_CONNECTION_CHECK: Duration = Duration::from_millis(100);
 const EGRESS_UNSETTLED_CAPACITY: usize = u16::MAX as usize;
 
 enum Begun {
@@ -265,21 +295,25 @@ impl Egress {
             let Some((outbound, segment)) = egress.queue.pop_front().await else {
                 return;
             };
+            egress.unsettled.add_in_flight();
             match egress.begin(&outbound, &link).await {
                 Begun::Handle(handle) if outbound.options.qos == QoS::AtMostOnce => {
                     egress.settle(outbound, handle).await;
+                    egress.unsettled.remove_in_flight(1);
                 }
                 Begun::Handle(handle) => {
                     if unsettled.send((outbound, handle)).await.is_err() {
+                        egress.unsettled.remove_in_flight(1);
                         return;
                     }
                 }
                 Begun::LinkDown => {
+                    egress.unsettled.remove_in_flight(1);
                     if let Some(dropped) = egress.queue.push_front(outbound, segment) {
                         warn!(bridge = %egress.bridge_name, topic = %dropped.topic, "outbound queue full, dropped the oldest message");
                     }
                 }
-                Begun::Abandoned => {}
+                Begun::Abandoned => egress.unsettled.remove_in_flight(1),
             }
         }
     }
@@ -355,6 +389,7 @@ impl Egress {
                             .unwrap_or_else(PoisonError::into_inner)
                             .remove(&sequence);
                         if let Some((outbound, _)) = settled {
+                            self.unsettled.remove_in_flight(1);
                             self.record(&outbound, outcome);
                         }
                     }
@@ -555,6 +590,13 @@ fn subscriptions_without_identifiers(filters: &[IngressFilter]) -> Vec<(String, 
         .collect()
 }
 
+fn configuration_detail(error: MqttError) -> String {
+    match error {
+        MqttError::Configuration(detail) => detail,
+        other => other.to_string(),
+    }
+}
+
 /// Connect options for the remote-facing client: a persistent deferred-ack session whose
 /// receive maximum equals the ingress lane, so the remote never sends more than the bridge
 /// can hold unacknowledged. The bridge reconnects by its own loop, so the client doesn't.
@@ -636,6 +678,7 @@ pub struct BridgeConnection {
     failing_back: AtomicBool,
     /// Failbacks in a row that ended on a backup again, each doubling the wait before the next
     failed_failbacks: AtomicU32,
+    configuration_error_in_round: AtomicBool,
     /// Message counters for stats
     messages_sent: Arc<AtomicU64>,
     messages_received: Arc<AtomicU64>,
@@ -645,6 +688,8 @@ pub struct BridgeConnection {
     current_broker: Arc<RwLock<Option<ConnectedBroker>>>,
     /// Handle to the health check task (runs when on backup)
     health_check_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
+    health_check_protocols: Mutex<Vec<BridgeProtocol>>,
+    deferred_behind: Mutex<Vec<u16>>,
     /// Lanes from the remote-facing client into the local router, created on first use
     ingress: OnceLock<Ingress>,
     egress: OnceLock<Arc<OutboundQueue>>,
@@ -672,7 +717,7 @@ impl BridgeConnection {
     pub fn new(config: BridgeConfig, router: Arc<MessageRouter>) -> Result<Self> {
         config
             .validate()
-            .map_err(|e| BridgeError::ConfigurationError(e.to_string()))?;
+            .map_err(|e| BridgeError::ConfigurationError(configuration_detail(e)))?;
 
         let client = Arc::new(MqttClient::with_options(connect_options(&config)));
 
@@ -688,12 +733,15 @@ impl BridgeConnection {
             failback: Arc::new(Notify::new()),
             failing_back: AtomicBool::new(false),
             failed_failbacks: AtomicU32::new(0),
+            configuration_error_in_round: AtomicBool::new(false),
             messages_sent: Arc::new(AtomicU64::new(0)),
             messages_received: Arc::new(AtomicU64::new(0)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
             bytes_received: Arc::new(AtomicU64::new(0)),
             current_broker: Arc::new(RwLock::new(None)),
             health_check_handle: Arc::new(RwLock::new(None)),
+            health_check_protocols: Mutex::new(Vec::new()),
+            deferred_behind: Mutex::new(Vec::new()),
             ingress: OnceLock::new(),
             egress: OnceLock::new(),
             unsettled: OnceLock::new(),
@@ -703,6 +751,10 @@ impl BridgeConnection {
             server_disconnect: Arc::new(Mutex::new(None)),
             watching_disconnects: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn config(&self) -> &BridgeConfig {
+        &self.config
     }
 
     /// Starts the bridge connection.
@@ -775,13 +827,16 @@ impl BridgeConnection {
             })?;
         }
 
-        if let Some(ref cert_file) = self.config.client_cert_file {
+        if let Some(message) = self.config.unpaired_client_auth_error() {
+            return Err(BridgeError::ConfigurationError(message));
+        }
+
+        if let (Some(cert_file), Some(key_file)) =
+            (&self.config.client_cert_file, &self.config.client_key_file)
+        {
             tls_config.load_client_cert_pem(cert_file).map_err(|e| {
                 BridgeError::ConfigurationError(format!("Failed to load client cert: {e}"))
             })?;
-        }
-
-        if let Some(ref key_file) = self.config.client_key_file {
             tls_config.load_client_key_pem(key_file).map_err(|e| {
                 BridgeError::ConfigurationError(format!("Failed to load client key: {e}"))
             })?;
@@ -844,7 +899,10 @@ impl BridgeConnection {
                 .set_tls_config(cert_pem, key_pem, ca_pem)
                 .await
                 .map_err(|e| {
-                    BridgeError::ConfigurationError(format!("Failed to load TLS certificates: {e}"))
+                    BridgeError::ConfigurationError(format!(
+                        "Failed to load TLS certificates: {}",
+                        configuration_detail(e)
+                    ))
                 })?;
         }
 
@@ -1021,7 +1079,8 @@ impl BridgeConnection {
         }
 
         if let Err(e) = self.configure_quic_tls().await {
-            self.update_error_stats(e.to_string()).await;
+            warn!("Bridge '{}' QUIC TLS setup failed: {e}", self.config.name);
+            self.update_configuration_error_stats(e.to_string()).await;
             return Err(e);
         }
 
@@ -1112,6 +1171,8 @@ impl BridgeConnection {
         options: &ConnectOptions,
     ) -> Result<(ConnectedBroker, Vec<BridgeProtocol>)> {
         let max_retries = self.config.connection_retries.max(1);
+        self.configuration_error_in_round
+            .store(false, Ordering::Relaxed);
 
         for attempt in 1..=max_retries {
             if let Ok(broker) = self
@@ -1223,6 +1284,12 @@ impl BridgeConnection {
 
     async fn start_health_check(&self, protocols: Vec<BridgeProtocol>) {
         self.stop_health_check().await;
+        protocols.clone_into(
+            &mut self
+                .health_check_protocols
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
 
         let config = self.config.clone();
         let running = self.running.clone();
@@ -1797,6 +1864,7 @@ impl BridgeConnection {
                     publishes: Mutex::new(BTreeMap::new()),
                     queue: Arc::clone(&queue),
                     bridge_name: self.config.name.clone(),
+                    in_flight: watch::Sender::new(0),
                 })
             }));
             let egress = Egress {
@@ -1830,7 +1898,15 @@ impl BridgeConnection {
         stats.connected = false;
         self.link.send_replace(false);
         stats.connected_since = None;
-        stats.last_error = Some(error);
+        if !self.configuration_error_in_round.load(Ordering::Relaxed) {
+            stats.last_error = Some(error);
+        }
+    }
+
+    async fn update_configuration_error_stats(&self, error: String) {
+        self.update_error_stats(error).await;
+        self.configuration_error_in_round
+            .store(true, Ordering::Relaxed);
     }
 
     /// Gets current statistics
@@ -1879,13 +1955,39 @@ impl BridgeConnection {
         Ok(())
     }
 
-    /// Ends the connection to a backup broker so that the next one tries the primary first.
+    /// Stops handing messages to a backup broker, waits for those in flight there to settle,
+    /// then ends the connection so that the next one tries the primary first. While a `QoS` 2
+    /// publish the connected backup has acknowledged with PUBREC still waits for PUBCOMP, it
+    /// keeps waiting, with forwarding paused, for up to one more keepalive interval (at least
+    /// 2 s), or until the backup connection drops. If one is still pending then, it resumes
+    /// forwarding on the backup, and the next health check, backed off like a failed failback,
+    /// tries again; while a PUBREL it deferred for still waits for PUBCOMP, a retry defers again
+    /// at once without pausing forwarding.
     async fn leave_backup(&self) {
+        if self.still_behind_deferred_exchange().await {
+            self.defer_failback().await;
+            self.restart_health_check().await;
+            return;
+        }
         info!(
             "Bridge '{}' failing back to the primary broker",
             self.config.name
         );
         self.failing_back.store(true, Ordering::Relaxed);
+        self.link.send_replace(false);
+        self.settle_in_flight(FAILBACK_SETTLE_TIMEOUT).await;
+        if self.exactly_once_past_pubrec_on_live_backup().await {
+            let keepalive = Duration::from_secs(u64::from(self.config.keepalive));
+            tokio::select! {
+                () = self.settle_in_flight(keepalive.max(FAILBACK_SETTLE_TIMEOUT)) => {}
+                () = self.until_disconnected() => {}
+            }
+        }
+        if self.exactly_once_past_pubrec_on_live_backup().await {
+            self.defer_failback().await;
+            self.restart_health_check().await;
+            return;
+        }
         if let Err(e) = self.client.disconnect().await {
             debug!(bridge = %self.config.name, error = %e, "bridge client disconnect failed during failback");
         }
@@ -1894,6 +1996,79 @@ impl BridgeConnection {
         stats.connected = false;
         self.link.send_replace(false);
         stats.connected_since = None;
+    }
+
+    async fn defer_failback(&self) {
+        warn!(bridge = %self.config.name, "a QoS 2 publish past PUBREC is still pending on the backup broker, failback deferred to the next health check");
+        let awaiting = self.client.pubrels_awaiting_pubcomp().await;
+        *self
+            .deferred_behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = awaiting;
+        self.failing_back.store(false, Ordering::Relaxed);
+        self.failed_failbacks.fetch_add(1, Ordering::Relaxed);
+        self.link.send_replace(true);
+    }
+
+    async fn restart_health_check(&self) {
+        let protocols = self
+            .health_check_protocols
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        self.start_health_check(protocols).await;
+    }
+
+    async fn still_behind_deferred_exchange(&self) -> bool {
+        let deferred = std::mem::take(
+            &mut *self
+                .deferred_behind
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if deferred.is_empty()
+            || !self.running.load(Ordering::Relaxed)
+            || !self.client.is_connected().await
+        {
+            return false;
+        }
+        let awaiting = self.client.pubrels_awaiting_pubcomp().await;
+        deferred
+            .iter()
+            .any(|packet_id| awaiting.contains(packet_id))
+    }
+
+    async fn until_disconnected(&self) {
+        while self.client.is_connected().await {
+            tokio::time::sleep(FAILBACK_CONNECTION_CHECK).await;
+        }
+    }
+
+    async fn exactly_once_past_pubrec_on_live_backup(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+            && self
+                .unsettled
+                .get()
+                .is_some_and(|unsettled| unsettled.exactly_once_pending())
+            && self.client.is_connected().await
+            && !self.client.pubrels_awaiting_pubcomp().await.is_empty()
+    }
+
+    async fn settle_in_flight(&self, limit: Duration) {
+        let Some(unsettled) = self.unsettled.get() else {
+            return;
+        };
+        let mut shutdown = self.shutdown_tx.subscribe();
+        if !self.running.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::select! {
+            () = unsettled.all_settled() => {}
+            _ = shutdown.recv() => {}
+            () = tokio::time::sleep(limit) => {
+                warn!(bridge = %self.config.name, timeout = ?limit, "messages in flight on the backup broker did not settle in time");
+            }
+        }
     }
 
     async fn mark_disconnected(&self) {
@@ -1953,9 +2128,40 @@ impl BridgeConnection {
 mod tests {
     use super::{
         filter_hash, filters_overlap, stable_identifiers, subscriptions_without_identifiers,
-        IngressFilter, MAX_SUBSCRIPTION_IDENTIFIER,
+        BridgeConnection, IngressFilter, MAX_SUBSCRIPTION_IDENTIFIER,
     };
+    use crate::broker::bridge::{BridgeConfig, BridgeDirection, BridgeError, BridgeProtocol};
+    use crate::broker::router::MessageRouter;
     use crate::QoS;
+    use std::sync::Arc;
+
+    #[test]
+    fn tls_config_refuses_a_lone_client_certificate_or_key_that_bypassed_validation() {
+        let mut config = BridgeConfig::new("unpaired", "127.0.0.1:8883").add_topic(
+            "t/#",
+            BridgeDirection::Both,
+            QoS::AtMostOnce,
+        );
+        config.protocol = BridgeProtocol::Tls;
+        let mut connection = BridgeConnection::new(config, Arc::new(MessageRouter::new())).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8883));
+        for (cert, key) in [
+            (Some("../../test_certs/client.pem"), None),
+            (None, Some("../../test_certs/client.key")),
+        ] {
+            connection.config.client_cert_file = cert.map(str::to_string);
+            connection.config.client_key_file = key.map(str::to_string);
+            match connection.build_tls_config("127.0.0.1:8883", addr) {
+                Err(BridgeError::ConfigurationError(message)) => {
+                    assert!(message.contains("'unpaired'"), "{message}");
+                }
+                other => {
+                    let succeeded = other.is_ok();
+                    panic!("an unpaired certificate or key was not refused, ok={succeeded}");
+                }
+            }
+        }
+    }
 
     fn filter(remote_filter: &str, qos: QoS) -> IngressFilter {
         IngressFilter {

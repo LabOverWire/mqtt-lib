@@ -9,12 +9,13 @@ use crate::broker::storage::{
 };
 use crate::packet::publish::PublishPacket;
 use crate::protocol::v5::properties::{Properties, PropertyId};
+use crate::time::SystemTime;
 use crate::types::ProtocolVersion;
 use crate::validation::{parse_shared_subscription, topic_matches_filter};
 use crate::QoS;
 use crate::Result;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Weak;
@@ -274,10 +275,181 @@ impl Subscription {
     }
 }
 
+enum RetainedChange {
+    Stored(RetainedMessage),
+    Removed,
+}
+
+#[derive(Default)]
+struct RetainedWrites {
+    topics: HashMap<Arc<str>, RetainedTopicWrites>,
+}
+
+struct RetainedTopicWrites {
+    tickets: usize,
+    order: Arc<RetainedWriteOrder>,
+}
+
+#[derive(Default)]
+struct RetainedWriteOrder {
+    queued: parking_lot::Mutex<QueuedRetainedChange>,
+    written_through: tokio::sync::Mutex<u64>,
+}
+
+#[derive(Default)]
+struct QueuedRetainedChange {
+    sequence: u64,
+    change: Option<RetainedChange>,
+}
+
+struct RetainedWriteTicket {
+    writes: Arc<parking_lot::Mutex<RetainedWrites>>,
+    topic: Arc<str>,
+    sequence: u64,
+    order: Arc<RetainedWriteOrder>,
+}
+
+impl RetainedWriteTicket {
+    fn issue(
+        writes: &Arc<parking_lot::Mutex<RetainedWrites>>,
+        topic: &str,
+        change: RetainedChange,
+    ) -> Self {
+        let mut state = writes.lock();
+        let topic = state
+            .topics
+            .get_key_value(topic)
+            .map_or_else(|| Arc::from(topic), |(key, _)| Arc::clone(key));
+        let entry = state
+            .topics
+            .entry(Arc::clone(&topic))
+            .or_insert_with(|| RetainedTopicWrites {
+                tickets: 0,
+                order: Arc::default(),
+            });
+        entry.tickets += 1;
+        let sequence = {
+            let mut queued = entry.order.queued.lock();
+            queued.sequence += 1;
+            queued.change = Some(change);
+            queued.sequence
+        };
+        Self {
+            writes: Arc::clone(writes),
+            topic,
+            sequence,
+            order: Arc::clone(&entry.order),
+        }
+    }
+
+    async fn write(self, storage: &DynamicStorage) {
+        let mut written_through = self.order.written_through.lock().await;
+        if *written_through >= self.sequence {
+            trace!(
+                topic = %self.topic,
+                sequence = self.sequence,
+                written_through = *written_through,
+                "Retained change already written to storage by a later write"
+            );
+            return;
+        }
+        let (sequence, change) = {
+            let mut queued = self.order.queued.lock();
+            (queued.sequence, queued.change.take())
+        };
+        let outcome = match change {
+            Some(RetainedChange::Removed) => storage.remove_retained_message(&self.topic).await,
+            Some(RetainedChange::Stored(msg)) => {
+                storage.store_retained_message(&self.topic, msg).await
+            }
+            None => {
+                debug!(
+                    topic = %self.topic,
+                    sequence = self.sequence,
+                    "Retained change was taken by a cancelled storage write"
+                );
+                return;
+            }
+        };
+        *written_through = sequence;
+        if let Err(e) = outcome {
+            error!(
+                topic = %self.topic,
+                "Failed to update retained message in storage: {e}"
+            );
+        }
+    }
+}
+
+impl Drop for RetainedWriteTicket {
+    fn drop(&mut self) {
+        let mut state = self.writes.lock();
+        if let Some((topic, mut entry)) = state.topics.remove_entry(&*self.topic) {
+            entry.tickets -= 1;
+            if entry.tickets > 0 {
+                state.topics.insert(topic, entry);
+            }
+        }
+    }
+}
+
+struct ExpiryHint(AtomicU64);
+
+impl Default for ExpiryHint {
+    fn default() -> Self {
+        Self(AtomicU64::new(u64::MAX))
+    }
+}
+
+impl ExpiryHint {
+    fn unix_nanos(time: SystemTime) -> u64 {
+        time.duration_since(crate::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+            })
+    }
+
+    fn passed(&self) -> bool {
+        let hint = self.0.load(Ordering::Relaxed);
+        hint != u64::MAX && Self::unix_nanos(SystemTime::now()) >= hint
+    }
+
+    fn lower_to(&self, expiry: SystemTime) {
+        self.0
+            .fetch_min(Self::unix_nanos(expiry), Ordering::Relaxed);
+    }
+
+    fn set(&self, earliest: Option<SystemTime>) {
+        self.0.store(
+            earliest.map_or(u64::MAX, Self::unix_nanos),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RetainedRemovalsInFlight(Arc<tokio::sync::watch::Sender<usize>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RetainedRemovalsInFlight {
+    fn enter(in_flight: &Arc<tokio::sync::watch::Sender<usize>>) -> Self {
+        in_flight.send_modify(|count| *count += 1);
+        Self(Arc::clone(in_flight))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RetainedRemovalsInFlight {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
 #[derive(Default)]
 struct RetainedStore {
     messages: HashMap<String, RetainedMessage>,
     broker_topics: HashSet<String>,
+    earliest_expiry: ExpiryHint,
 }
 
 impl RetainedStore {
@@ -285,21 +457,97 @@ impl RetainedStore {
         self.messages.len() - self.broker_topics.len()
     }
 
+    fn may_hold_expired(&self) -> bool {
+        self.earliest_expiry.passed()
+    }
+
+    fn count_live(&self, counted: impl Fn(&str) -> bool) -> usize {
+        let now = SystemTime::now();
+        let mut earliest: Option<SystemTime> = None;
+        let mut live = 0;
+        for (topic, msg) in &self.messages {
+            if let Some(expiry) = msg.expires_at {
+                earliest = Some(earliest.map_or(expiry, |known| known.min(expiry)));
+                if now > expiry {
+                    continue;
+                }
+            }
+            if counted(topic) {
+                live += 1;
+            }
+        }
+        self.earliest_expiry.set(earliest);
+        live
+    }
+
+    fn live_count(&self) -> usize {
+        if self.may_hold_expired() {
+            self.count_live(|_| true)
+        } else {
+            self.messages.len()
+        }
+    }
+
+    fn live_client_count(&self) -> usize {
+        if self.may_hold_expired() {
+            self.count_live(|topic| !self.broker_topics.contains(topic))
+        } else {
+            self.client_count()
+        }
+    }
+
     fn holds_client_message(&self, topic: &str) -> bool {
         self.messages.contains_key(topic) && !self.broker_topics.contains(topic)
     }
 
-    fn full_for_client(&self, topic: &str, max_messages: usize) -> bool {
+    fn client_slot_taken(&self, topic: &str, max_messages: usize) -> bool {
         max_messages > 0 && !self.holds_client_message(topic) && self.client_count() >= max_messages
     }
 
+    fn full_for_client(&self, topic: &str, max_messages: usize) -> bool {
+        self.client_slot_taken(topic, max_messages) && self.live_client_count() >= max_messages
+    }
+
+    fn remove_expired_for_client(&mut self, topic: &str, max_messages: usize) -> Vec<String> {
+        if !self.client_slot_taken(topic, max_messages) || !self.may_hold_expired() {
+            return Vec::new();
+        }
+        let expired: Vec<String> = self
+            .messages
+            .iter()
+            .filter(|(_, msg)| msg.is_expired())
+            .map(|(topic, _)| topic.clone())
+            .collect();
+        for expired_topic in &expired {
+            self.remove(expired_topic);
+        }
+        self.earliest_expiry.set(
+            self.messages
+                .values()
+                .filter_map(|msg| msg.expires_at)
+                .min(),
+        );
+        expired
+    }
+
     fn insert(&mut self, topic: String, message: RetainedMessage, broker_owned: bool) {
+        if let Some(expiry) = message.expires_at {
+            self.earliest_expiry.lower_to(expiry);
+        }
         if broker_owned {
             self.broker_topics.insert(topic.clone());
         } else {
             self.broker_topics.remove(&topic);
         }
         self.messages.insert(topic, message);
+    }
+
+    fn matching(&self, topic_filter: &str) -> Vec<PublishPacket> {
+        self.messages
+            .iter()
+            .filter(|(topic, msg)| topic_matches_filter(topic, topic_filter) && !msg.is_expired())
+            .map(|(_, msg)| msg.to_publish_packet())
+            .collect()
     }
 
     fn remove(&mut self, topic: &str) {
@@ -313,6 +561,9 @@ pub struct MessageRouter {
     exact_subscriptions: Arc<RwLock<HashMap<String, Vec<Subscription>>>>,
     wildcard_subscriptions: Arc<RwLock<HashMap<String, Vec<Subscription>>>>,
     retained_messages: RwLock<RetainedStore>,
+    retained_writes: Arc<parking_lot::Mutex<RetainedWrites>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    retained_removals: Arc<tokio::sync::watch::Sender<usize>>,
     clients: Arc<RwLock<HashMap<String, ClientInfo>>>,
     storage: Option<Arc<DynamicStorage>>,
     share_group_counters: Arc<RwLock<ShareGroupCounters>>,
@@ -330,6 +581,7 @@ pub struct MessageRouter {
     fallback_queues: QueueRegistry,
     next_generation: std::sync::atomic::AtomicU64,
     pending_wills: parking_lot::Mutex<HashMap<String, PendingWill>>,
+    will_settle: tokio::sync::watch::Sender<bool>,
     session_slots: SessionSlots,
     #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
     session_flows: parking_lot::Mutex<HashMap<String, crate::broker::quic_flows::SessionFlows>>,
@@ -500,6 +752,9 @@ impl MessageRouter {
             exact_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             wildcard_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             retained_messages: RwLock::new(RetainedStore::default()),
+            retained_writes: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            retained_removals: Arc::new(tokio::sync::watch::Sender::new(0)),
             clients: Arc::new(RwLock::new(HashMap::new())),
             storage: None,
             share_group_counters: Arc::new(RwLock::new(HashMap::new())),
@@ -517,6 +772,7 @@ impl MessageRouter {
             fallback_queues: QueueRegistry::new(QueueLimits::default(), None),
             next_generation: std::sync::atomic::AtomicU64::new(generation_epoch()),
             pending_wills: parking_lot::Mutex::new(HashMap::new()),
+            will_settle: tokio::sync::watch::Sender::new(false),
             session_slots: SessionSlots::default(),
             #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
             session_flows: parking_lot::Mutex::new(HashMap::new()),
@@ -539,6 +795,9 @@ impl MessageRouter {
             exact_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             wildcard_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             retained_messages: RwLock::new(RetainedStore::default()),
+            retained_writes: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            retained_removals: Arc::new(tokio::sync::watch::Sender::new(0)),
             clients: Arc::new(RwLock::new(HashMap::new())),
             storage: Some(storage),
             share_group_counters: Arc::new(RwLock::new(HashMap::new())),
@@ -556,6 +815,7 @@ impl MessageRouter {
             fallback_queues: QueueRegistry::new(QueueLimits::default(), None),
             next_generation: std::sync::atomic::AtomicU64::new(generation_epoch()),
             pending_wills: parking_lot::Mutex::new(HashMap::new()),
+            will_settle: tokio::sync::watch::Sender::new(false),
             session_slots: SessionSlots::default(),
             #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
             session_flows: parking_lot::Mutex::new(HashMap::new()),
@@ -652,16 +912,21 @@ impl MessageRouter {
     /// Returns an error if the storage fails to load retained messages.
     pub async fn initialize(&self) -> Result<()> {
         if let Some(ref storage) = self.storage {
-            let stored_messages = storage.get_retained_messages("#").await?;
+            let stored_messages = storage.get_all_retained_messages().await?;
             let mut retained = self.retained_messages.write().await;
+            let mut skipped_sys = 0usize;
 
             for (topic, msg) in stored_messages {
-                retained.insert(topic, msg, false);
+                if topic.starts_with("$SYS/") {
+                    skipped_sys += 1;
+                } else {
+                    retained.insert(topic, msg, false);
+                }
             }
 
             debug!(
-                "Loaded {} retained messages from storage",
-                retained.messages.len()
+                loaded = retained.messages.len(),
+                skipped_sys, "Loaded retained messages from storage"
             );
         }
         Ok(())
@@ -890,6 +1155,16 @@ impl MessageRouter {
             .insert(client_id.to_string(), PendingWill { generation, cancel });
         drop(clients);
         Some(cancelled)
+    }
+
+    #[must_use]
+    pub fn will_settle_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.will_settle.subscribe()
+    }
+
+    pub async fn publish_pending_wills_now(&self) {
+        self.will_settle.send_replace(true);
+        self.will_settle.closed().await;
     }
 
     pub async fn claim_will(&self, client_id: &str, generation: u64) -> bool {
@@ -1298,6 +1573,40 @@ impl MessageRouter {
         generation: Option<u64>,
         request: SubscriptionRequest,
     ) -> Result<Subscribed> {
+        self.register_subscription(generation, request, None::<fn(Vec<PublishPacket>)>)
+            .await
+    }
+
+    /// Adds a subscription like [`Self::subscribe_as`] and, when its Retain Handling asks for
+    /// them, hands the matching retained messages to `offer`. Retained changes wait from before
+    /// the registration until `offer` returns, so each one either is in the snapshot and not
+    /// routed to the subscription, or is routed to it after the snapshot. Shared subscriptions
+    /// get no snapshot.
+    ///
+    /// # Errors
+    /// Returns an error when `retain_handling` is invalid.
+    pub async fn subscribe_offering_retained<F>(
+        &self,
+        generation: Option<u64>,
+        request: SubscriptionRequest,
+        offer: F,
+    ) -> Result<Subscribed>
+    where
+        F: FnOnce(Vec<PublishPacket>),
+    {
+        self.register_subscription(generation, request, Some(offer))
+            .await
+    }
+
+    async fn register_subscription<F>(
+        &self,
+        generation: Option<u64>,
+        request: SubscriptionRequest,
+        offer: Option<F>,
+    ) -> Result<Subscribed>
+    where
+        F: FnOnce(Vec<PublishPacket>),
+    {
         let SubscriptionRequest {
             client_id,
             topic_filter,
@@ -1339,6 +1648,11 @@ impl MessageRouter {
         } else {
             &self.exact_subscriptions
         };
+        let offer = offer.filter(|_| share_group.is_none() && retain_handling < 2);
+        let retained = match offer {
+            Some(_) => Some(self.retained_messages.read().await),
+            None => None,
+        };
         let mut subs_map = subscriptions.write().await;
         if !self.generation_is_current(generation, &client_id).await {
             return Ok(Subscribed::Fenced);
@@ -1360,6 +1674,13 @@ impl MessageRouter {
             Subscribed::New
         };
         drop(subs_map);
+
+        let wants_retained = retain_handling == 0 || outcome == Subscribed::New;
+        if let (Some(offer), Some(retained)) = (offer, retained) {
+            if wants_retained {
+                offer(retained.matching(actual_filter));
+            }
+        }
 
         if let Some(group) = share_group {
             let mut counters = self.share_group_counters.write().await;
@@ -1641,14 +1962,33 @@ impl MessageRouter {
             );
         }
 
-        if publish.retain {
-            self.handle_retain_storage(publish, retained_limits_apply)
-                .await;
-        }
-
-        let plans = {
+        let (plans, retained_write, expired_removals) = {
+            let retained = if publish.retain {
+                Some(self.retained_messages.write().await)
+            } else {
+                None
+            };
             let exact = self.exact_subscriptions.read().await;
             let wildcard = self.wildcard_subscriptions.read().await;
+            let (retained_write, expired_removals) = match retained {
+                Some(mut retained) => {
+                    let expired_removals =
+                        self.remove_expired_retained(&mut retained, publish, retained_limits_apply);
+                    let retained_write = self
+                        .apply_retained(&mut retained, publish, retained_limits_apply)
+                        .map(|change| {
+                            self.storage.as_ref().map(|_| {
+                                RetainedWriteTicket::issue(
+                                    &self.retained_writes,
+                                    &publish.topic_name,
+                                    change,
+                                )
+                            })
+                        });
+                    (retained_write, expired_removals)
+                }
+                None => (None, Vec::new()),
+            };
             let clients = self.clients.read().await;
 
             let (mut share_groups, regular_subs) =
@@ -1668,8 +2008,17 @@ impl MessageRouter {
                     plans.push(plan);
                 }
             }
-            plans
+            (plans, retained_write, expired_removals)
         };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn_expired_removals(expired_removals);
+        #[cfg(target_arch = "wasm32")]
+        self.write_expired_removals(expired_removals).await;
+
+        if let Some(ticket) = retained_write {
+            self.persist_retained(publish, ticket).await;
+        }
 
         for plan in plans {
             Self::execute_plan(plan, publishing_client_id, deadline).await;
@@ -1690,55 +2039,112 @@ impl MessageRouter {
         }
     }
 
-    async fn handle_retain_storage(&self, publish: &PublishPacket, retained_limits_apply: bool) {
-        let (should_remove, retained_msg) = if publish.payload.is_empty() {
-            self.retained_messages
-                .write()
-                .await
-                .remove(&publish.topic_name);
-            debug!("Deleted retained message for topic: {}", publish.topic_name);
-            (true, None)
-        } else {
-            let max_size = self.max_retained_message_size();
-            let max_count = self.max_retained_messages();
-            let retained_msg = RetainedMessage::new(publish.clone());
-            {
-                let mut retained = self.retained_messages.write().await;
-                let too_large = max_size > 0 && publish.payload.len() > max_size;
-                let store_full = retained.full_for_client(&publish.topic_name, max_count);
-                if retained_limits_apply && (too_large || store_full) {
-                    warn!(
-                        topic = %publish.topic_name,
-                        payload_len = publish.payload.len(),
-                        max_retained_message_size = max_size,
-                        max_retained_messages = max_count,
-                        "Retained message limit reached: delivering without retaining"
-                    );
-                    return;
-                }
-                retained.insert(
-                    publish.topic_name.clone(),
-                    retained_msg.clone(),
-                    !retained_limits_apply,
-                );
-            }
-            debug!("Stored retained message for topic: {}", publish.topic_name);
-            (false, Some(retained_msg))
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_expired_removals(&self, removals: Vec<RetainedWriteTicket>) {
+        let Some(storage) = self.storage.as_ref().map(Arc::clone) else {
+            return;
         };
-
-        if let Some(ref storage) = self.storage {
-            if should_remove {
-                if let Err(e) = storage.remove_retained_message(&publish.topic_name).await {
-                    error!("Failed to remove retained message from storage: {e}");
-                }
-            } else if let Some(ref msg) = retained_msg {
-                if let Err(e) = storage
-                    .store_retained_message(&publish.topic_name, msg.clone())
-                    .await
-                {
-                    error!("Failed to store retained message to storage: {e}");
-                }
+        if removals.is_empty() {
+            return;
+        }
+        let in_flight = RetainedRemovalsInFlight::enter(&self.retained_removals);
+        tokio::spawn(async move {
+            for removal in removals {
+                removal.write(&storage).await;
             }
+            drop(in_flight);
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn write_expired_removals(&self, removals: Vec<RetainedWriteTicket>) {
+        if let Some(storage) = &self.storage {
+            for removal in removals {
+                removal.write(storage).await;
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn settle_retained_removals(&self) {
+        let mut in_flight = self.retained_removals.subscribe();
+        if in_flight.wait_for(|count| *count == 0).await.is_err() {
+            debug!("Retained removal tracker closed before the removals settled");
+        }
+    }
+
+    fn remove_expired_retained(
+        &self,
+        retained: &mut RetainedStore,
+        publish: &PublishPacket,
+        retained_limits_apply: bool,
+    ) -> Vec<RetainedWriteTicket> {
+        if !retained_limits_apply || publish.payload.is_empty() {
+            return Vec::new();
+        }
+        let expired =
+            retained.remove_expired_for_client(&publish.topic_name, self.max_retained_messages());
+        if expired.is_empty() {
+            return Vec::new();
+        }
+        debug!(
+            topic = %publish.topic_name,
+            removed = expired.len(),
+            "Removed expired retained messages to free retained slots"
+        );
+        match self.storage {
+            Some(_) => expired
+                .iter()
+                .map(|topic| {
+                    RetainedWriteTicket::issue(
+                        &self.retained_writes,
+                        topic,
+                        RetainedChange::Removed,
+                    )
+                })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    fn apply_retained(
+        &self,
+        retained: &mut RetainedStore,
+        publish: &PublishPacket,
+        retained_limits_apply: bool,
+    ) -> Option<RetainedChange> {
+        if publish.payload.is_empty() {
+            retained.remove(&publish.topic_name);
+            debug!("Deleted retained message for topic: {}", publish.topic_name);
+            return Some(RetainedChange::Removed);
+        }
+        let max_size = self.max_retained_message_size();
+        let max_count = self.max_retained_messages();
+        let too_large = max_size > 0 && publish.payload.len() > max_size;
+        let store_full = retained.full_for_client(&publish.topic_name, max_count);
+        if retained_limits_apply && (too_large || store_full) {
+            warn!(
+                topic = %publish.topic_name,
+                payload_len = publish.payload.len(),
+                max_retained_message_size = max_size,
+                max_retained_messages = max_count,
+                "Retained message limit reached: delivering without retaining"
+            );
+            return None;
+        }
+        let retained_msg = RetainedMessage::new(publish.clone());
+        retained.insert(
+            publish.topic_name.clone(),
+            retained_msg.clone(),
+            !retained_limits_apply,
+        );
+        debug!("Stored retained message for topic: {}", publish.topic_name);
+        Some(RetainedChange::Stored(retained_msg))
+    }
+
+    async fn persist_retained(&self, publish: &PublishPacket, ticket: Option<RetainedWriteTicket>) {
+        if let (Some(storage), Some(ticket)) = (&self.storage, ticket) {
+            ticket.write(storage).await;
         }
 
         if let Some(ref handler) = self.event_handler {
@@ -2077,13 +2483,7 @@ impl MessageRouter {
     }
 
     pub async fn get_retained_messages(&self, topic_filter: &str) -> Vec<PublishPacket> {
-        let retained = self.retained_messages.read().await;
-        retained
-            .messages
-            .iter()
-            .filter(|(topic, msg)| topic_matches_filter(topic, topic_filter) && !msg.is_expired())
-            .map(|(_, msg)| msg.to_publish_packet())
-            .collect()
+        self.retained_messages.read().await.matching(topic_filter)
     }
 
     pub async fn client_count(&self) -> usize {
@@ -2097,7 +2497,7 @@ impl MessageRouter {
     }
 
     pub async fn retained_count(&self) -> usize {
-        self.retained_messages.read().await.messages.len()
+        self.retained_messages.read().await.live_count()
     }
 
     pub async fn subscription_count_for_client(&self, client_id: &str) -> usize {
@@ -2151,7 +2551,10 @@ impl MessageRouter {
 
     pub async fn has_retained_message(&self, topic: &str) -> bool {
         let retained = self.retained_messages.read().await;
-        retained.messages.contains_key(topic)
+        retained
+            .messages
+            .get(topic)
+            .is_some_and(|msg| !msg.is_expired())
     }
 
     pub async fn retained_store_full(&self, topic: &str) -> bool {
@@ -3112,6 +3515,437 @@ mod tests {
         assert_eq!(&retained[0].payload[..], b"online");
     }
 
+    fn retained_publish(topic: &str, payload: &'static [u8]) -> PublishPacket {
+        let mut publish = PublishPacket::new(topic, payload, QoS::AtMostOnce);
+        publish.retain = true;
+        publish
+    }
+
+    fn memory_storage_router() -> (MessageRouter, Arc<DynamicStorage>) {
+        let storage = Arc::new(DynamicStorage::Memory(
+            crate::broker::storage::MemoryBackend::new(),
+        ));
+        (MessageRouter::with_storage(Arc::clone(&storage)), storage)
+    }
+
+    async fn stored_retained_payload(storage: &DynamicStorage, topic: &str) -> Option<Vec<u8>> {
+        storage
+            .get_retained_message(topic)
+            .await
+            .unwrap()
+            .map(|message| message.to_publish_packet().payload.to_vec())
+    }
+
+    fn issue_stored(router: &MessageRouter, publish: &PublishPacket) -> RetainedWriteTicket {
+        RetainedWriteTicket::issue(
+            &router.retained_writes,
+            &publish.topic_name,
+            RetainedChange::Stored(RetainedMessage::new(publish.clone())),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_older_retained_write_landing_last_is_skipped() {
+        let (router, storage) = memory_storage_router();
+        let older = retained_publish("order/topic", b"older");
+        let newer = retained_publish("order/topic", b"newer");
+        let older_ticket = issue_stored(&router, &older);
+        let newer_ticket = issue_stored(&router, &newer);
+
+        router.persist_retained(&newer, Some(newer_ticket)).await;
+        router.persist_retained(&older, Some(older_ticket)).await;
+
+        assert_eq!(
+            stored_retained_payload(&storage, "order/topic").await,
+            Some(b"newer".to_vec())
+        );
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_queued_retained_write_carries_the_newest_change() {
+        let (router, storage) = memory_storage_router();
+        let older = retained_publish("order/carry", b"older");
+        let newer = retained_publish("order/carry", b"newer");
+        let older_ticket = issue_stored(&router, &older);
+        let newer_ticket = issue_stored(&router, &newer);
+
+        router.persist_retained(&older, Some(older_ticket)).await;
+        assert_eq!(
+            stored_retained_payload(&storage, "order/carry").await,
+            Some(b"newer".to_vec())
+        );
+
+        router.persist_retained(&newer, Some(newer_ticket)).await;
+        assert_eq!(
+            stored_retained_payload(&storage, "order/carry").await,
+            Some(b"newer".to_vec())
+        );
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_queued_retained_writes_collapse_into_the_write_that_covered_them() {
+        let (router, storage) = memory_storage_router();
+        let first = retained_publish("order/collapse", b"first");
+        let second = retained_publish("order/collapse", b"second");
+        let third = retained_publish("order/collapse", b"third");
+        let first_ticket = issue_stored(&router, &first);
+        let second_ticket = issue_stored(&router, &second);
+
+        router.persist_retained(&first, Some(first_ticket)).await;
+        assert_eq!(
+            stored_retained_payload(&storage, "order/collapse").await,
+            Some(b"second".to_vec())
+        );
+
+        let third_ticket = issue_stored(&router, &third);
+        router.persist_retained(&second, Some(second_ticket)).await;
+        assert_eq!(
+            stored_retained_payload(&storage, "order/collapse").await,
+            Some(b"second".to_vec())
+        );
+
+        router.persist_retained(&third, Some(third_ticket)).await;
+        assert_eq!(
+            stored_retained_payload(&storage, "order/collapse").await,
+            Some(b"third".to_vec())
+        );
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_older_retained_store_does_not_undo_newer_removal() {
+        let (router, storage) = memory_storage_router();
+        router
+            .route_message(&retained_publish("order/removed", b"first"), None)
+            .await;
+        let older = retained_publish("order/removed", b"second");
+        let removal = retained_publish("order/removed", b"");
+        let older_ticket = issue_stored(&router, &older);
+        let removal_ticket = RetainedWriteTicket::issue(
+            &router.retained_writes,
+            &removal.topic_name,
+            RetainedChange::Removed,
+        );
+
+        router
+            .persist_retained(&removal, Some(removal_ticket))
+            .await;
+        router.persist_retained(&older, Some(older_ticket)).await;
+
+        assert_eq!(
+            stored_retained_payload(&storage, "order/removed").await,
+            None
+        );
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_expired_retained_removal_does_not_undo_newer_store() {
+        let (router, storage) = memory_storage_router();
+        let router = router.with_retained_limits(1, 0);
+        let mut expired = RetainedMessage::new(retained_publish("slot/expired", b"old"));
+        expired.expires_at = Some(SystemTime::UNIX_EPOCH);
+        storage
+            .store_retained_message("slot/expired", expired.clone())
+            .await
+            .unwrap();
+        let removals = {
+            let mut store = router.retained_messages.write().await;
+            store.insert("slot/expired".to_owned(), expired, false);
+            router.remove_expired_retained(&mut store, &retained_publish("slot/new", b"v"), true)
+        };
+        assert_eq!(removals.len(), 1);
+        let newer = retained_publish("slot/expired", b"newer");
+        let newer_ticket = issue_stored(&router, &newer);
+
+        router.persist_retained(&newer, Some(newer_ticket)).await;
+        for removal in removals {
+            removal.write(&storage).await;
+        }
+
+        assert_eq!(
+            stored_retained_payload(&storage, "slot/expired").await,
+            Some(b"newer".to_vec())
+        );
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_scan_repairs_an_expiry_hint_left_by_an_overwritten_message() {
+        let router = MessageRouter::new().with_retained_limits(2, 0);
+        {
+            let mut store = router.retained_messages.write().await;
+            let mut expired = RetainedMessage::new(retained_publish("hint/a", b"old"));
+            expired.expires_at = Some(SystemTime::UNIX_EPOCH);
+            store.insert("hint/a".to_owned(), expired, false);
+            store.insert(
+                "hint/a".to_owned(),
+                RetainedMessage::new(retained_publish("hint/a", b"new")),
+                false,
+            );
+            let mut later = RetainedMessage::new(retained_publish("hint/c", b"later"));
+            later.expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+            store.insert("hint/c".to_owned(), later, false);
+            assert!(store.may_hold_expired());
+        }
+
+        assert!(router.retained_store_full("hint/b").await);
+        assert!(!router.retained_messages.read().await.may_hold_expired());
+        assert!(router.retained_store_full("hint/b").await);
+        assert_eq!(router.retained_count().await, 2);
+    }
+
+    #[tokio::test]
+    async fn test_reclaiming_publish_does_not_wait_for_expired_removals() {
+        const EXPIRED: usize = 500;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(DynamicStorage::File(
+            crate::broker::storage::FileBackend::new(dir.path())
+                .await
+                .unwrap(),
+        ));
+        let router =
+            MessageRouter::with_storage(Arc::clone(&storage)).with_retained_limits(EXPIRED, 0);
+        {
+            let mut store = router.retained_messages.write().await;
+            for i in 0..EXPIRED {
+                let topic = format!("expired/{i}");
+                let mut expired = RetainedMessage::new(retained_publish(&topic, b"old"));
+                storage
+                    .store_retained_message(&topic, expired.clone())
+                    .await
+                    .unwrap();
+                expired.expires_at = Some(SystemTime::UNIX_EPOCH);
+                store.insert(topic, expired, false);
+            }
+        }
+        let retained_dir = dir.path().join("retained");
+        let stored_files = || std::fs::read_dir(&retained_dir).unwrap().count();
+        assert_eq!(stored_files(), EXPIRED);
+
+        let mut subscriber = TestLanes::new(10);
+        register(&router, "sub", &subscriber).await;
+        router
+            .subscribe(SubscriptionRequest::new("sub", "fresh/#", QoS::AtMostOnce))
+            .await
+            .unwrap();
+
+        let gate = RetainedWriteTicket::issue(
+            &router.retained_writes,
+            "expired/0",
+            RetainedChange::Removed,
+        );
+        let held = gate.order.written_through.lock().await;
+
+        let publish_outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            router.route_message(&retained_publish("fresh/topic", b"v"), None),
+        )
+        .await;
+        assert!(
+            publish_outcome.is_ok(),
+            "publish waited for the expired removals"
+        );
+        let delivered = subscriber.try_recv().unwrap();
+        assert_eq!(delivered.publish.topic_name, "fresh/topic");
+        assert_eq!(router.retained_count().await, 1);
+        assert!(stored_files() > 1);
+
+        drop(held);
+        drop(gate);
+        router.settle_retained_removals().await;
+        assert_eq!(stored_files(), 1);
+        assert_eq!(
+            stored_retained_payload(&storage, "fresh/topic").await,
+            Some(b"v".to_vec())
+        );
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_retained_write_bookkeeping_is_released_after_writes_settle() {
+        let router = Arc::new(memory_storage_router().0);
+        let tasks: Vec<_> = (0..4u8)
+            .map(|writer| {
+                let router = Arc::clone(&router);
+                tokio::spawn(async move {
+                    for n in 0..50u8 {
+                        let payload: &'static [u8] = if (writer + n).is_multiple_of(3) {
+                            b""
+                        } else {
+                            b"v"
+                        };
+                        let topic = format!("settle/{}", n % 5);
+                        router
+                            .route_message(&retained_publish(&topic, payload), None)
+                            .await;
+                    }
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert!(router.retained_writes.lock().topics.is_empty());
+    }
+
+    async fn subscribe_collecting(
+        router: &MessageRouter,
+        request: SubscriptionRequest,
+    ) -> (Subscribed, Option<Vec<PublishPacket>>) {
+        let mut offered = None;
+        let outcome = router
+            .subscribe_offering_retained(None, request, |retained| offered = Some(retained))
+            .await
+            .unwrap();
+        (outcome, offered)
+    }
+
+    #[tokio::test]
+    async fn test_offered_snapshot_follows_retain_handling() {
+        let router = MessageRouter::new();
+        router
+            .route_message(&retained_publish("rh/a", b"v"), None)
+            .await;
+
+        let (outcome, offered) = subscribe_collecting(
+            &router,
+            SubscriptionRequest::new("c", "rh/#", QoS::AtMostOnce),
+        )
+        .await;
+        assert_eq!(outcome, Subscribed::New);
+        assert_eq!(offered.map(|r| r.len()), Some(1));
+
+        let (outcome, offered) = subscribe_collecting(
+            &router,
+            SubscriptionRequest::new("c", "rh/#", QoS::AtMostOnce).with_retain_handling(1),
+        )
+        .await;
+        assert_eq!(outcome, Subscribed::Updated);
+        assert!(offered.is_none());
+
+        let (_, offered) = subscribe_collecting(
+            &router,
+            SubscriptionRequest::new("d", "rh/#", QoS::AtMostOnce).with_retain_handling(1),
+        )
+        .await;
+        assert_eq!(offered.map(|r| r.len()), Some(1));
+
+        let (_, offered) = subscribe_collecting(
+            &router,
+            SubscriptionRequest::new("e", "rh/#", QoS::AtMostOnce).with_retain_handling(2),
+        )
+        .await;
+        assert!(offered.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_offered_snapshot_and_registration_exclude_retained_changes() {
+        let router = Arc::new(MessageRouter::new());
+        router
+            .route_message(&retained_publish("seq/kept", b"before"), None)
+            .await;
+        router
+            .route_message(&retained_publish("seq/changed", b"before"), None)
+            .await;
+
+        let mut store = router.retained_messages.write().await;
+        let scanner = Arc::clone(&router);
+        let scan = tokio::spawn(async move {
+            let mut offered = Vec::new();
+            scanner
+                .subscribe_offering_retained(
+                    None,
+                    SubscriptionRequest::new("c", "seq/#", QoS::AtMostOnce),
+                    |retained| offered = retained,
+                )
+                .await
+                .unwrap();
+            offered
+        });
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !router.has_subscription("c", "seq/#").await,
+            "the subscription was registered while a retained change was in progress"
+        );
+        router.apply_retained(&mut store, &retained_publish("seq/changed", b"after"), true);
+        router.apply_retained(&mut store, &retained_publish("seq/new", b"after"), true);
+        drop(store);
+
+        let mut offered: Vec<(String, Vec<u8>)> = scan
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.topic_name, p.payload.to_vec()))
+            .collect();
+        offered.sort();
+        assert_eq!(
+            offered,
+            [
+                ("seq/changed".to_string(), b"after".to_vec()),
+                ("seq/kept".to_string(), b"before".to_vec()),
+                ("seq/new".to_string(), b"after".to_vec()),
+            ]
+        );
+        assert!(router.has_subscription("c", "seq/#").await);
+    }
+
+    #[tokio::test]
+    async fn test_offered_snapshot_precedes_later_live_publish() {
+        let router = MessageRouter::new();
+        let mut rx = TestLanes::new(10);
+        let (dtx, _drx) = tokio::sync::oneshot::channel();
+        router
+            .register_client(
+                "sub".to_string(),
+                rx.lanes(),
+                router.queue_handle("sub"),
+                dtx,
+            )
+            .await;
+        router
+            .route_message(&retained_publish("order/t", b"p1"), None)
+            .await;
+
+        let lanes = rx.lanes();
+        router
+            .subscribe_offering_retained(
+                None,
+                SubscriptionRequest::new("sub", "order/t", QoS::AtMostOnce),
+                |retained| {
+                    for publish in retained {
+                        lanes
+                            .qos0_tx
+                            .try_send(RoutableMessage {
+                                publish,
+                                target_flow: None,
+                                subscription_instance: None,
+                                received_at_ms: 0,
+                            })
+                            .unwrap();
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        router
+            .route_message(&retained_publish("order/t", b"p2"), None)
+            .await;
+
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert_eq!(&first.publish.payload[..], b"p1");
+        assert_eq!(&second.publish.payload[..], b"p2");
+        assert!(!second.publish.retain);
+        assert!(rx.try_recv().is_err());
+        let current = router.get_retained_messages("order/t").await;
+        assert_eq!(&current[0].payload[..], b"p2");
+    }
+
     #[tokio::test]
     async fn test_outbound_rate_qos0_dropped_when_exceeded() {
         let router = MessageRouter::new().with_max_outbound_rate(5);
@@ -3871,6 +4705,7 @@ mod tests {
                     .expiry_interval,
                 Some(60)
             );
+            storage.shutdown().await.unwrap();
         }
         let reopened = crate::broker::storage::FileBackend::new(dir.path())
             .await
@@ -4007,7 +4842,7 @@ mod tests {
                         .unwrap();
                 }
             }
-            backend.flush_queue_writes().await;
+            backend.shutdown().await.unwrap();
         }
         for client_id in queued_clients {
             assert_eq!(

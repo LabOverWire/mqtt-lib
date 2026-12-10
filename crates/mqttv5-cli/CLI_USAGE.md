@@ -128,8 +128,8 @@ mqttv5 broker generate-config [--output FILE] [--format json|toml]
 | `--quic-host <ADDR>` | QUIC bind address(es), requires TLS cert/key | None |
 | `--quic-delivery-strategy <S>` | QUIC server delivery strategy: `control-only`, `per-topic`, `per-publish` | `per-topic` |
 | `--quic-early-data` | Enable QUIC 0-RTT early data | `false` |
-| `--quic-max-streams <N>` | Maximum concurrent QUIC streams a client may open, per direction | `100` |
-| `--quic-stream-window <BYTES>` | Per-stream QUIC receive window | `262144` |
+| `--quic-max-streams <N>` | Maximum concurrent QUIC streams a client may open, per direction. Also sizes the connection receive window after CONNECT: 2 x stream window x (N + 1), at least 1 MiB (1 MiB before CONNECT) | `100` |
+| `--quic-stream-window <BYTES>` | Per-stream QUIC receive window. Also sizes the connection receive window after CONNECT, see `--quic-max-streams` (50.5 MiB with both defaults) | `262144` |
 | `--quic-disable-offload` | Disable UDP segmentation offload (one datagram per send) | `false` |
 | `--storage-dir <DIR>` | Storage directory for persistence | `./mqtt_storage` |
 | `--storage-backend <TYPE>` | Storage backend: `memory` or `file` | `file` |
@@ -1102,6 +1102,7 @@ Every field is optional. Any field omitted from the file falls back to the defau
   "max_clients": number,
   "session_expiry_interval": duration,
   "max_packet_size": number,
+  "max_connect_packet_size": number,
   "topic_alias_maximum": number,
   "retain_available": boolean,
   "maximum_qos": 0 | 1 | 2,
@@ -1128,6 +1129,7 @@ Every field is optional. Any field omitted from the file falls back to the defau
 | `max_clients` | `number` | Maximum concurrent client connections | `10000` |
 | `session_expiry_interval` | `duration` | Optional maximum session expiry granted to clients; larger requests, and MQTT 3.1.1 persistent sessions, are capped to it. MQTT 5 clients are told the granted value in CONNACK; an MQTT 3.1.1 CONNACK carries no properties. Omitted by `generate-config` | no limit |
 | `max_packet_size` | `number` | Maximum MQTT packet size in bytes | `268435456` (256 MB) |
+| `max_connect_packet_size` | `number` | Maximum size in bytes of a packet the broker reads before it sends a successful CONNACK: the CONNECT and any AUTH packets of an enhanced authentication exchange. The smaller of this and `max_packet_size` applies. A larger packet closes the connection without a CONNACK, as one over `max_packet_size` does. Must be greater than 0 | `65536` (64 KiB) |
 | `topic_alias_maximum` | `number` | Maximum number of topic aliases | `65535` |
 | `retain_available` | `boolean` | Enable retained messages | `true` |
 | `maximum_qos` | `0\|1\|2` | Maximum QoS level supported | `2` |
@@ -1185,7 +1187,8 @@ Every field is optional. Any field omitted from the file falls back to the defau
   "path": "string",
   "subprotocol": "string",
   "use_tls": boolean,
-  "allowed_origins": ["string"] | null
+  "allowed_origins": ["string"] | null,
+  "health_path": "string" | null
 }
 ```
 
@@ -1196,6 +1199,7 @@ Every field is optional. Any field omitted from the file falls back to the defau
 | `subprotocol` | `string` | WebSocket subprotocol | `"mqtt"` |
 | `use_tls` | `boolean` | Use TLS for WebSocket | `false` |
 | `allowed_origins` | `string[]\|null` | Allowed Origin headers for CSWSH prevention (null = all origins allowed) | `null` |
+| `health_path` | `string\|null` | Path answered with `200 OK` (body `OK`, no body for HEAD) to HTTP GET and HEAD requests without a WebSocket upgrade, then the connection is closed; for load balancer health checks such as AWS ALB. Must start with `/` and differ from `path` (null = every request goes to the WebSocket handshake) | `null` |
 
 ### StorageConfig
 
@@ -1261,6 +1265,7 @@ The backend URL scheme must match the transport the client should use for the ba
   "quic_max_streams": number | null,
   "fallback_protocols": ["tcp" | "tls" | "quic" | "quicsecure"],
   "fallback_tcp": boolean,
+  "allow_fallback_credentials_without_tls": boolean,
   "alpn_protocols": ["string"] | null,
   "try_private": boolean,
   "clean_start": false,
@@ -1295,8 +1300,8 @@ The backend URL scheme must match the transport the client should use for the ba
 | `use_tls` | `boolean` | Use TLS when `protocol` is `"tcp"` (deprecated: set `protocol` to `"tls"`) | `false` |
 | `tls_server_name` | `string\|null` | Override TLS server name for verification | `null` |
 | `ca_file` | `string\|null` | CA certificate file for TLS verification | `null` |
-| `client_cert_file` | `string\|null` | Client certificate for mTLS | `null` |
-| `client_key_file` | `string\|null` | Client private key for mTLS | `null` |
+| `client_cert_file` | `string\|null` | Client certificate for mTLS. Requires `client_key_file`: a bridge that sets only one of the two is refused at startup | `null` |
+| `client_key_file` | `string\|null` | Client private key for mTLS. Requires `client_cert_file` | `null` |
 | `insecure` | `boolean\|null` | Disable TLS certificate verification | `false` |
 | `quic_stream_strategy` | `string\|null` | QUIC stream strategy: `"control_only"`, `"data_per_publish"` or `"data_per_topic"` | `null` (`"control_only"`) |
 | `quic_flow_headers` | `boolean\|null` | Send MQoQ flow headers over QUIC | `null` (`false`) |
@@ -1304,6 +1309,7 @@ The backend URL scheme must match the transport the client should use for the ba
 | `quic_max_streams` | `number\|null` | Maximum concurrent QUIC streams | `null` (QUIC transport default) |
 | `fallback_protocols` | `string[]` | Protocols tried in order after `protocol` fails `connection_retries` times | `[]` |
 | `fallback_tcp` | `boolean` | Try `"tcp"` after the `fallback_protocols` | `false` |
+| `allow_fallback_credentials_without_tls` | `boolean` | Allow `password` to be sent over a plain TCP fallback (`fallback_tcp`, or `"tcp"` in `fallback_protocols`) when `protocol` is encrypted. Without it a bridge with an encrypted `protocol`, a plain TCP fallback and a `password` is refused at startup. A username alone is allowed. `use_tls` makes `"tcp"` fallbacks use TLS, so they are not plain | `false` |
 | `alpn_protocols` | `string[]\|null` | ALPN protocols (e.g., `["x-amzn-mqtt-ca"]` for AWS IoT) | `null` |
 | `try_private` | `boolean` | Send bridge user property (Mosquitto compatible) | `true` |
 | `clean_start` | `boolean` | Must be `false`: the bridge acknowledges a remote message only after routing it locally, which needs a persistent session | `false` |
@@ -1636,6 +1642,11 @@ Requirements:
 - Exponential backoff: delay = initial_delay \* (multiplier ^ attempt)
 - Default: 5s -> 10s -> 20s -> 40s -> ... -> 300s (max)
 - Resets to initial delay after successful connection
+
+**Fallback Protocols and Credentials:**
+
+- After `connection_retries` failed attempts with `protocol`, the `fallback_protocols` are tried in order, then `"tcp"` when `fallback_tcp` is set
+- A plain TCP fallback from an encrypted `protocol` (`"tls"`, `"quic"`, `"quicsecure"`) would send the CONNECT password unencrypted, so a bridge configured that way with a `password` is refused at startup unless `allow_fallback_credentials_without_tls` is `true`
 
 **Backup Brokers:**
 

@@ -371,10 +371,23 @@ pub fn expiry_left(interval: u32, received_at_ms: u64) -> u32 {
     interval.saturating_sub(u32::try_from(waited).unwrap_or(u32::MAX))
 }
 
-fn expiry_deadline(interval: u32, received_at_ms: u64) -> SystemTime {
+fn expiry_deadline(topic: &str, interval: u32, received_at_ms: u64) -> SystemTime {
+    deadline_after(topic, Duration::from_millis(received_at_ms), interval)
+}
+
+fn deadline_after(topic: &str, since_epoch: Duration, interval: u32) -> SystemTime {
     SystemTime::UNIX_EPOCH
-        + Duration::from_millis(received_at_ms)
-        + Duration::from_secs(u64::from(interval))
+        .checked_add(since_epoch)
+        .and_then(|start| start.checked_add(Duration::from_secs(u64::from(interval))))
+        .unwrap_or_else(|| {
+            warn!(
+                topic,
+                since_epoch_secs = since_epoch.as_secs(),
+                interval,
+                "Stored message time is out of range, treating the message as expired"
+            );
+            SystemTime::UNIX_EPOCH
+        })
 }
 
 fn default_receive_maximum() -> u16 {
@@ -453,11 +466,24 @@ pub trait StorageBackend: Send + Sync {
         topic: &str,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 
+    fn remove_expired_retained_message(
+        &self,
+        topic: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async move { self.get_retained_message(topic).await.map(|_| ()) }
+    }
+
     /// Get all retained messages matching a topic filter
     fn get_retained_messages(
         &self,
         topic_filter: &str,
     ) -> impl std::future::Future<Output = Result<Vec<(String, RetainedMessage)>>> + Send;
+
+    fn get_all_retained_messages(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<(String, RetainedMessage)>>> + Send {
+        self.get_retained_messages("#")
+    }
 
     /// Store client session
     fn store_session(
@@ -620,7 +646,7 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails to load retained messages.
     pub async fn initialize(&self) -> Result<()> {
-        let retained_messages = self.backend.get_retained_messages("#").await?;
+        let retained_messages = self.backend.get_all_retained_messages().await?;
         let mut cache = self.retained_cache.write().await;
         for (topic, msg) in retained_messages {
             cache.insert(topic, msg);
@@ -647,23 +673,30 @@ impl<B: StorageBackend + 'static> Storage<B> {
         let cache_result = self.retained_cache.read().await.get(topic).cloned();
 
         if let Some(msg) = cache_result {
-            if msg.is_expired() {
-                if let Err(e) = self.remove_retained(topic).await {
-                    warn!("Failed to remove expired retained message for {topic}: {e}");
-                }
-                return None;
+            if !msg.is_expired() {
+                return Some(msg);
             }
-            return Some(msg);
+            let mut cache = self.retained_cache.write().await;
+            if let Some(current) = cache.get(topic).filter(|current| !current.is_expired()) {
+                return Some(current.clone());
+            }
+            cache.remove(topic);
+            drop(cache);
+            if let Err(e) = self.backend.remove_expired_retained_message(topic).await {
+                warn!("Failed to remove expired retained message for {topic}: {e}");
+            }
+            return None;
         }
 
-        if let Ok(Some(msg)) = self.backend.get_retained_message(topic).await {
-            self.retained_cache
-                .write()
-                .await
-                .insert(topic.to_string(), msg.clone());
-            Some(msg)
-        } else {
-            None
+        match self.backend.get_retained_message(topic).await {
+            Ok(Some(msg)) if !msg.is_expired() => {
+                self.retained_cache
+                    .write()
+                    .await
+                    .insert(topic.to_string(), msg.clone());
+                Some(msg)
+            }
+            _ => None,
         }
     }
 
@@ -840,11 +873,9 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails during cleanup.
     pub async fn cleanup_expired(&self) -> Result<()> {
-        let now = SystemTime::now();
-
         {
             let mut cache = self.retained_cache.write().await;
-            cache.retain(|_, msg| msg.expires_at.is_none_or(|expiry| expiry > now));
+            cache.retain(|_, msg| !msg.is_expired());
         }
 
         {
@@ -890,8 +921,11 @@ impl RetainedMessage {
     /// Recompute `expires_at` from stored fields (call after deserialization)
     pub fn recompute_expiry(&mut self) {
         if let Some(interval) = self.message_expiry_interval {
-            let stored_at = SystemTime::UNIX_EPOCH + Duration::from_secs(self.stored_at_secs);
-            self.expires_at = Some(stored_at + Duration::from_secs(u64::from(interval)));
+            self.expires_at = Some(deadline_after(
+                &self.topic,
+                Duration::from_secs(self.stored_at_secs),
+                interval,
+            ));
         }
     }
 
@@ -919,12 +953,12 @@ impl RetainedMessage {
 
     #[must_use]
     pub fn remaining_expiry_interval(&self) -> Option<u32> {
-        self.expires_at.and_then(|expiry| {
-            expiry
-                .duration_since(SystemTime::now())
-                .ok()
-                .map(|d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
-        })
+        let left = self.expires_at?.duration_since(SystemTime::now()).ok()?;
+        let left = u32::try_from(left.as_secs()).unwrap_or(u32::MAX);
+        Some(
+            self.message_expiry_interval
+                .map_or(left, |interval| left.min(interval)),
+        )
     }
 
     /// Check if message has expired
@@ -1165,8 +1199,8 @@ impl QueuedMessage {
         let received_at_ms = unix_millis_now();
         let queued_at_secs = received_at_ms / 1000;
         let message_expiry_interval = packet.properties.get_message_expiry_interval();
-        let expires_at =
-            message_expiry_interval.map(|interval| expiry_deadline(interval, received_at_ms));
+        let expires_at = message_expiry_interval
+            .map(|interval| expiry_deadline(&packet.topic_name, interval, received_at_ms));
 
         let props = V5PublishProps::from_packet(&packet);
         Self {
@@ -1222,7 +1256,7 @@ impl QueuedMessage {
         let received_at_ms = self.received_ms();
         self.expires_at = self
             .message_expiry_interval
-            .map(|interval| expiry_deadline(interval, received_at_ms));
+            .map(|interval| expiry_deadline(&self.topic, interval, received_at_ms));
     }
 
     /// Convert to `PublishPacket` for delivery
@@ -1422,7 +1456,7 @@ impl InflightMessage {
     fn resolved_expires_at(&self) -> Option<SystemTime> {
         let received_at_ms = self.received_ms();
         self.message_expiry_interval
-            .map(|interval| expiry_deadline(interval, received_at_ms))
+            .map(|interval| expiry_deadline(&self.topic, interval, received_at_ms))
     }
 
     #[must_use]
@@ -1489,6 +1523,14 @@ impl StorageBackend for DynamicStorage {
         }
     }
 
+    async fn remove_expired_retained_message(&self, topic: &str) -> Result<()> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(backend) => backend.remove_expired_retained_message(topic).await,
+            Self::Memory(backend) => backend.remove_expired_retained_message(topic).await,
+        }
+    }
+
     async fn get_retained_messages(
         &self,
         topic_filter: &str,
@@ -1497,6 +1539,14 @@ impl StorageBackend for DynamicStorage {
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(backend) => backend.get_retained_messages(topic_filter).await,
             Self::Memory(backend) => backend.get_retained_messages(topic_filter).await,
+        }
+    }
+
+    async fn get_all_retained_messages(&self) -> Result<Vec<(String, RetainedMessage)>> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(backend) => backend.get_all_retained_messages().await,
+            Self::Memory(backend) => backend.get_all_retained_messages().await,
         }
     }
 

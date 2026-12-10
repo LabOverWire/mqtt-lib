@@ -7,6 +7,7 @@ mod subscribe;
 use crate::broker::auth::AuthProvider;
 use crate::broker::config::BrokerConfig;
 use crate::broker::events::{ClientConnectEvent, ClientDisconnectEvent};
+use crate::broker::pending_connections::PendingConnection;
 use crate::broker::resource_monitor::ResourceMonitor;
 use crate::broker::router::{
     MessageRouter, Release, RoutableMessage, TakeoverNotice, ROUTE_BUDGET_MAX,
@@ -34,14 +35,49 @@ use crate::transport::PacketIo;
 use bytes::{Bytes, BytesMut};
 use mqtt5_protocol::KeepaliveConfig;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::error::Elapsed;
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::{debug, info, warn};
 
 /// Longest a new connection waits for the handler it displaced to hand the session over.
 pub(super) const HANDOFF_BOUND: Duration = Duration::from_secs(30);
+
+const SHUTDOWN_WRITE_GRACE: Duration = Duration::from_secs(1);
+
+async fn shutdown_signalled(shutdown_rx: Option<&mut broadcast::Receiver<()>>) {
+    match shutdown_rx {
+        Some(shutdown_rx) => {
+            shutdown_rx.recv().await.ok();
+        }
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) async fn write_until_deadline(
+    write: impl Future<Output = Result<()>>,
+    write_deadline: Instant,
+    shutdown_deadline: Option<Instant>,
+    shutdown_rx: Option<&mut broadcast::Receiver<()>>,
+) -> (std::result::Result<Result<()>, Elapsed>, Option<Instant>) {
+    tokio::pin!(write);
+    if let Some(shutdown_deadline) = shutdown_deadline {
+        let written = timeout_at(write_deadline.min(shutdown_deadline), write).await;
+        return (written, Some(shutdown_deadline));
+    }
+    tokio::select! {
+        biased;
+        written = timeout_at(write_deadline, &mut write) => (written, None),
+        () = shutdown_signalled(shutdown_rx) => {
+            let shutdown_deadline = Instant::now() + SHUTDOWN_WRITE_GRACE;
+            let written = timeout_at(write_deadline.min(shutdown_deadline), write).await;
+            (written, Some(shutdown_deadline))
+        }
+    }
+}
 
 /// Why the packet loop returned.
 #[derive(Debug)]
@@ -121,7 +157,9 @@ pub struct ClientHandler {
     pub(super) storage: Option<Arc<DynamicStorage>>,
     pub(super) stats: Arc<BrokerStats>,
     pub(super) resource_monitor: Arc<ResourceMonitor>,
-    pub(super) shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+    pub(super) shutdown_rx: Option<broadcast::Receiver<()>>,
+    pub(super) shutdown_deadline: Option<Instant>,
+    pub(super) pending_connection: Option<PendingConnection>,
     pub(super) client_id: Option<String>,
     pub(super) user_id: Option<String>,
     /// The roles this connection's credentials gave it.
@@ -200,7 +238,7 @@ impl ClientHandler {
         storage: Option<Arc<DynamicStorage>>,
         stats: Arc<BrokerStats>,
         resource_monitor: Arc<ResourceMonitor>,
-        shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+        shutdown_rx: broadcast::Receiver<()>,
     ) -> Self {
         Self::new_with_external_packets(
             transport,
@@ -226,7 +264,7 @@ impl ClientHandler {
         storage: Option<Arc<DynamicStorage>>,
         stats: Arc<BrokerStats>,
         resource_monitor: Arc<ResourceMonitor>,
-        shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+        shutdown_rx: broadcast::Receiver<()>,
         external_packet_rx: Option<mpsc::Receiver<ExternalInput>>,
     ) -> Self {
         let (qos1_tx, qos1_rx) = mpsc::channel(config.client_channel_capacity);
@@ -243,7 +281,9 @@ impl ClientHandler {
             storage,
             stats,
             resource_monitor,
-            shutdown_rx,
+            shutdown_rx: Some(shutdown_rx),
+            shutdown_deadline: None,
+            pending_connection: None,
             client_id: None,
             user_id: None,
             roles: Vec::new(),
@@ -312,6 +352,12 @@ impl ClientHandler {
     #[must_use]
     pub fn with_skip_bridge_forwarding(mut self, skip: bool) -> Self {
         self.skip_bridge_forwarding = skip;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_pending_connection(mut self, pending: PendingConnection) -> Self {
+        self.pending_connection = Some(pending);
         self
     }
 
@@ -542,22 +588,42 @@ impl ClientHandler {
             "Waiting for CONNECT packet with {}s timeout",
             connect_timeout.as_secs()
         );
-        let negotiated = timeout(connect_timeout, self.negotiate_connect()).await;
+        let mut shutdown_rx = self.shutdown_rx.take();
+        let negotiated = tokio::select! {
+            biased;
+            () = shutdown_signalled(shutdown_rx.as_mut()) => None,
+            negotiated = timeout(connect_timeout, self.negotiate_connect()) => Some(negotiated),
+        };
+        self.shutdown_rx = shutdown_rx;
+        self.pending_connection = None;
         let completed = match negotiated {
-            Ok(Ok(accepted)) => self.complete_connect(accepted).await,
-            Ok(Err(e)) => Err(e),
-            Err(_) => {
+            None => {
+                self.begin_shutdown();
+                Err(MqttError::ServerShuttingDown)
+            }
+            Some(Ok(Ok(accepted))) => self.complete_connect(accepted).await,
+            Some(Ok(Err(e))) => Err(e),
+            Some(Err(_)) => {
                 warn!("Connect timeout from {}", self.client_addr);
                 return Err(MqttError::Timeout);
             }
         };
         if let Err(e) = completed {
-            if e.to_string().contains("Connection closed") {
-                info!("Client disconnected during connect phase: {e}");
-                tracing::debug!("Connection closed error details: {e:?}");
-            } else {
-                warn!("Connect error: {e}");
-                tracing::debug!("Connect error details: {e:?}");
+            match &e {
+                MqttError::ServerShuttingDown => {
+                    debug!(
+                        "Closing {} before CONNACK: broker shutting down",
+                        self.client_addr
+                    );
+                }
+                e if e.to_string().contains("Connection closed") => {
+                    info!("Client disconnected during connect phase: {e}");
+                    tracing::debug!("Connection closed error details: {e:?}");
+                }
+                e => {
+                    warn!("Connect error: {e}");
+                    tracing::debug!("Connect error details: {e:?}");
+                }
             }
             return Err(e);
         }
@@ -788,17 +854,55 @@ impl ClientHandler {
             }
         }
         let write_timeout = self.write_timeout();
+        let write_deadline = Instant::now() + write_timeout;
         let packet_name = packet.packet_type_name();
-        timeout(write_timeout, self.transport.write_packet(packet))
-            .await
-            .map_err(|_| {
-                warn!(
-                    packet = packet_name,
-                    timeout = ?write_timeout,
-                    "Transport write stalled; treating the client as gone"
-                );
-                MqttError::Timeout
-            })?
+        let (written, shutdown_deadline) = write_until_deadline(
+            self.transport.write_packet(packet),
+            write_deadline,
+            self.shutdown_deadline,
+            self.shutdown_rx.as_mut(),
+        )
+        .await;
+        self.shutdown_deadline = shutdown_deadline;
+        written.map_err(|_| self.write_stalled(packet_name, write_timeout))?
+    }
+
+    pub(super) fn write_stalled(&self, packet: &str, write_timeout: Duration) -> MqttError {
+        if self.shutdown_deadline.is_some() {
+            warn!(
+                packet,
+                "Transport write did not finish before shutdown; closing the connection"
+            );
+            MqttError::ServerShuttingDown
+        } else {
+            warn!(
+                packet,
+                timeout = ?write_timeout,
+                "Transport write stalled; treating the client as gone"
+            );
+            MqttError::Timeout
+        }
+    }
+
+    fn begin_shutdown(&mut self) {
+        self.shutdown_deadline
+            .get_or_insert_with(|| Instant::now() + SHUTDOWN_WRITE_GRACE);
+    }
+
+    pub(super) fn refuse_connect_at_shutdown(&mut self) -> Result<()> {
+        let signalled = self.shutdown_rx.as_mut().is_some_and(|shutdown_rx| {
+            !matches!(
+                shutdown_rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            )
+        });
+        if signalled {
+            self.begin_shutdown();
+        }
+        match self.shutdown_deadline {
+            Some(_) => Err(MqttError::ServerShuttingDown),
+            None => Ok(()),
+        }
     }
 
     fn packet_properties_mut(packet: &mut Packet) -> Option<&mut Properties> {
@@ -831,7 +935,7 @@ impl ClientHandler {
     }
 
     async fn negotiate_connect(&mut self) -> Result<PendingConnect> {
-        let max_size = self.max_packet_size();
+        let max_size = self.config.connect_packet_limit();
         let packet = Self::read_control_packet(
             &mut self.transport,
             5,
@@ -863,7 +967,6 @@ impl ClientHandler {
             return Ok(accepted);
         }
         loop {
-            let max_size = self.max_packet_size();
             let packet = Self::read_control_packet(
                 &mut self.transport,
                 self.protocol_version,
@@ -1047,6 +1150,10 @@ impl ClientHandler {
         let queue = self.queue.clone();
 
         loop {
+            if self.shutdown_deadline.is_some() {
+                self.send_shutting_down().await;
+                return Ok(LoopExit::Shutdown);
+            }
             let (delivering, window_open) = self.delivery_gates();
             let flow_deadline = self.flow_deadline;
             tokio::select! {
@@ -1130,9 +1237,8 @@ impl ClientHandler {
                     return Ok(LoopExit::TakenOver(notice));
                 }
 
-                _ = self.shutdown_rx.recv() => {
-                    self.send_shutting_down().await;
-                    return Ok(LoopExit::Shutdown);
+                () = shutdown_signalled(self.shutdown_rx.as_mut()) => {
+                    self.begin_shutdown();
                 }
             }
         }

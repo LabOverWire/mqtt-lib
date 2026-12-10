@@ -12,11 +12,11 @@ use crate::error::{MqttError, Result};
 use crate::validation::topic_matches_filter;
 use serde_json;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, info, warn};
 
 /// How long an inflight or queued row may sit unwritten so that its remove can cancel it.
@@ -53,24 +53,61 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 const STORAGE_VERSION: &str = "2";
 const LEGACY_STORAGE_VERSION: &str = "1";
 
+enum WriterRequest {
+    Flush(oneshot::Sender<()>),
+    Shutdown(oneshot::Sender<()>),
+}
+
+impl WriterRequest {
+    fn into_reply(self) -> oneshot::Sender<()> {
+        match self {
+            Self::Flush(done) | Self::Shutdown(done) => done,
+        }
+    }
+}
+
+struct DirectoryLock(std::fs::File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.unlock() {
+            warn!("Failed to release storage directory lock: {e}");
+        }
+    }
+}
+
 /// File-based storage backend; session writes are group-committed to one log
 pub struct FileBackend {
-    directory_lock: Option<std::fs::File>,
+    directory_lock: Option<Arc<DirectoryLock>>,
     retained_dir: PathBuf,
+    retained_expiry: RwLock<()>,
     queues_dir: PathBuf,
     inflight_dir: PathBuf,
     sessions: SessionLog,
     queues: QueueRegistry,
     write_behind: Arc<WriteBehind>,
-    queue_flush: mpsc::Sender<oneshot::Sender<()>>,
+    queue_writer: mpsc::Sender<WriterRequest>,
+    final_batch_taken: Arc<AtomicBool>,
 }
 
 impl Drop for FileBackend {
     fn drop(&mut self) {
-        if let Some(lock) = &self.directory_lock {
-            if let Err(e) = lock.unlock() {
-                warn!("Failed to release storage directory lock: {e}");
+        if self.final_batch_taken.load(Ordering::Acquire) || self.queue_writer.is_closed() {
+            let unwritten = self.write_behind.take_batch();
+            let (queued, inflight) = (unwritten.queue.len(), unwritten.inflight.len());
+            if queued + inflight > 0 {
+                warn!(
+                    queued,
+                    inflight,
+                    "Storage writes issued after the queue writer stopped were not persisted"
+                );
             }
+        } else if self
+            .directory_lock
+            .as_ref()
+            .is_some_and(|lock| Arc::strong_count(lock) > 1)
+        {
+            debug!("Storage directory stays locked until the queue writer finishes");
         }
     }
 }
@@ -93,7 +130,9 @@ impl FileBackend {
         limits: QueueLimits,
     ) -> Result<Self> {
         let base_dir = base_dir.as_ref().to_path_buf();
-        let directory_lock = Self::lock_storage_dir(&base_dir).await?;
+        let directory_lock = Self::lock_storage_dir(&base_dir)
+            .await?
+            .map(|lock| Arc::new(DirectoryLock(lock)));
         let retained_dir = base_dir.join("retained");
         let sessions_dir = base_dir.join("sessions");
         let queues_dir = base_dir.join("queues");
@@ -112,23 +151,28 @@ impl FileBackend {
         }
 
         let write_behind = Arc::new(WriteBehind::default());
-        let (flush_tx, flush_rx) = mpsc::channel(4);
+        let (writer_tx, writer_rx) = mpsc::channel(4);
+        let final_batch_taken = Arc::new(AtomicBool::new(false));
         tokio::spawn(Self::run_queue_writer(
             queues_dir.clone(),
             inflight_dir.clone(),
             Arc::clone(&write_behind),
-            flush_rx,
+            writer_rx,
+            directory_lock.clone(),
+            Arc::clone(&final_batch_taken),
         ));
 
         let backend = Self {
             directory_lock,
             retained_dir,
+            retained_expiry: RwLock::new(()),
             queues_dir,
             inflight_dir,
             sessions,
             queues: QueueRegistry::new(limits, Some(Arc::clone(&write_behind))),
             write_behind,
-            queue_flush: flush_tx,
+            queue_writer: writer_tx,
+            final_batch_taken,
         };
         backend.scan_queues().await?;
 
@@ -238,27 +282,47 @@ impl FileBackend {
         queues_dir: PathBuf,
         inflight_dir: PathBuf,
         write_behind: Arc<WriteBehind>,
-        mut flushes: mpsc::Receiver<oneshot::Sender<()>>,
+        mut requests: mpsc::Receiver<WriterRequest>,
+        directory_lock: Option<Arc<DirectoryLock>>,
+        final_batch_taken: Arc<AtomicBool>,
     ) {
         let mut settle = tokio::time::interval(INFLIGHT_SETTLE);
         settle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            let flush_reply = tokio::select! {
-                flush = flushes.recv() => match flush {
-                    Some(done) => Some(done),
-                    None => break,
+        let shutdown_reply = loop {
+            let request = tokio::select! {
+                request = requests.recv() => match request {
+                    Some(request) => Some(request),
+                    None => break None,
                 },
                 () = write_behind.filled() => None,
                 _ = settle.tick() => None,
             };
-            Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
-            if let Some(done) = flush_reply {
-                if done.send(()).is_err() {
-                    debug!("Flush requester stopped waiting");
+            match request {
+                Some(WriterRequest::Shutdown(done)) => break Some(done),
+                Some(WriterRequest::Flush(done)) => {
+                    Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
+                    if done.send(()).is_err() {
+                        debug!("Flush requester stopped waiting");
+                    }
+                }
+                None => {
+                    Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
                 }
             }
+        };
+        let final_batch = write_behind.take_batch();
+        final_batch_taken.store(true, Ordering::Release);
+        Self::write_out(&queues_dir, &inflight_dir, final_batch).await;
+        requests.close();
+        drop(directory_lock);
+        let waiting = shutdown_reply
+            .into_iter()
+            .chain(std::iter::from_fn(|| requests.try_recv().ok()).map(WriterRequest::into_reply));
+        for done in waiting {
+            if done.send(()).is_err() {
+                debug!("Requester stopped waiting for the queue writer to finish");
+            }
         }
-        Self::write_out(&queues_dir, &inflight_dir, write_behind.take_batch()).await;
     }
 
     async fn write_out(queues_dir: &Path, inflight_dir: &Path, batch: WriteBatch) {
@@ -378,7 +442,28 @@ impl FileBackend {
     /// # Errors
     /// Never fails; session writes are durable before they are acknowledged.
     pub async fn shutdown(&self) -> Result<()> {
-        self.flush_queue_writes().await;
+        let (done_tx, done_rx) = oneshot::channel();
+        let replied = self
+            .queue_writer
+            .send(WriterRequest::Shutdown(done_tx))
+            .await
+            .is_ok()
+            && done_rx.await.is_ok();
+        if replied {
+            return Ok(());
+        }
+        let unwritten = self.write_behind.pending_writes();
+        match (unwritten, self.final_batch_taken.load(Ordering::Acquire)) {
+            (0, _) => debug!("Queue writer already stopped; nothing is left to write"),
+            (_, true) => warn!(
+                unwritten,
+                "Storage writes issued after the queue writer shut down are not persisted"
+            ),
+            (_, false) => warn!(
+                unwritten,
+                "Queue writer stopped before its shutdown flush; unwritten storage writes are not persisted"
+            ),
+        }
         Ok(())
     }
 
@@ -433,8 +518,19 @@ impl FileBackend {
     /// Waits until every queued-message write and delete issued so far has reached disk.
     pub async fn flush_queue_writes(&self) {
         let (done_tx, done_rx) = oneshot::channel();
-        if self.queue_flush.send(done_tx).await.is_ok() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx).await;
+        if self
+            .queue_writer
+            .send(WriterRequest::Flush(done_tx))
+            .await
+            .is_err()
+        {
+            debug!("Queue writer has stopped; nothing to flush");
+            return;
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(5), done_rx).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => debug!("Queue writer stopped before the flush finished"),
+            Err(_) => warn!("Queue flush did not finish within 5 s"),
         }
     }
 
@@ -683,6 +779,76 @@ impl FileBackend {
         );
     }
 
+    fn retained_path(&self, topic: &str) -> PathBuf {
+        self.retained_dir
+            .join(format!("{}.json", Self::topic_to_filename(topic)))
+    }
+
+    async fn read_retained(&self, path: PathBuf) -> Result<Option<RetainedMessage>> {
+        Ok(self
+            .read_file::<RetainedMessage>(path)
+            .await?
+            .map(|mut message| {
+                message.recompute_expiry();
+                message
+            }))
+    }
+
+    async fn read_retained_where(
+        &self,
+        wanted: impl Fn(&str) -> bool + Send,
+    ) -> Result<Vec<(String, RetainedMessage)>> {
+        let files = self.list_files(&self.retained_dir, "json").await?;
+        let mut messages = Vec::new();
+
+        for file_path in files {
+            if let Some(filename) = file_path.file_stem().and_then(|s| s.to_str()) {
+                let topic = Self::filename_to_topic(filename);
+
+                if wanted(&topic) {
+                    match self.read_retained(file_path.clone()).await {
+                        Ok(Some(message)) if !message.is_expired() => {
+                            messages.push((topic, message));
+                        }
+                        Ok(_) => {}
+                        Err(e) => warn!(
+                            file = %file_path.display(),
+                            "Skipping unreadable retained message: {e}"
+                        ),
+                    }
+                }
+            }
+        }
+
+        Ok(messages)
+    }
+
+    async fn delete_retained_file(path: &Path) -> Result<()> {
+        match fs::remove_file(path).await {
+            Ok(()) => {
+                debug!("Removed retained message file {}", path.display());
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(MqttError::Io(format!(
+                "Failed to remove retained message file: {e}"
+            ))),
+        }
+    }
+
+    async fn remove_retained_if_expired(&self, path: &Path) -> Result<bool> {
+        let exclusive = self.retained_expiry.write().await;
+        let expired = self
+            .read_retained(path.to_path_buf())
+            .await?
+            .is_some_and(|message| message.is_expired());
+        if expired {
+            Self::delete_retained_file(path).await?;
+        }
+        drop(exclusive);
+        Ok(expired)
+    }
+
     async fn list_files(&self, dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
         let mut files = Vec::new();
 
@@ -752,68 +918,43 @@ impl FileBackend {
 
 impl StorageBackend for FileBackend {
     async fn store_retained_message(&self, topic: &str, message: RetainedMessage) -> Result<()> {
-        let filename = format!("{}.json", Self::topic_to_filename(topic));
-        let path = self.retained_dir.join(filename);
-
-        debug!("Storing retained message for topic: {}", topic);
-        self.write_file_atomic(path, &message).await?;
-
-        Ok(())
+        let shared = self.retained_expiry.read().await;
+        debug!("Storing retained message for topic: {topic}");
+        let written = self
+            .write_file_atomic(self.retained_path(topic), &message)
+            .await;
+        drop(shared);
+        written
     }
 
     async fn get_retained_message(&self, topic: &str) -> Result<Option<RetainedMessage>> {
-        let filename = format!("{}.json", Self::topic_to_filename(topic));
-        let path = self.retained_dir.join(filename);
-
-        let message: Option<RetainedMessage> = self.read_file(path).await?;
-
-        // Check if message has expired
-        if let Some(ref msg) = message {
-            if msg.is_expired() {
-                self.remove_retained_message(topic).await?;
-                return Ok(None);
+        let path = self.retained_path(topic);
+        match self.read_retained(path.clone()).await? {
+            Some(message) if message.is_expired() => {
+                self.remove_retained_if_expired(&path).await?;
+                Ok(None)
             }
+            message => Ok(message),
         }
-
-        Ok(message)
     }
 
     async fn remove_retained_message(&self, topic: &str) -> Result<()> {
-        let filename = format!("{}.json", Self::topic_to_filename(topic));
-        let path = self.retained_dir.join(filename);
-
-        if path.exists() {
-            fs::remove_file(&path).await.map_err(|e| {
-                MqttError::Io(format!("Failed to remove retained message file: {e}"))
-            })?;
-            debug!("Removed retained message for topic: {}", topic);
-        }
-
-        Ok(())
+        let shared = self.retained_expiry.read().await;
+        let removed = Self::delete_retained_file(&self.retained_path(topic)).await;
+        drop(shared);
+        removed
     }
 
     async fn get_retained_messages(
         &self,
         topic_filter: &str,
     ) -> Result<Vec<(String, RetainedMessage)>> {
-        let files = self.list_files(&self.retained_dir, "json").await?;
-        let mut messages = Vec::new();
+        self.read_retained_where(|topic| topic_matches_filter(topic, topic_filter))
+            .await
+    }
 
-        for file_path in files {
-            if let Some(filename) = file_path.file_stem().and_then(|s| s.to_str()) {
-                let topic = Self::filename_to_topic(filename);
-
-                if topic_matches_filter(&topic, topic_filter) {
-                    if let Some(message) = self.read_file::<RetainedMessage>(file_path).await? {
-                        if !message.is_expired() {
-                            messages.push((topic, message));
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(messages)
+    async fn get_all_retained_messages(&self) -> Result<Vec<(String, RetainedMessage)>> {
+        self.read_retained_where(|_| true).await
     }
 
     async fn store_session(&self, session: ClientSession) -> Result<()> {
@@ -980,23 +1121,32 @@ impl StorageBackend for FileBackend {
     async fn cleanup_expired(&self) -> Result<()> {
         let mut removed_count = 0;
 
-        // Clean expired retained messages
         let retained_files = self.list_files(&self.retained_dir, "json").await?;
         for file_path in retained_files {
-            if let Some(message) = self.read_file::<RetainedMessage>(file_path.clone()).await? {
-                if message.is_expired() {
-                    if let Err(e) = fs::remove_file(&file_path).await {
-                        warn!("Failed to remove expired retained message: {e}");
-                    } else {
-                        removed_count += 1;
-                    }
+            let expired = match self.read_retained(file_path.clone()).await {
+                Ok(message) => message.is_some_and(|message| message.is_expired()),
+                Err(e) => {
+                    warn!(
+                        file = %file_path.display(),
+                        "Failed to read retained message during expiry cleanup: {e}"
+                    );
+                    continue;
                 }
+            };
+            if !expired {
+                continue;
+            }
+            match self.remove_retained_if_expired(&file_path).await {
+                Ok(true) => removed_count += 1,
+                Ok(false) => {}
+                Err(e) => warn!(
+                    file = %file_path.display(),
+                    "Failed to remove expired retained message: {e}"
+                ),
             }
         }
 
         for queue in self.queues.handles() {
-            // Scanned entries carry their expiry in memory (recorded during scan_queues), so
-            // purge_expired covers them too; no per-tick re-read of every queued file.
             removed_count += queue.purge_expired();
         }
         self.queues.evict_idle();
@@ -1075,7 +1225,7 @@ mod tests {
             let taken = queue.take(2).await;
             assert_eq!(topics(&taken), ["q/a", "q/b"]);
             queue.requeue_front(vec![queued("persist", "r1"), queued("persist", "r2")]);
-            backend.flush_queue_writes().await;
+            backend.shutdown().await.unwrap();
         }
         let reopened = FileBackend::new(dir.path()).await.unwrap();
         let queue = reopened.queue_handle("persist");
@@ -1084,6 +1234,49 @@ mod tests {
         assert_eq!(topics(&taken), ["q/r1", "q/r2", "q/c", "q/d", "q/e"]);
         queue.push(queued("persist", "after"));
         assert!(queue.next_seq() > SEQ_FLOOR);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_shut_down_backend_releases_the_directory_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FileBackend::new(dir.path()).await.unwrap();
+        backend
+            .queue_handle("closing")
+            .push(queued("closing", "last"));
+        backend.shutdown().await.unwrap();
+        drop(backend);
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(".lock"))
+            .unwrap();
+        let attempt = lock.try_lock();
+        let written =
+            std::fs::read_dir(dir.path().join("queues").join("closing")).map_or(0, Iterator::count);
+        assert!(
+            attempt.is_ok() && written == 1,
+            "lock attempt {attempt:?}, queue files written {written}"
+        );
+    }
+
+    #[tokio::test]
+    async fn writes_after_shutdown_return_without_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FileBackend::new(dir.path()).await.unwrap();
+        backend.shutdown().await.unwrap();
+        backend.queue_handle("late").push(queued("late", "after"));
+        let flushed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            backend.flush_queue_writes().await;
+            backend.shutdown().await
+        })
+        .await;
+        assert!(
+            matches!(flushed, Ok(Ok(()))),
+            "flush and shutdown after shutdown must return at once: {flushed:?}"
+        );
+        assert!(
+            !dir.path().join("queues").join("late").exists(),
+            "a write issued after shutdown reached disk"
+        );
     }
 
     #[tokio::test]
@@ -1110,7 +1303,7 @@ mod tests {
                 queue.push(message(tag));
             }
             assert_eq!(queue.count(), 5);
-            backend.flush_queue_writes().await;
+            backend.shutdown().await.unwrap();
         }
         let reopened = FileBackend::with_queue_limits(dir.path(), limits)
             .await

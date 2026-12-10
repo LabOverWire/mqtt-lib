@@ -24,7 +24,7 @@ use crate::telemetry::propagation;
 
 use crate::broker::router::RoutableMessage;
 
-use super::{ClientHandler, InflightPublish};
+use super::{write_until_deadline, ClientHandler, InflightPublish};
 
 impl ClientHandler {
     #[cfg(feature = "opentelemetry")]
@@ -704,16 +704,19 @@ impl ClientHandler {
             }
         }
         let write_timeout = self.write_timeout();
-        tokio::time::timeout(write_timeout, self.write_publish_bytes(&topic_name, qos))
-            .await
-            .map_err(|_| {
-                warn!(
-                    topic = %topic_name,
-                    timeout = ?write_timeout,
-                    "Transport write stalled; treating the client as gone"
-                );
-                MqttError::Timeout
-            })??;
+        let write_deadline = tokio::time::Instant::now() + write_timeout;
+        let shutdown_deadline = self.shutdown_deadline;
+        let mut shutdown_rx = self.shutdown_rx.take();
+        let (written, shutdown_deadline) = write_until_deadline(
+            self.write_publish_bytes(&topic_name, qos),
+            write_deadline,
+            shutdown_deadline,
+            shutdown_rx.as_mut(),
+        )
+        .await;
+        self.shutdown_rx = shutdown_rx;
+        self.shutdown_deadline = shutdown_deadline;
+        written.map_err(|_| self.write_stalled("PUBLISH", write_timeout))??;
         self.stats.publish_sent(payload_size);
         Ok(())
     }

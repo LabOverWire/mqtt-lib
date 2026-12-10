@@ -180,10 +180,17 @@ impl MqttClient {
         async move { connected.load(std::sync::atomic::Ordering::SeqCst) }
     }
 
+    #[cfg(feature = "broker")]
     pub(crate) async fn subscription_identifiers_available(&self) -> bool {
         self.inner.read().await.subscription_identifiers_available()
     }
 
+    #[cfg(feature = "broker")]
+    pub(crate) async fn pubrels_awaiting_pubcomp(&self) -> Vec<u16> {
+        self.inner.read().await.pubrels_awaiting_pubcomp().await
+    }
+
+    #[cfg(feature = "broker")]
     pub(crate) async fn forget_ack_subscriptions(&self) {
         self.inner
             .read()
@@ -415,7 +422,7 @@ impl MqttClient {
         tracing::info!(client_id = %client_id, "Initiating MQTT disconnect");
 
         let mut inner = Arc::clone(&self.inner).write_owned().await;
-        drop(request);
+        request.carry_out();
         inner.automatic_reconnect_lifecycle = AutomaticReconnectLifecycle::Stopped;
         self.monitor_wakeup.notify_one();
         let callbacks = Arc::clone(&self.connection_event_callbacks);
@@ -1158,7 +1165,7 @@ impl MqttClient {
     pub async fn disconnect_abnormally(&self) -> Result<()> {
         let request = self.disconnect_requests.begin_abnormal();
         let mut inner = self.inner.write().await;
-        drop(request);
+        request.carry_out();
         inner.disconnect_with_packet(false).await
     }
 

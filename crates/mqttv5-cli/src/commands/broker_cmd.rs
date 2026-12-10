@@ -285,15 +285,18 @@ fn build_example_config() -> BrokerConfig {
         AuthConfig, AuthMethod, ChangeOnlyDeliveryConfig, QuicConfig, RateLimitConfig,
         StorageBackend, StorageConfig, TlsConfig, WebSocketConfig,
     };
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
     BrokerConfig {
         bind_addresses: vec![
-            "0.0.0.0:1883".parse().unwrap(),
-            "[::]:1883".parse().unwrap(),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 1883)),
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 1883)),
         ],
         max_clients: 10000,
+        max_pending_connections: None,
         session_expiry_interval: BrokerConfig::default().session_expiry_interval,
         max_packet_size: 268_435_456,
+        max_connect_packet_size: 65_536,
         topic_alias_maximum: 65535,
         retain_available: true,
         maximum_qos: 2,
@@ -326,28 +329,19 @@ fn build_example_config() -> BrokerConfig {
             ca_file: None,
             require_client_cert: false,
             bind_addresses: vec![
-                "0.0.0.0:8883".parse().unwrap(),
-                "[::]:8883".parse().unwrap(),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8883)),
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 8883)),
             ],
         }),
-        websocket_config: Some(WebSocketConfig {
-            bind_addresses: vec![
-                "0.0.0.0:8080".parse().unwrap(),
-                "[::]:8080".parse().unwrap(),
-            ],
-            path: "/mqtt".to_string(),
-            subprotocol: "mqtt".to_string(),
-            use_tls: false,
-        }),
-        websocket_tls_config: Some(WebSocketConfig {
-            bind_addresses: vec![
-                "0.0.0.0:8443".parse().unwrap(),
-                "[::]:8443".parse().unwrap(),
-            ],
-            path: "/mqtt".to_string(),
-            subprotocol: "mqtt".to_string(),
-            use_tls: true,
-        }),
+        websocket_config: Some(WebSocketConfig::new()),
+        websocket_tls_config: Some(
+            WebSocketConfig::new()
+                .with_bind_addresses(vec![
+                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8443)),
+                    SocketAddr::from((Ipv6Addr::UNSPECIFIED, 8443)),
+                ])
+                .with_tls(true),
+        ),
         quic_config: Some(QuicConfig::new(
             PathBuf::from("/path/to/server.crt"),
             PathBuf::from("/path/to/server.key"),

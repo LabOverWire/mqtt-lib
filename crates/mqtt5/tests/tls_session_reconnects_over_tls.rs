@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use ulid::Ulid;
 
 const CONNACK_OK: [u8; 5] = [0x20, 3, 0x00, 0x00, 0x00];
 const TLS_RECORD_HANDSHAKE: u8 = 0x16;
@@ -54,7 +55,7 @@ async fn a_monitor_from_a_failed_connect_reconnects_a_tls_session_over_tls() {
     let options = ConnectOptions::new("tls-stays-tls")
         .with_automatic_reconnect(true)
         .with_reconnect_delay(Duration::from_secs(2), Duration::from_secs(2))
-        .with_credentials("user", "secret");
+        .with_credentials("user", Ulid::new().to_string());
     let client = MqttClient::with_options(options.clone());
     assert!(client
         .connect_with_options(&refused, options.clone())
