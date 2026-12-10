@@ -1670,24 +1670,11 @@ impl BridgeConnection {
             publish.properties.inject_sender(None);
             publish.properties.inject_client_id(None);
 
-            let identified: Vec<&IngressFilter> = filters
-                .iter()
-                .filter(|filter| ids.contains(&filter.identifier))
-                .collect();
-            let selected: Vec<&IngressFilter> = if identified.is_empty() {
-                if ids.is_empty() {
-                    if !noted_missing_ids.swap(true, Ordering::Relaxed) {
-                        debug!(
-                            bridge = %bridge_name,
-                            "Remote sends no subscription identifiers; routing by topic"
-                        );
-                    }
-                } else {
+            let selected: Vec<&IngressFilter> = if ids.is_empty() {
+                if !noted_missing_ids.swap(true, Ordering::Relaxed) {
                     debug!(
                         bridge = %bridge_name,
-                        topic = %publish.topic_name,
-                        ?ids,
-                        "Subscription identifiers name no current filter; routing by topic"
+                        "Remote sends no subscription identifiers; routing by topic"
                     );
                 }
                 filters
@@ -1698,8 +1685,19 @@ impl BridgeConnection {
                     })
                     .collect()
             } else {
-                identified
+                filters
+                    .iter()
+                    .filter(|filter| ids.contains(&filter.identifier))
+                    .collect()
             };
+            if selected.is_empty() && !ids.is_empty() {
+                debug!(
+                    bridge = %bridge_name,
+                    topic = %publish.topic_name,
+                    ?ids,
+                    "Subscription identifiers name no current filter; dropping remote delivery"
+                );
+            }
             let mappings: Vec<&TopicMappingCore> = selected
                 .into_iter()
                 .flat_map(|filter| filter.mappings.iter())
