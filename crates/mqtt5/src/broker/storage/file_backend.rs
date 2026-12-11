@@ -703,6 +703,14 @@ impl FileBackend {
             })
     }
 
+    fn stored_retained_topic(path: &Path) -> Option<String> {
+        std::fs::read(path)
+            .ok()
+            .and_then(|data| serde_json::from_slice::<RetainedMessage>(&data).ok())
+            .map(|message| message.topic)
+            .filter(|topic| is_valid_topic_name(topic))
+    }
+
     async fn rename_retained_files(retained_dir: PathBuf) -> Result<usize> {
         tokio::task::spawn_blocking(move || Self::rename_retained_files_blocking(&retained_dir))
             .await
@@ -734,9 +742,10 @@ impl FileBackend {
             if Self::is_hashed_retained_file(&path) {
                 continue;
             }
-            let Some(topic) = Self::retained_topic(&path) else {
+            let Some(named_topic) = Self::retained_topic(&path) else {
                 continue;
             };
+            let topic = Self::stored_retained_topic(&path).unwrap_or(named_topic);
             let target = retained_dir.join(format!("{}.json", Self::retained_file_stem(&topic)));
             if target == path {
                 continue;
