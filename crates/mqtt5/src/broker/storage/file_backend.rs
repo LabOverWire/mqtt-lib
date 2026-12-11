@@ -553,6 +553,11 @@ impl FileBackend {
     async fn check_storage_version(base_dir: &Path) -> Result<StoredVersion> {
         let version_file = base_dir.join(".storage_version");
 
+        if !version_file.exists() && base_dir.join("retained").exists() {
+            info!("Storage has retained files but no version; migrating it to {STORAGE_VERSION}");
+            return Ok(StoredVersion::CaseFoldedNames);
+        }
+
         if !version_file.exists() {
             fs::create_dir_all(base_dir).await.map_err(|e| {
                 MqttError::Configuration(format!("Failed to create storage dir: {e}"))
