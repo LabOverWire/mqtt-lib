@@ -941,7 +941,7 @@ impl BridgeConnection {
             }
             Err(e) => {
                 warn!("Failed to connect to primary broker: {e}");
-                self.update_error_stats(e).await;
+                self.update_tls_error_stats(e).await;
             }
         }
 
@@ -957,8 +957,8 @@ impl BridgeConnection {
                     return Ok(ConnectedBroker::Backup(idx));
                 }
                 Err(e) => {
-                    warn!("Failed to connect to backup broker {}: {}", backup, e);
-                    self.update_error_stats(e).await;
+                    warn!("Failed to connect to backup broker {backup}: {e}");
+                    self.update_tls_error_stats(e).await;
                 }
             }
         }
@@ -968,19 +968,24 @@ impl BridgeConnection {
         ))
     }
 
-    async fn connect_tls_to(
-        &self,
-        address: &str,
-        options: &ConnectOptions,
-    ) -> std::result::Result<(), String> {
+    async fn update_tls_error_stats(&self, error: BridgeError) {
+        match error {
+            BridgeError::ConnectionFailed(message) => self.update_error_stats(message).await,
+            BridgeError::ConfigurationError(_) => {
+                self.update_configuration_error_stats(error.to_string())
+                    .await;
+            }
+            other => self.update_error_stats(other.to_string()).await,
+        }
+    }
+
+    async fn connect_tls_to(&self, address: &str, options: &ConnectOptions) -> Result<()> {
         let addrs = Self::resolve(address)
             .await
-            .map_err(|e| format!("Invalid address: {e}"))?;
+            .map_err(|e| BridgeError::ConnectionFailed(format!("Invalid address: {e}")))?;
         let mut last_error = "Could not resolve address".to_string();
         for addr in addrs {
-            let tls_config = self
-                .build_tls_config(address, addr)
-                .map_err(|e| e.to_string())?;
+            let tls_config = self.build_tls_config(address, addr)?;
             match self
                 .client
                 .connect_with_tls_and_options(tls_config, options.clone())
@@ -994,7 +999,7 @@ impl BridgeConnection {
                 Err(e) => last_error = e.to_string(),
             }
         }
-        Err(last_error)
+        Err(BridgeError::ConnectionFailed(last_error))
     }
 
     /// Attempts to connect without TLS to primary and backup brokers
