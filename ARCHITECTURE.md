@@ -197,7 +197,7 @@ Custom event handlers via `BrokerEventHandler` trait:
 | `on_client_connect` | `ClientConnectEvent` | Client CONNECT packet accepted |
 | `on_client_subscribe` | `ClientSubscribeEvent` | Client SUBSCRIBE processed |
 | `on_client_unsubscribe` | `ClientUnsubscribeEvent` | Client UNSUBSCRIBE processed |
-| `on_client_publish` | `ClientPublishEvent` -> `PublishAction` | Client PUBLISH received (includes `user_id`, `response_topic`, `correlation_data`); returns `Continue`, `Handled`, or `Transform(PublishPacket)` |
+| `on_client_publish` | `ClientPublishEvent` -> `PublishAction` | Client PUBLISH received (includes `user_id`, `response_topic`, `correlation_data`); returns `Continue`, `Handled`, or `Transform(PublishPacket)`; the client is acknowledged with the QoS and packet identifier it sent, and `Transform` routes the given packet |
 | `on_client_disconnect` | `ClientDisconnectEvent` | Client disconnects (clean or unexpected) |
 | `on_retained_set` | `RetainedSetEvent` | Retained message stored or cleared |
 | `on_message_delivered` | `MessageDeliveredEvent` | QoS 1/2 message delivered to subscriber |
