@@ -1269,8 +1269,7 @@ impl DirectClientInner {
                     .with_flow_headers(effective_flow_headers)
                     .with_flow_expire_interval(split.flow_expire_interval)
                     .with_flow_flags(split.flow_flags);
-                let control = UnifiedWriter::quic_control(split.send, conn_arc)
-                    .with_drained(manager.drained());
+                let control = UnifiedWriter::quic_control(split.send, conn_arc);
                 self.quic_stream_manager = Some(Arc::new(manager));
                 (UnifiedReader::quic(split.recv, protocol_version), control)
             }
@@ -2149,10 +2148,11 @@ impl DirectClientInner {
         &self,
         packet: &SubscribePacket,
     ) -> Option<&Arc<QuicStreamManager>> {
-        if packet.filters.len() != 1 {
+        let [filter] = packet.filters.as_slice() else {
             return None;
-        }
+        };
         self.topic_stream_manager()
+            .filter(|manager| manager.claim_topic_route(&filter.filter))
     }
 
     #[cfg(feature = "transport-quic")]
