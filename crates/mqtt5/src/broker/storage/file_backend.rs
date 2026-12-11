@@ -9,8 +9,9 @@ use super::{
     QueuedMessage, RetainedMessage, StorageBackend, SEQ_FLOOR,
 };
 use crate::error::{MqttError, Result};
-use crate::validation::topic_matches_filter;
+use crate::validation::{is_valid_topic_name, topic_matches_filter};
 use serde_json;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -50,8 +51,21 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// - 1: Initial version (0.10.0)
 /// - 2: Sessions in one group-committed log, `sessions/sessions.log` (0.42.0); version 1
 ///   directories are migrated on open
-const STORAGE_VERSION: &str = "2";
-const LEGACY_STORAGE_VERSION: &str = "1";
+/// - 3: Retained file names percent-encode every byte except `a-z`, `0-9`, `-`, `_` and `.`, so
+///   topics that differ only in case or Unicode normalization get distinct files on file systems
+///   that fold them; a name longer than 200 bytes is replaced by `~` and the topic's SHA-256 in
+///   hex, and the topic is read from the file; version 1 and 2 retained files are renamed on open
+const STORAGE_VERSION: &str = "3";
+const SESSION_FILES_STORAGE_VERSION: &str = "1";
+const CASE_FOLDED_NAMES_STORAGE_VERSION: &str = "2";
+const MAX_ENCODED_TOPIC_LEN: usize = 200;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoredVersion {
+    SessionFiles,
+    CaseFoldedNames,
+    Current,
+}
 
 enum WriterRequest {
     Flush(oneshot::Sender<()>),
@@ -138,15 +152,17 @@ impl FileBackend {
         let queues_dir = base_dir.join("queues");
         let inflight_dir = base_dir.join("inflight");
 
-        let legacy = Self::check_storage_version(&base_dir).await?;
+        let stored_version = Self::check_storage_version(&base_dir).await?;
 
         for dir in [&retained_dir, &sessions_dir, &queues_dir, &inflight_dir] {
             fs::create_dir_all(dir).await.map_err(|e| {
                 MqttError::Configuration(format!("Failed to create dir {}: {e}", dir.display()))
             })?;
         }
-        let sessions = SessionLog::open(sessions_dir, legacy).await?;
-        if legacy {
+        let sessions =
+            SessionLog::open(sessions_dir, stored_version == StoredVersion::SessionFiles).await?;
+        if stored_version != StoredVersion::Current {
+            Self::rename_retained_files(retained_dir.clone()).await?;
             Self::write_storage_version(&base_dir).await?;
         }
 
@@ -534,7 +550,7 @@ impl FileBackend {
         }
     }
 
-    async fn check_storage_version(base_dir: &Path) -> Result<bool> {
+    async fn check_storage_version(base_dir: &Path) -> Result<StoredVersion> {
         let version_file = base_dir.join(".storage_version");
 
         if !version_file.exists() {
@@ -543,7 +559,7 @@ impl FileBackend {
             })?;
             Self::write_storage_version(base_dir).await?;
             info!("Created new storage with version {STORAGE_VERSION}");
-            return Ok(false);
+            return Ok(StoredVersion::Current);
         }
 
         let stored_version = fs::read_to_string(&version_file).await.map_err(|e| {
@@ -553,15 +569,20 @@ impl FileBackend {
         match stored_version.trim() {
             STORAGE_VERSION => {
                 debug!("Storage version verified: {STORAGE_VERSION}");
-                Ok(false)
+                Ok(StoredVersion::Current)
             }
-            LEGACY_STORAGE_VERSION => {
-                info!("Migrating storage from version {LEGACY_STORAGE_VERSION} to {STORAGE_VERSION}");
-                Ok(true)
+            SESSION_FILES_STORAGE_VERSION => {
+                info!("Migrating storage from version {SESSION_FILES_STORAGE_VERSION} to {STORAGE_VERSION}");
+                Ok(StoredVersion::SessionFiles)
+            }
+            CASE_FOLDED_NAMES_STORAGE_VERSION => {
+                info!("Migrating storage from version {CASE_FOLDED_NAMES_STORAGE_VERSION} to {STORAGE_VERSION}");
+                Ok(StoredVersion::CaseFoldedNames)
             }
             stored_version => Err(MqttError::Configuration(format!(
                 "Storage version mismatch: {} holds storage version {stored_version}, and this broker \
-                 reads versions {LEGACY_STORAGE_VERSION} and {STORAGE_VERSION} only.\n\
+                 reads versions {SESSION_FILES_STORAGE_VERSION}, {CASE_FOLDED_NAMES_STORAGE_VERSION} \
+                 and {STORAGE_VERSION} only.\n\
                  \n\
                  The directory was written by a newer broker, which changes the format in a way \
                  this broker cannot read. To recover, do one of:\n\
@@ -610,46 +631,130 @@ impl FileBackend {
     }
 
     fn topic_to_filename(topic: &str) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let mut result = String::with_capacity(topic.len());
-        for ch in topic.chars() {
-            match ch {
-                '%' => result.push_str("%25"),
-                '/' => result.push_str("%2F"),
-                '+' => result.push_str("%2B"),
-                '#' => result.push_str("%23"),
-                '$' => result.push_str("%24"),
-                '\\' => result.push_str("%5C"),
-                ':' => result.push_str("%3A"),
-                '*' => result.push_str("%2A"),
-                '?' => result.push_str("%3F"),
-                '"' => result.push_str("%22"),
-                '<' => result.push_str("%3C"),
-                '>' => result.push_str("%3E"),
-                '|' => result.push_str("%7C"),
-                '\0' => result.push_str("%00"),
-                _ => result.push(ch),
+        for byte in topic.bytes() {
+            if byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'-' | b'_' | b'.')
+            {
+                result.push(char::from(byte));
+            } else {
+                result.push('%');
+                result.push(char::from(HEX[usize::from(byte >> 4)]));
+                result.push(char::from(HEX[usize::from(byte & 0x0F)]));
             }
         }
         result
     }
 
-    fn filename_to_topic(filename: &str) -> String {
-        let mut result = String::with_capacity(filename.len());
-        let mut chars = filename.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '%' {
-                let hex: String = chars.by_ref().take(2).collect();
-                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                    result.push(char::from(byte));
-                } else {
-                    result.push('%');
-                    result.push_str(&hex);
-                }
+    fn filename_to_topic(filename: &str) -> Option<String> {
+        let mut bytes = Vec::with_capacity(filename.len());
+        let mut rest = filename.as_bytes();
+        while let Some((&byte, tail)) = rest.split_first() {
+            if byte == b'%' {
+                let ([high, low], after) = tail.split_first_chunk::<2>()?;
+                let high = char::from(*high).to_digit(16)?;
+                let low = char::from(*low).to_digit(16)?;
+                bytes.push(u8::try_from(high * 16 + low).ok()?);
+                rest = after;
             } else {
-                result.push(ch);
+                bytes.push(byte);
+                rest = tail;
             }
         }
-        result
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|topic| is_valid_topic_name(topic))
+    }
+
+    fn retained_topic(path: &Path) -> Option<String> {
+        let topic = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(Self::filename_to_topic);
+        if topic.is_none() {
+            warn!(
+                file = %path.display(),
+                "Skipping retained file whose name does not encode a valid topic"
+            );
+        }
+        topic
+    }
+
+    fn retained_file_stem(topic: &str) -> String {
+        let encoded = Self::topic_to_filename(topic);
+        if encoded.len() <= MAX_ENCODED_TOPIC_LEN {
+            encoded
+        } else {
+            format!("~{}", hex::encode(Sha256::digest(topic.as_bytes())))
+        }
+    }
+
+    fn is_hashed_retained_file(path: &Path) -> bool {
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| stem.starts_with('~'))
+            .is_some_and(|stem| {
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|data| serde_json::from_slice::<RetainedMessage>(&data).ok())
+                    .is_some_and(|message| Self::retained_file_stem(&message.topic) == stem)
+            })
+    }
+
+    async fn rename_retained_files(retained_dir: PathBuf) -> Result<usize> {
+        tokio::task::spawn_blocking(move || Self::rename_retained_files_blocking(&retained_dir))
+            .await
+            .map_err(|e| MqttError::Io(format!("Failed to rename retained files: {e}")))?
+    }
+
+    fn rename_retained_files_blocking(retained_dir: &Path) -> Result<usize> {
+        let paths: Vec<PathBuf> = match std::fs::read_dir(retained_dir) {
+            Ok(entries) => entries
+                .filter_map(|entry| match entry {
+                    Ok(entry) => Some(entry.path()),
+                    Err(e) => {
+                        warn!("Skipping unreadable retained directory entry: {e}");
+                        None
+                    }
+                })
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .collect(),
+            Err(e) => {
+                warn!(
+                    "Retained directory {} is unreadable ({e}); its file names are not migrated",
+                    retained_dir.display()
+                );
+                return Ok(0);
+            }
+        };
+        let mut renamed = 0;
+        for path in paths {
+            if Self::is_hashed_retained_file(&path) {
+                continue;
+            }
+            let Some(topic) = Self::retained_topic(&path) else {
+                continue;
+            };
+            let target = retained_dir.join(format!("{}.json", Self::retained_file_stem(&topic)));
+            if target == path {
+                continue;
+            }
+            match std::fs::rename(&path, &target) {
+                Ok(()) => renamed += 1,
+                Err(e) => warn!(
+                    "Could not rename retained file {} to {}: {e}",
+                    path.display(),
+                    target.display()
+                ),
+            }
+        }
+        if renamed > 0 {
+            sync_directory(retained_dir)?;
+            info!(renamed, "Renamed retained files to case-preserving names");
+        }
+        Ok(renamed)
     }
 
     /// Serialises `data` and replaces `path` with it atomically and durably.
@@ -781,7 +886,7 @@ impl FileBackend {
 
     fn retained_path(&self, topic: &str) -> PathBuf {
         self.retained_dir
-            .join(format!("{}.json", Self::topic_to_filename(topic)))
+            .join(format!("{}.json", Self::retained_file_stem(topic)))
     }
 
     async fn read_retained(&self, path: PathBuf) -> Result<Option<RetainedMessage>> {
@@ -802,21 +907,38 @@ impl FileBackend {
         let mut messages = Vec::new();
 
         for file_path in files {
-            if let Some(filename) = file_path.file_stem().and_then(|s| s.to_str()) {
-                let topic = Self::filename_to_topic(filename);
-
-                if wanted(&topic) {
-                    match self.read_retained(file_path.clone()).await {
-                        Ok(Some(message)) if !message.is_expired() => {
-                            messages.push((topic, message));
-                        }
-                        Ok(_) => {}
-                        Err(e) => warn!(
-                            file = %file_path.display(),
-                            "Skipping unreadable retained message: {e}"
-                        ),
-                    }
+            let Some(stem) = file_path.file_stem().and_then(|stem| stem.to_str()) else {
+                warn!(file = %file_path.display(), "Skipping retained file with a non-UTF-8 name");
+                continue;
+            };
+            let named_topic = if stem.starts_with('~') {
+                None
+            } else {
+                let Some(topic) = Self::retained_topic(&file_path) else {
+                    continue;
+                };
+                if !wanted(&topic) {
+                    continue;
                 }
+                Some(topic)
+            };
+            match self.read_retained(file_path.clone()).await {
+                Ok(Some(message)) if !message.is_expired() => match named_topic {
+                    Some(topic) => messages.push((topic, message)),
+                    None if Self::retained_file_stem(&message.topic) != stem => warn!(
+                        file = %file_path.display(),
+                        "Skipping retained file whose name is not the hash of its topic"
+                    ),
+                    None if wanted(&message.topic) => {
+                        messages.push((message.topic.clone(), message));
+                    }
+                    None => {}
+                },
+                Ok(_) => {}
+                Err(e) => warn!(
+                    file = %file_path.display(),
+                    "Skipping unreadable retained message: {e}"
+                ),
             }
         }
 
@@ -1509,7 +1631,7 @@ mod tests {
     #[tokio::test]
     async fn newer_storage_version_names_the_recovery_steps() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".storage_version"), "3").unwrap();
+        std::fs::write(dir.path().join(".storage_version"), "4").unwrap();
         let Err(error) = FileBackend::new(dir.path()).await else {
             panic!("a newer storage version was opened");
         };

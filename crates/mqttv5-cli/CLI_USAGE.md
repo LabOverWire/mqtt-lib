@@ -148,6 +148,8 @@ mqttv5 broker generate-config [--output FILE] [--format json|toml]
 
 mqttv5 0.29.0 stores sessions in a new format (storage version 2). On its first start it migrates a version 1 storage directory in place, and earlier mqttv5 versions refuse to open the migrated directory. Back up the storage directory (`--storage-dir`, default `./mqtt_storage`) with the broker stopped before upgrading. To roll back, stop the broker, restore that backup, and start the earlier version.
 
+Storage version 3 changes how retained message files are named, so that topics that differ only in letter case get separate files on case-insensitive file systems (#472). A broker that reads version 3 renames the retained files of a version 1 or 2 directory on its first start, and brokers that read only versions 1 and 2 refuse to open the migrated directory. Back up and roll back the same way.
+
 ##### Broker JWT Auth Flags
 
 | Flag | Description | Default |
