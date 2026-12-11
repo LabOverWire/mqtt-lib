@@ -5,16 +5,43 @@ use crate::broker::bridge::{
 };
 use crate::broker::router::MessageRouter;
 use crate::packet::publish::PublishPacket;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info};
 
+struct RunningBridge {
+    connection: Arc<BridgeConnection>,
+    task: JoinHandle<()>,
+}
+
+impl RunningBridge {
+    async fn shut_down(mut self) -> Result<()> {
+        let stopped = self.connection.stop().await;
+        self.task.abort();
+        if let Err(e) = (&mut self.task).await {
+            if !e.is_cancelled() {
+                error!(
+                    "Bridge '{}' task failed: {e}",
+                    self.connection.config().name
+                );
+            }
+        }
+        stopped
+    }
+}
+
+impl Drop for RunningBridge {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Manages multiple bridge connections
 pub struct BridgeManager {
-    bridges: Arc<RwLock<HashMap<String, Arc<BridgeConnection>>>>,
-    tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    bridges: Arc<RwLock<HashMap<String, RunningBridge>>>,
     router: Arc<MessageRouter>,
     loop_prevention: Arc<RwLock<Option<Arc<LoopPrevention>>>>,
     runtime_handle: Option<tokio::runtime::Handle>,
@@ -25,7 +52,6 @@ impl BridgeManager {
     pub fn new(router: Arc<MessageRouter>) -> Self {
         Self {
             bridges: Arc::new(RwLock::new(HashMap::new())),
-            tasks: Arc::new(Mutex::new(HashMap::new())),
             router,
             loop_prevention: Arc::new(RwLock::new(None)),
             runtime_handle: None,
@@ -36,7 +62,6 @@ impl BridgeManager {
     pub fn with_runtime(router: Arc<MessageRouter>, handle: tokio::runtime::Handle) -> Self {
         Self {
             bridges: Arc::new(RwLock::new(HashMap::new())),
-            tasks: Arc::new(Mutex::new(HashMap::new())),
             router,
             loop_prevention: Arc::new(RwLock::new(None)),
             runtime_handle: Some(handle),
@@ -92,15 +117,11 @@ impl BridgeManager {
     /// configuration is invalid (see [`BridgeConfig::validate`]).
     pub fn add_bridge(&self, config: BridgeConfig) -> Result<()> {
         if self.bridges.read().contains_key(&config.name) {
-            return Err(BridgeError::ConfigurationError(format!(
-                "Bridge '{}' already exists",
-                config.name
-            )));
+            return Err(already_exists(&config.name));
         }
 
         let bridge = self.build_bridge(config)?;
-        self.launch_bridge(bridge);
-        Ok(())
+        self.launch_bridge(bridge)
     }
 
     fn build_bridge(&self, config: BridgeConfig) -> Result<Arc<BridgeConnection>> {
@@ -109,8 +130,11 @@ impl BridgeManager {
         Ok(Arc::new(bridge))
     }
 
-    fn launch_bridge(&self, bridge: Arc<BridgeConnection>) {
-        let name = bridge.config().name.clone();
+    fn launch_bridge(&self, bridge: Arc<BridgeConnection>) -> Result<()> {
+        let mut bridges = self.bridges.write();
+        let Entry::Vacant(slot) = bridges.entry(bridge.config().name.clone()) else {
+            return Err(already_exists(&bridge.config().name));
+        };
 
         bridge.start();
 
@@ -129,31 +153,32 @@ impl BridgeManager {
             })
         };
 
-        self.bridges.write().insert(name.clone(), bridge);
-        self.tasks.lock().insert(name, task);
+        slot.insert(RunningBridge {
+            connection: bridge,
+            task,
+        });
+        Ok(())
     }
 
     /// Removes a bridge.
     ///
+    /// The bridge and its task leave the manager together before the bridge is stopped,
+    /// so a bridge of the same name added while this call waits for the stop is kept
+    /// running.
+    ///
     /// # Errors
     /// Returns an error if the bridge is not found or stop fails.
     pub async fn remove_bridge(&self, name: &str) -> Result<()> {
-        let bridge = self.bridges.write().remove(name);
-
-        if let Some(bridge) = bridge {
-            bridge.stop().await?;
-
-            if let Some(task) = self.tasks.lock().remove(name) {
-                task.abort();
-            }
-
-            info!("Removed bridge '{}'", name);
-            Ok(())
-        } else {
-            Err(BridgeError::ConfigurationError(format!(
+        let removed = self.bridges.write().remove(name);
+        let Some(running) = removed else {
+            return Err(BridgeError::ConfigurationError(format!(
                 "Bridge '{name}' not found"
-            )))
-        }
+            )));
+        };
+
+        running.shut_down().await?;
+        info!("Removed bridge '{name}'");
+        Ok(())
     }
 
     /// Handles outgoing messages (called by `MessageRouter`).
@@ -180,13 +205,7 @@ impl BridgeManager {
             }
         }
 
-        let bridge_list: Vec<_> = {
-            let bridges = self.bridges.read();
-            bridges
-                .iter()
-                .map(|(name, bridge)| (name.clone(), bridge.clone()))
-                .collect()
-        };
+        let bridge_list = self.connections();
 
         if bridge_list.is_empty() {
             debug!(topic = %packet.topic_name, "no bridges configured");
@@ -207,13 +226,7 @@ impl BridgeManager {
 
     /// Gets statistics for all bridges
     pub async fn get_all_stats(&self) -> HashMap<String, BridgeStats> {
-        let bridge_list: Vec<_> = {
-            let bridges = self.bridges.read();
-            bridges
-                .iter()
-                .map(|(name, bridge)| (name.clone(), bridge.clone()))
-                .collect()
-        };
+        let bridge_list = self.connections();
 
         let mut stats = HashMap::new();
         for (name, bridge) in bridge_list {
@@ -226,7 +239,7 @@ impl BridgeManager {
     pub async fn get_bridge_stats(&self, name: &str) -> Option<BridgeStats> {
         let bridge = {
             let bridges = self.bridges.read();
-            bridges.get(name).cloned()
+            bridges.get(name).map(|running| running.connection.clone())
         };
         if let Some(bridge) = bridge {
             Some(bridge.get_stats().await)
@@ -247,21 +260,17 @@ impl BridgeManager {
     pub async fn stop_all(&self) -> Result<()> {
         info!("Stopping all bridges");
 
-        let bridges: Vec<_> = self.bridges.read().values().cloned().collect();
-        for bridge in bridges {
-            if let Err(e) = bridge.stop().await {
-                error!("Failed to stop bridge: {e}");
+        let names = self.list_bridges();
+        for name in names {
+            let removed = self.bridges.write().remove(&name);
+            let Some(running) = removed else {
+                continue;
+            };
+            debug!("Stopping bridge '{name}'");
+            if let Err(e) = running.shut_down().await {
+                error!("Failed to stop bridge '{name}': {e}");
             }
         }
-
-        let tasks: Vec<(String, JoinHandle<()>)> = self.tasks.lock().drain().collect();
-        for (name, task) in tasks {
-            debug!("Cancelling task for bridge '{}'", name);
-            task.abort();
-            let _ = task.await;
-        }
-
-        self.bridges.write().clear();
 
         Ok(())
     }
@@ -273,19 +282,34 @@ impl BridgeManager {
     ///
     /// # Errors
     /// Returns an error if the configuration is invalid (see [`BridgeConfig::validate`]),
-    /// in which case the running bridge is kept, or if removing the running bridge fails
-    /// (see [`Self::remove_bridge`]).
+    /// in which case the running bridge is kept, if stopping the running bridge fails
+    /// (see [`Self::remove_bridge`]), or if a bridge of the same name was added while the
+    /// running one was being stopped, in which case the added bridge is kept and the
+    /// reloaded configuration is not applied.
     pub async fn reload_bridge(&self, config: BridgeConfig) -> Result<()> {
         let bridge = self.build_bridge(config)?;
         let name = bridge.config().name.clone();
 
-        if self.bridges.read().contains_key(&name) {
-            self.remove_bridge(&name).await?;
+        let removed = self.bridges.write().remove(&name);
+        if let Some(running) = removed {
+            running.shut_down().await?;
+            info!("Removed bridge '{name}'");
         }
 
-        self.launch_bridge(bridge);
-        Ok(())
+        self.launch_bridge(bridge)
     }
+
+    fn connections(&self) -> Vec<(String, Arc<BridgeConnection>)> {
+        self.bridges
+            .read()
+            .iter()
+            .map(|(name, running)| (name.clone(), running.connection.clone()))
+            .collect()
+    }
+}
+
+fn already_exists(name: &str) -> BridgeError {
+    BridgeError::ConfigurationError(format!("Bridge '{name}' already exists"))
 }
 
 #[cfg(test)]
