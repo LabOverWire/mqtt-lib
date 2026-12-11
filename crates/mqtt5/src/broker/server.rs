@@ -260,6 +260,7 @@ impl AcceptLoopState {
 #[derive(Clone)]
 pub struct BrokerShutdownHandle {
     shutdown_requested: watch::Sender<bool>,
+    shutdown_tx: tokio::sync::broadcast::Sender<()>,
 }
 
 impl BrokerShutdownHandle {
@@ -272,6 +273,7 @@ impl BrokerShutdownHandle {
     /// once, has no further effect.
     pub fn shutdown(&self) {
         self.shutdown_requested.send_replace(true);
+        self.shutdown_tx.send(()).ok();
     }
 }
 
@@ -2312,6 +2314,7 @@ impl MqttBroker {
     /// can trigger shutdown from a signal handler.
     pub fn shutdown(&self) {
         self.shutdown_requested.send_replace(true);
+        self.shutdown_tx.send(()).ok();
     }
 
     /// Returns a cloneable handle that can trigger graceful shutdown of the
@@ -2326,6 +2329,7 @@ impl MqttBroker {
     pub fn shutdown_handle(&self) -> BrokerShutdownHandle {
         BrokerShutdownHandle {
             shutdown_requested: self.shutdown_requested.clone(),
+            shutdown_tx: self.shutdown_tx.clone(),
         }
     }
 
