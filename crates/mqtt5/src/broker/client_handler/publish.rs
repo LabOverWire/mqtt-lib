@@ -142,10 +142,15 @@ impl ClientHandler {
         }
 
         match self.fire_publish_event(&publish, &client_id).await {
-            PublishAction::Continue => self.route_publish_by_qos(publish, &client_id).await,
+            PublishAction::Continue => {
+                self.route_publish_by_qos(publish.qos, publish, &client_id)
+                    .await
+            }
             PublishAction::Handled => self.complete_qos_handshake(publish).await,
-            PublishAction::Transform(modified) => {
-                self.route_publish_by_qos(modified, &client_id).await
+            PublishAction::Transform(mut modified) => {
+                modified.packet_id = publish.packet_id;
+                self.route_publish_by_qos(publish.qos, modified, &client_id)
+                    .await
             }
         }
     }
@@ -232,10 +237,11 @@ impl ClientHandler {
 
     async fn route_publish_by_qos(
         &mut self,
+        received_qos: QoS,
         publish: PublishPacket,
         client_id: &str,
     ) -> Result<()> {
-        match publish.qos {
+        match received_qos {
             QoS::AtMostOnce => {
                 #[cfg(feature = "opentelemetry")]
                 self.route_with_trace_context(&publish, client_id).await?;
