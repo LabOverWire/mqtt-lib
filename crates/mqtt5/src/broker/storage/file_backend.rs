@@ -888,8 +888,8 @@ impl FileBackend {
                     if is_dir {
                         let files = self.list_files(&client_dir, "json").await?;
                         for file_path in files {
-                            if let Some(msg) = self.read_file::<InflightMessage>(file_path).await? {
-                                if msg.is_expired() {
+                            match self.read_file::<InflightMessage>(file_path.clone()).await {
+                                Ok(Some(msg)) if msg.is_expired() => {
                                     self.write_behind.expire_inflight((
                                         msg.client_id,
                                         msg.packet_id,
@@ -897,6 +897,11 @@ impl FileBackend {
                                     ));
                                     removed += 1;
                                 }
+                                Ok(_) => {}
+                                Err(e) => warn!(
+                                    file = %file_path.display(),
+                                    "Skipping unreadable inflight message during expiry cleanup: {e}"
+                                ),
                             }
                         }
 
@@ -1083,16 +1088,20 @@ impl StorageBackend for FileBackend {
         let mut messages = Vec::new();
 
         for file_path in files {
-            if let Some(msg) = self.read_file::<InflightMessage>(file_path).await? {
-                if msg.is_expired() {
+            match self.read_file::<InflightMessage>(file_path.clone()).await {
+                Ok(Some(msg)) if msg.is_expired() => {
                     self.write_behind.expire_inflight((
                         msg.client_id,
                         msg.packet_id,
                         msg.direction,
                     ));
-                } else {
-                    messages.push(msg);
                 }
+                Ok(Some(msg)) => messages.push(msg),
+                Ok(None) => {}
+                Err(e) => warn!(
+                    file = %file_path.display(),
+                    "Skipping unreadable inflight message: {e}"
+                ),
             }
         }
 
