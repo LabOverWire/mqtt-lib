@@ -886,7 +886,16 @@ impl FileBackend {
                     let client_dir = entry.path();
                     let is_dir = fs::metadata(&client_dir).await.is_ok_and(|m| m.is_dir());
                     if is_dir {
-                        let files = self.list_files(&client_dir, "json").await?;
+                        let files = match self.list_files(&client_dir, "json").await {
+                            Ok(files) => files,
+                            Err(e) => {
+                                warn!(
+                                    dir = %client_dir.display(),
+                                    "Skipping unreadable inflight directory during expiry cleanup: {e}"
+                                );
+                                continue;
+                            }
+                        };
                         for file_path in files {
                             match self.read_file::<InflightMessage>(file_path.clone()).await {
                                 Ok(Some(msg)) if msg.is_expired() => {
@@ -1084,7 +1093,16 @@ impl StorageBackend for FileBackend {
     async fn get_inflight_messages(&self, client_id: &str) -> Result<Vec<InflightMessage>> {
         self.flush_queue_writes().await;
         let client_dir = self.inflight_dir.join(client_id);
-        let files = self.list_files(&client_dir, "json").await?;
+        let files = match self.list_files(&client_dir, "json").await {
+            Ok(files) => files,
+            Err(e) => {
+                warn!(
+                    dir = %client_dir.display(),
+                    "Skipping unreadable inflight directory: {e}"
+                );
+                return Ok(Vec::new());
+            }
+        };
         let mut messages = Vec::new();
 
         for file_path in files {

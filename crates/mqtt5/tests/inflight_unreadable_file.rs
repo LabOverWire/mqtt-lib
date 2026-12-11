@@ -27,21 +27,18 @@ fn inflight(client_id: &str, packet_id: u16) -> InflightMessage {
     )
 }
 
-#[tokio::test]
-async fn unreadable_inflight_file_does_not_stop_broker_startup() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let client_dir = dir.path().join("inflight").join("client-a");
-    std::fs::create_dir_all(&client_dir).expect("inflight dir");
-    let file = client_dir.join("inbound_1.json");
-    std::fs::write(&file, b"{}").expect("write file");
-    set_mode(&file, 0o000);
-
+async fn start_and_stop_broker(
+    base_dir: &Path,
+    locked: &Path,
+    restore_mode: u32,
+) -> (bool, String) {
+    set_mode(locked, 0o000);
     let config = BrokerConfig::default()
         .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().expect("addr"))
         .with_storage(
             StorageConfig::new()
                 .with_backend(StorageKind::File)
-                .with_base_dir(dir.path().to_path_buf()),
+                .with_base_dir(base_dir.to_path_buf()),
         );
     let mut broker = MqttBroker::with_config(config)
         .await
@@ -54,20 +51,85 @@ async fn unreadable_inflight_file_does_not_stop_broker_startup() {
         .is_ok_and(|outcome| outcome.is_ok());
     shutdown.shutdown();
     let outcome = tokio::time::timeout(Duration::from_secs(5), run).await;
-    set_mode(&file, 0o644);
+    set_mode(locked, restore_mode);
+    let stopped_cleanly = matches!(outcome, Ok(Ok(Ok(()))));
+    (became_ready && stopped_cleanly, format!("{outcome:?}"))
+}
+
+#[tokio::test]
+async fn unreadable_inflight_file_does_not_stop_broker_startup() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let client_dir = dir.path().join("inflight").join("client-a");
+    std::fs::create_dir_all(&client_dir).expect("inflight dir");
+    let file = client_dir.join("inbound_1.json");
+    std::fs::write(&file, b"{}").expect("write file");
+
+    let (started, outcome) = start_and_stop_broker(dir.path(), &file, 0o644).await;
 
     assert!(
-        became_ready,
-        "one unreadable inflight file kept the broker from starting: {outcome:?}"
-    );
-    assert!(
-        matches!(outcome, Ok(Ok(Ok(())))),
-        "broker run failed: {outcome:?}"
+        started,
+        "one unreadable inflight file kept the broker from starting: {outcome}"
     );
     assert_eq!(
         std::fs::read(&file).expect("file left in place"),
         b"{}",
         "the unreadable inflight file was not left alone"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_client_inflight_directory_does_not_stop_broker_startup() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let client_dir = dir.path().join("inflight").join("client-a");
+    std::fs::create_dir_all(&client_dir).expect("inflight dir");
+    let file = client_dir.join("inbound_1.json");
+    std::fs::write(&file, b"{}").expect("write file");
+
+    let (started, outcome) = start_and_stop_broker(dir.path(), &client_dir, 0o755).await;
+
+    assert!(
+        started,
+        "one unreadable inflight directory kept the broker from starting: {outcome}"
+    );
+    assert_eq!(
+        std::fs::read(&file).expect("file left in place"),
+        b"{}",
+        "the unreadable inflight directory was not left alone"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_client_inflight_directory_loads_as_empty() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let backend = FileBackend::new(dir.path()).await.expect("backend");
+    backend
+        .store_inflight_message(inflight("client-a", 1))
+        .await
+        .expect("store 1");
+    backend
+        .store_inflight_message(inflight("client-b", 1))
+        .await
+        .expect("store other client");
+    backend.flush_queue_writes().await;
+
+    let client_dir = dir.path().join("inflight").join("client-a");
+    set_mode(&client_dir, 0o000);
+    let loaded = backend.get_inflight_messages("client-a").await;
+    let cleanup = backend.cleanup_expired().await;
+    let other = backend.get_inflight_messages("client-b").await;
+    set_mode(&client_dir, 0o755);
+
+    assert_eq!(
+        loaded
+            .expect("an unreadable inflight directory failed the session load")
+            .len(),
+        0
+    );
+    assert!(cleanup.is_ok(), "cleanup failed: {cleanup:?}");
+    assert_eq!(other.expect("other client loads").len(), 1);
+    assert!(
+        client_dir.join("outbound_1.json").exists(),
+        "the unreadable inflight directory was not left alone"
     );
 }
 
