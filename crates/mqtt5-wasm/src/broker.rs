@@ -3806,4 +3806,127 @@ mod tests {
         assert_eq!(reply, vec![(0xE0, vec![0x82])], "{reply:?}");
         assert!(delivered.is_empty(), "{delivered:?}");
     }
+
+    fn limited_broker(max_rate: u32, max_bandwidth: u64) -> WasmBroker {
+        let mut config = WasmBrokerConfig::new();
+        config.set_allow_anonymous(true);
+        config.set_max_message_rate_per_client(max_rate);
+        config.set_max_bandwidth_per_client(max_bandwidth);
+        WasmBroker::with_config(config).unwrap()
+    }
+
+    fn qos_1_publishes(payloads: &[&[u8]]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (packet_id, payload) in (1u8..).zip(payloads) {
+            bytes.extend_from_slice(&[
+                0x32,
+                u8::try_from(9 + payload.len()).unwrap(),
+                0,
+                4,
+                b'q',
+                b'/',
+                b'o',
+                b'k',
+                0,
+                packet_id,
+                0x00,
+            ]);
+            bytes.extend_from_slice(payload);
+        }
+        bytes
+    }
+
+    async fn puback_reasons(client: &Client, payloads: &[&[u8]]) -> Vec<u8> {
+        client.clear();
+        client.send_raw(&qos_1_publishes(payloads));
+        for _ in 0..500 {
+            if frames(&client.received()).len() >= payloads.len() {
+                break;
+            }
+            sleep(10).await;
+        }
+        frames(&client.received())
+            .iter()
+            .filter(|(first_byte, _)| *first_byte == 0x40)
+            .map(|(_, body)| body.get(2).copied().unwrap_or(0))
+            .collect()
+    }
+
+    async fn connections_reach(broker: &WasmBroker, expected: usize) -> (usize, usize) {
+        let mut counts = (usize::MAX, usize::MAX);
+        for _ in 0..500 {
+            let stats = broker.resource_monitor.get_stats().await;
+            counts = (stats.current_connections, stats.active_clients);
+            if counts == (expected, expected) {
+                break;
+            }
+            sleep(10).await;
+        }
+        counts
+    }
+
+    #[wasm_bindgen_test]
+    async fn client_limits_publishes_over_the_message_rate_get_quota_exceeded() {
+        let broker = limited_broker(2, 0);
+        let client = connected(&broker, connect_options("rate-limit", true, 0)).await;
+        assert_eq!(
+            puback_reasons(&client, &[b"a", b"b", b"c"]).await,
+            [0x00, 0x00, 0x97]
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn client_limits_publishes_over_the_bandwidth_get_quota_exceeded() {
+        let broker = limited_broker(0, 8);
+        let client = connected(&broker, connect_options("bandwidth-limit", true, 0)).await;
+        assert_eq!(
+            puback_reasons(&client, &[b"four", b"four", b"x"]).await,
+            [0x00, 0x00, 0x97]
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn client_limits_a_reconnected_client_gets_a_fresh_budget() {
+        let broker = limited_broker(1, 0);
+        let first = connected(&broker, connect_options("rate-reconnect", true, 0)).await;
+        assert_eq!(puback_reasons(&first, &[b"a", b"b"]).await, [0x00, 0x97]);
+        first.send(&DisconnectPacket::new(ReasonCode::Success));
+        assert_eq!(connections_reach(&broker, 0).await, (0, 0));
+        let second = connected(&broker, connect_options("rate-reconnect", true, 0)).await;
+        assert_eq!(connections_reach(&broker, 1).await, (1, 1));
+        assert_eq!(puback_reasons(&second, &[b"a", b"b"]).await, [0x00, 0x97]);
+    }
+
+    #[wasm_bindgen_test]
+    async fn client_limits_a_lost_connection_is_removed_from_the_monitor() {
+        let broker = limited_broker(1, 0);
+        let client = connected(&broker, connect_options("rate-lost", true, 0)).await;
+        assert_eq!(connections_reach(&broker, 1).await, (1, 1));
+        client.port.close();
+        assert_eq!(connections_reach(&broker, 0).await, (0, 0));
+    }
+
+    #[wasm_bindgen_test]
+    async fn client_limits_a_taken_over_connection_leaves_the_successor_limited() {
+        let broker = limited_broker(1, 0);
+        let first = connected(&broker, connect_options("rate-takeover", true, 3600)).await;
+        let second = connected(&broker, connect_options("rate-takeover", false, 3600)).await;
+        assert_eq!(connections_reach(&broker, 1).await, (1, 1));
+        assert_eq!(puback_reasons(&second, &[b"a", b"b"]).await, [0x00, 0x97]);
+        drop(first);
+    }
+
+    #[wasm_bindgen_test]
+    async fn client_limits_a_refused_connect_is_not_counted() {
+        let broker = limited_broker(1, 0);
+        let refused = start_connect(&broker, connect_options("../refused", true, 0));
+        let connack = refused.wait_for(4).await;
+        assert_eq!(
+            connack.get(3),
+            Some(&u8::from(ReasonCode::ClientIdentifierNotValid))
+        );
+        let accepted = connected(&broker, connect_options("rate-accepted", true, 0)).await;
+        assert_eq!(connections_reach(&broker, 1).await, (1, 1));
+        drop(accepted);
+    }
 }
