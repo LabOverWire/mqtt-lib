@@ -252,23 +252,26 @@ impl AcceptLoopState {
     }
 }
 
-/// Handle for triggering graceful shutdown of a running [`MqttBroker`].
+/// Handle for triggering graceful shutdown of a [`MqttBroker`].
 ///
 /// Obtained from [`MqttBroker::shutdown_handle`]. Cloneable and `Send`, so it
 /// can be moved into a signal handler or any other task while the broker itself
 /// is driven by [`MqttBroker::run`].
 #[derive(Clone)]
 pub struct BrokerShutdownHandle {
-    shutdown_tx: tokio::sync::broadcast::Sender<()>,
+    shutdown_requested: watch::Sender<bool>,
 }
 
 impl BrokerShutdownHandle {
-    /// Signals the broker to shut down gracefully.
+    /// Requests a graceful shutdown of the broker.
     ///
-    /// Delivery is best effort: if the broker has already stopped, the signal is
-    /// dropped silently.
+    /// The request is latched: it takes effect whether [`MqttBroker::run`] is
+    /// already running, is still starting up, or has not been called yet. In
+    /// the last case `run` performs its startup and then shuts down
+    /// immediately. Calling this after the broker has stopped, or more than
+    /// once, has no further effect.
     pub fn shutdown(&self) {
-        self.shutdown_tx.send(()).ok();
+        self.shutdown_requested.send_replace(true);
     }
 }
 
@@ -303,6 +306,7 @@ pub struct MqttBroker {
     #[cfg(feature = "transport-quic")]
     cluster_quic_endpoints: Vec<QuicListenerEndpoint>,
     shutdown_tx: tokio::sync::broadcast::Sender<()>,
+    shutdown_requested: watch::Sender<bool>,
     ready_tx: Option<watch::Sender<bool>>,
     ready_rx: watch::Receiver<bool>,
     config_watch_tx: watch::Sender<Arc<BrokerConfig>>,
@@ -595,6 +599,7 @@ impl MqttBroker {
         let resource_monitor =
             Arc::new(ResourceMonitor::new(Self::default_resource_limits(&config)));
         let (shutdown_tx, _) = tokio::sync::broadcast::channel(1);
+        let shutdown_requested = watch::Sender::new(false);
         let (ready_tx, ready_rx) = watch::channel(false);
 
         #[cfg(feature = "opentelemetry")]
@@ -637,6 +642,7 @@ impl MqttBroker {
             #[cfg(feature = "transport-quic")]
             cluster_quic_endpoints,
             shutdown_tx,
+            shutdown_requested,
             ready_tx: Some(ready_tx),
             ready_rx,
             config_watch_tx,
@@ -2235,7 +2241,7 @@ impl MqttBroker {
             &mut task_handles,
         );
 
-        let mut shutdown_rx = shutdown_tx.subscribe();
+        let mut shutdown_requested = self.shutdown_requested.subscribe();
         let (connections_open, connections_closed) = mpsc::channel(1);
 
         let accept_state = AcceptLoopState {
@@ -2272,8 +2278,12 @@ impl MqttBroker {
             let _ = ready_tx.send(true);
         }
 
-        shutdown_rx.recv().await.ok();
+        shutdown_requested
+            .wait_for(|requested| *requested)
+            .await
+            .ok();
         info!("Broker shutting down");
+        shutdown_tx.send(()).ok();
 
         if let Some(sys_topics_task) = sys_topics_task {
             sys_topics_task.stop().await;
@@ -2286,30 +2296,36 @@ impl MqttBroker {
         Ok(())
     }
 
-    /// Signals the broker to shut down gracefully.
+    /// Requests a graceful shutdown of the broker.
     ///
     /// This triggers the same graceful shutdown path as [`MqttBroker::run`]
     /// observing its shutdown signal: background tasks are stopped, bridges are
-    /// closed, and telemetry is flushed inside `run`. Returns once the signal is
-    /// delivered without waiting for `run` to finish unwinding.
+    /// closed, and telemetry is flushed inside `run`. Returns once the request
+    /// is recorded without waiting for `run` to finish unwinding.
+    ///
+    /// The request is latched: if `run` has not been called yet, or is still
+    /// starting up, it shuts down as soon as its startup completes instead of
+    /// missing the request.
     ///
     /// Prefer [`MqttBroker::shutdown_handle`] when the broker is moved into a
     /// task by [`MqttBroker::run`], since that returns a cloneable handle that
     /// can trigger shutdown from a signal handler.
     pub fn shutdown(&self) {
-        self.shutdown_tx.send(()).ok();
+        self.shutdown_requested.send_replace(true);
     }
 
-    /// Returns a cloneable handle that can trigger graceful shutdown of a
-    /// running broker from another task.
+    /// Returns a cloneable handle that can trigger graceful shutdown of the
+    /// broker from another task.
     ///
     /// Obtain the handle before moving the broker into [`MqttBroker::run`], then
     /// call [`BrokerShutdownHandle::shutdown`] from a signal handler or any other
-    /// task to make `run` return after completing its graceful shutdown.
+    /// task to make `run` return after completing its graceful shutdown. The
+    /// handle may be used as soon as it exists, including before the task
+    /// driving `run` is first polled.
     #[must_use]
     pub fn shutdown_handle(&self) -> BrokerShutdownHandle {
         BrokerShutdownHandle {
-            shutdown_tx: self.shutdown_tx.clone(),
+            shutdown_requested: self.shutdown_requested.clone(),
         }
     }
 
