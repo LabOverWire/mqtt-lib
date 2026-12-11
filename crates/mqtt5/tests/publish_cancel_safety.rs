@@ -3837,13 +3837,18 @@ mod quic {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn quic_topic_stream_cache_stays_within_its_limit_when_writes_are_cancelled() {
+    async fn quic_topic_streams_stay_within_their_limit_when_writes_are_cancelled() {
         let endpoint = configured_endpoint(1000, 65_536);
         let addr = endpoint.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let connection = endpoint.accept().await.unwrap().await.unwrap();
-            tokio::time::sleep(SETTLE_WITHIN * 3).await;
-            connection
+            let mut held = Vec::new();
+            while let Ok(Ok(stream)) =
+                tokio::time::timeout(SETTLE_WITHIN, connection.accept_uni()).await
+            {
+                held.push(stream);
+            }
+            (held.len(), connection)
         });
         let manager = raw_manager(addr).await;
         let topics = 1000;
@@ -3855,18 +3860,12 @@ mod quic {
             )
             .await;
         }
-        let cached = (0..topics)
-            .filter(|index| {
-                manager
-                    .get_flow_id_for_topic(&format!("t/{index}"))
-                    .is_some()
-            })
-            .count();
-        server.abort();
+        let (opened, connection) = server.await.unwrap();
+        drop(connection);
 
         assert!(
-            cached <= 100,
-            "the topic stream cache holds {cached} streams, above its limit of 100"
+            opened <= 100,
+            "{topics} topics opened {opened} topic streams, above the limit of 100"
         );
     }
 
@@ -3882,16 +3881,6 @@ mod quic {
         tokio::time::sleep(CANCEL_AFTER).await;
     }
 
-    async fn accept_streams(connection: &quinn::Connection) -> Vec<quinn::RecvStream> {
-        let mut streams = Vec::new();
-        while let Ok(Ok(stream)) =
-            tokio::time::timeout(CANCEL_AFTER * 2, connection.accept_uni()).await
-        {
-            streams.push(stream);
-        }
-        streams
-    }
-
     fn spawn_new_topic_publish(
         manager: &Arc<QuicStreamManager>,
     ) -> tokio::task::JoinHandle<mqtt5::Result<()>> {
@@ -3901,72 +3890,6 @@ mod quic {
                 .send_on_topic_stream("t/new".into(), qos0("t/new", b"x".to_vec()))
                 .await
         })
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn quic_publish_waiting_for_a_topic_stream_wakes_when_a_busy_stream_fails() {
-        let endpoint = configured_endpoint(1000, 16_000_000);
-        let addr = endpoint.local_addr().unwrap();
-        let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let connection = endpoint.accept().await.unwrap().await.unwrap();
-            let mut streams = accept_streams(&connection).await;
-            let _ = fail_rx.await;
-            streams[0].stop(0u32.into()).unwrap();
-            tokio::time::sleep(SETTLE_WITHIN * 3).await;
-            (streams, connection)
-        });
-        let manager = raw_manager(addr).await;
-        fill_cache_with_stalled_streams(&manager).await;
-        tokio::time::sleep(CANCEL_AFTER * 3).await;
-        let waiter = spawn_new_topic_publish(&manager);
-        tokio::time::sleep(CANCEL_AFTER).await;
-        assert!(
-            !waiter.is_finished(),
-            "the new topic must wait for a stream"
-        );
-        fail_tx.send(()).unwrap();
-        let outcome = tokio::time::timeout(SETTLE_WITHIN / 2, waiter).await;
-        server.abort();
-
-        assert!(
-            outcome.is_ok(),
-            "a cached stream failed, but the publish waiting for a stream was never woken"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn quic_publish_waiting_for_a_topic_stream_wakes_when_a_busy_stream_drains() {
-        let endpoint = configured_endpoint(1000, 16_000_000);
-        let addr = endpoint.local_addr().unwrap();
-        let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let connection = endpoint.accept().await.unwrap().await.unwrap();
-            let mut streams = accept_streams(&connection).await;
-            let _ = drain_rx.await;
-            let mut first = streams.remove(0);
-            let mut sink = vec![0u8; 1 << 16];
-            while let Ok(Some(_)) = first.read(&mut sink).await {}
-            tokio::time::sleep(SETTLE_WITHIN * 3).await;
-            (streams, connection)
-        });
-        let manager = raw_manager(addr).await;
-        fill_cache_with_stalled_streams(&manager).await;
-        tokio::time::sleep(CANCEL_AFTER * 3).await;
-        let waiter = spawn_new_topic_publish(&manager);
-        tokio::time::sleep(CANCEL_AFTER).await;
-        assert!(
-            !waiter.is_finished(),
-            "the new topic must wait for a stream"
-        );
-        drain_tx.send(()).unwrap();
-        let outcome = tokio::time::timeout(SETTLE_WITHIN / 2, waiter).await;
-        server.abort();
-
-        assert!(
-            outcome.is_ok(),
-            "a cached stream drained, but the waiting publish was never woken"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4180,82 +4103,6 @@ mod quic {
         );
     }
 
-    async fn waiter_is_woken_after_a_cached_stream_fails() -> bool {
-        let endpoint = configured_endpoint(1000, 16_000_000);
-        let addr = endpoint.local_addr().unwrap();
-        let (fail_tx, mut fail_rx) = tokio::sync::oneshot::channel::<()>();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let connection = endpoint.accept().await.unwrap().await.unwrap();
-            let mut streams = vec![connection.accept_uni().await.unwrap()];
-            loop {
-                tokio::select! {
-                    biased;
-                    failed = &mut fail_rx => {
-                        failed.unwrap();
-                        break;
-                    }
-                    accepted = connection.accept_uni() => streams.push(accepted.unwrap()),
-                }
-            }
-            streams[0].stop(0u32.into()).unwrap();
-            done_rx.await.unwrap();
-            (streams, connection)
-        });
-        let manager = raw_manager(addr).await;
-        for index in 0..100 {
-            let topic = format!("t/{index}");
-            let _ = tokio::time::timeout(
-                Duration::from_millis(1),
-                manager.send_on_topic_stream(topic.clone(), qos0(&topic, vec![7u8; 100 * 1024])),
-            )
-            .await;
-        }
-        tokio::time::sleep(CANCEL_AFTER * 3).await;
-        let waiting = Arc::clone(&manager);
-        let waiter = tokio::spawn(async move {
-            waiting
-                .send_on_topic_stream("new/0".to_string(), qos0("new/0", b"x".to_vec()))
-                .await
-        });
-        tokio::time::sleep(CANCEL_AFTER).await;
-        let was_waiting = !waiter.is_finished();
-        fail_tx.send(()).unwrap();
-        let woken = tokio::time::timeout(SETTLE_WITHIN / 2, waiter)
-            .await
-            .is_ok();
-        done_tx.send(()).unwrap();
-        tokio::time::timeout(SETTLE_WITHIN, server)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(was_waiting, "the new topic must wait for a stream");
-        woken
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    async fn waiters_for_a_topic_stream_are_all_woken_when_cached_streams_fail() {
-        let rounds = 20;
-        let mut asleep = 0;
-        for _ in 0..rounds {
-            let trials: Vec<_> = (0..8)
-                .map(|_| tokio::spawn(waiter_is_woken_after_a_cached_stream_fails()))
-                .collect();
-            for trial in trials {
-                if !trial.await.unwrap() {
-                    asleep += 1;
-                }
-            }
-        }
-
-        assert_eq!(
-            asleep,
-            0,
-            "{asleep} of {} trials left the waiter asleep after a cached stream failed",
-            rounds * 8
-        );
-    }
-
     async fn remove_flow_stream_after_a_stalled_send(
         server_reads: bool,
     ) -> (bool, Result<usize, quinn::ReadToEndError>) {
@@ -4455,87 +4302,6 @@ mod quic {
                 buffer.drain(..total);
             }
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn quic_subscribe_granted_after_an_unsubscribe_overtook_it_keeps_its_callback() {
-        let endpoint = configured_endpoint(1000, 16_000_000);
-        let url = format!("quic://{}", endpoint.local_addr().unwrap());
-        let (release_tx, mut release_rx) = tokio::sync::oneshot::channel::<()>();
-        let (publish_tx, publish_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let connection = endpoint.accept().await.unwrap().await.unwrap();
-            let (mut send, mut recv) = connection.accept_bi().await.unwrap();
-            accept_connect(&mut recv, &mut send).await;
-            let send = Arc::new(tokio::sync::Mutex::new(send));
-            tokio::spawn(acknowledge_subscriptions(recv, Arc::clone(&send)));
-            let mut held = Vec::new();
-            loop {
-                tokio::select! {
-                    stream = connection.accept_uni() => match stream {
-                        Ok(stream) => held.push(stream),
-                        Err(_) => return,
-                    },
-                    _ = &mut release_rx => break,
-                }
-            }
-            for stream in held {
-                tokio::spawn(acknowledge_subscriptions(stream, Arc::clone(&send)));
-            }
-            let answering = Arc::clone(&send);
-            tokio::spawn(async move {
-                while let Ok(stream) = connection.accept_uni().await {
-                    tokio::spawn(acknowledge_subscriptions(stream, Arc::clone(&answering)));
-                }
-            });
-            let _ = publish_rx.await;
-            send.lock()
-                .await
-                .write_all(&[0x30, 0x06, 0x00, 0x03, b't', b'/', b'a', 0x00])
-                .await
-                .unwrap();
-            tokio::time::sleep(CANCEL_AFTER * 2).await;
-        });
-        let client =
-            connected_quic_client("unsubscribe-overtakes", &url, StreamStrategy::DataPerTopic)
-                .await;
-        for index in 0..100 {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(1),
-                client.publish_qos0(format!("t/{index}"), vec![7u8; 256 * 1024]),
-            )
-            .await;
-        }
-        tokio::time::sleep(CANCEL_AFTER).await;
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counting = Arc::clone(&calls);
-        let subscribing = client.clone();
-        let subscribe = tokio::spawn(async move {
-            subscribing
-                .subscribe("t/a", move |_| {
-                    counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                })
-                .await
-        });
-        tokio::time::sleep(CANCEL_AFTER).await;
-        let waiting = !subscribe.is_finished();
-        let unsubscribed = tokio::time::timeout(SETTLE_WITHIN / 2, client.unsubscribe("t/a")).await;
-        release_tx.send(()).unwrap();
-        let subscribed = tokio::time::timeout(SETTLE_WITHIN, subscribe).await;
-        publish_tx.send(()).unwrap();
-        server.await.unwrap();
-        let delivered = calls.load(std::sync::atomic::Ordering::SeqCst);
-
-        assert!(
-            waiting,
-            "the subscribe must wait for a stream before its commit"
-        );
-        assert!(matches!(unsubscribed, Ok(Ok(()))), "{unsubscribed:?}");
-        assert!(matches!(subscribed, Ok(Ok(Ok(_)))), "{subscribed:?}");
-        assert_eq!(
-            delivered, 1,
-            "the subscribe was granted after an unsubscribe overtook it, so its callback must receive the PUBLISH"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

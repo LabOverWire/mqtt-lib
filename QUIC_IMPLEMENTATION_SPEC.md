@@ -22,7 +22,7 @@ QUIC multistream support allows different stream allocation strategies, each off
 |----------|-------------|----------|
 | `ControlOnly` | Single bidirectional stream for all packets | Simple deployments, maximum compatibility |
 | `DataPerPublish` | New unidirectional stream per QoS 1/2 publish | High-throughput publishing |
-| `DataPerTopic` | Cached stream per topic (LRU, max 100 entries); a topic falls back to the control stream when the broker's stream limit is reached | Topic isolation |
+| `DataPerTopic` | One route per topic for the whole connection: the first 100 topics each get their own stream, or the control stream when the broker's stream limit is reached; later topics share those 100 routes | Topic isolation |
 
 > **Note:** `DataPerSubscription` is deprecated and architecturally identical to `DataPerTopic`. Use `DataPerTopic` instead.
 
@@ -220,7 +220,7 @@ This section contains source-level details for developers working on the QUIC tr
 | URL parsing (quic://) | Complete |
 | Certificate verification | Complete |
 | Simple Multistreams (ControlOnly, DataPerPublish, DataPerTopic) | Complete |
-| Per-topic stream caching (LRU eviction) | Complete |
+| Per-topic stream routes (fixed for the connection, 100 routes) | Complete |
 | Broker QUIC support (QuicAcceptor, multi-stream handling) | Complete |
 | Server-initiated streams (ServerStreamManager) | Complete |
 | Datagram support (QoS 0 over unreliable QUIC datagrams, RFC 9221) | Complete |
@@ -232,7 +232,7 @@ This section contains source-level details for developers working on the QUIC tr
 
 **Client:**
 - `crates/mqtt5/src/transport/quic.rs` — QuicTransport, QuicConfig, StreamStrategy, ClientTransportConfig
-- `crates/mqtt5/src/transport/quic_stream_manager.rs` — QuicStreamManager with LRU cache and flow header support
+- `crates/mqtt5/src/transport/quic_stream_manager.rs` — QuicStreamManager with per-topic routes and flow header support
 - `crates/mqtt5/src/client/direct/mod.rs` — DirectClientInner stores quic_connection, quic_endpoint, quic_stream_manager
 - `crates/mqtt5/src/client/direct/unified.rs` — UnifiedReader/UnifiedWriter with Quic variants
 
@@ -271,7 +271,7 @@ graph TD
     subgraph "QuicStreamManager (client-side, unidirectional streams)"
         C1["ControlOnly<br/>all packets on control bidirectional stream"]
         C2["DataPerPublish<br/>open_uni() per publish, finish() after send"]
-        C3["DataPerTopic<br/>cached route per topic (LRU, max 100 entries):<br/>own unidirectional stream, or the control stream at the peer stream limit"]
+        C3["DataPerTopic<br/>fixed route per topic (100 routes, shared past 100 topics):<br/>own unidirectional stream, or the control stream at the peer stream limit"]
     end
 
     subgraph "ServerStreamManager (broker-side)"
@@ -341,7 +341,7 @@ Disconnect sequence:
 
 Manages client-side data streams using `Arc<Connection>`:
 - **DataPerPublish**: opens unidirectional stream, writes optional flow header + packet, calls `finish()`, then `yield_now()` to allow I/O driver to transmit
-- **DataPerTopic**: caches one stream per topic with LRU eviction (300s idle timeout, max 100 cached entries); when the broker's stream limit blocks a new stream, the topic is sent on the control stream (see Stream Lifecycle)
+- **DataPerTopic**: keeps one route per topic for the whole connection, at most 100 routes, never evicted or closed when idle; when the broker's stream limit blocks a new stream, the route is the control stream (see Stream Lifecycle)
 - **Flow headers**: when enabled, writes `DataFlowHeader` (type 0x12) at beginning of each new data stream
 - **Topic aliases**: with DataPerPublish, DataPerTopic or datagrams enabled, the client sends every PUBLISH with its full topic name and no Topic Alias, and routes it by that topic. The broker keeps one alias table per connection (MQTT-3.3.2-7) and QUIC orders data only within a stream, so an alias set on one stream or datagram could be used on another before it arrived
 
@@ -389,8 +389,9 @@ Flow headers use RFC 9000 encoding (2-bit length prefix), distinct from MQTT's v
 ### Stream Lifecycle
 
 - **DataPerPublish (client):** open_uni → write flow header → write packet → finish() → yield_now()
-- **DataPerTopic (client/broker):** Cached with 300s idle timeout and LRU eviction at 100 entries. On the client an entry is either the topic's own stream or the control stream (see Peer stream limit). Streams are finished on eviction.
-- **Peer stream limit (client):** a new topic stream is opened only if the broker's concurrent stream limit allows it right away. Otherwise the packet goes on the control stream, and the cache keeps a control-stream entry for that topic, so the topic's later packets follow it on the control stream. The entry counts toward the 100-entry cache and leaves it by the same rules as a stream entry (LRU eviction at the cap, 300s idle timeout), but only once its last packet has been flushed to the control stream; the next packet for that topic then opens a stream if credit allows. A topic that already has its own stream keeps it. A topic keeps its order while it stays in the cache. When a busy topic is evicted, its next packets take a new route (a new stream, the control stream, or back), and the broker reads each route in its own task, so they can overtake packets still being read on the old route (#475). SUBSCRIBE and UNSUBSCRIBE on a topic flow are routed the same way, so a SUBSCRIBE that cannot get a stream is sent on the control stream as an ordinary subscription. No stream is finished to win stream credit. The standalone `QuicStreamManager::send_on_topic_stream` and `send_packet_on_stream`, which have no control stream, still wait for stream credit.
+- **DataPerTopic (client):** a topic keeps one route for the whole connection. The first 100 topics each get a route of their own: a unidirectional stream, or the control stream (see Peer stream limit). Every later topic uses one of those 100 routes, picked by a hash of the topic, and shares it with the topics already on it. Routes are not evicted and not closed when idle; they end with the connection. A route is replaced only when its stream has failed (the broker stopped or reset it, or a write failed), or when `discard_flow` discards its flow. A stopped stream is noticed by the next write to it, which fails; the write after that opens the new route. The broker reads each stream in its own task, and the client cannot tell when the broker has read the end of a stream it finished, so a topic moved to another route could have its next packets overtake earlier ones (#475). A SUBSCRIBE with one filter goes on that filter's own route when the filter has one or one of the 100 is still free, and on the control stream otherwise; an UNSUBSCRIBE with one filter goes on the filter's own route, and on the control stream when the filter has none, so it reaches the broker on the flow the subscription was made on (the broker matches an UNSUBSCRIBE by flow). A subscription made on a topic flow lasts until it is unsubscribed: MQoQ §9.13 removes a flow's subscriptions when its stream ends with FIN, and the route's stream is not finished while the client is connected (#476). Topics past the first 100 share a route, so a large packet on one of them holds up the others on that route.
+- **DataPerTopic (broker):** Cached with 300s idle timeout and LRU eviction at 100 entries. Streams are finished on eviction.
+- **Peer stream limit (client):** a new route is a stream only if the broker's concurrent stream limit allows one right away; otherwise it is the control stream, and it stays the control stream for the connection. Since topic streams stay open, the client holds at most 100 topic streams, or fewer when the broker's limit is lower. A SUBSCRIBE that goes on a control-stream route is an ordinary subscription. No stream is finished to win stream credit. The standalone `QuicStreamManager::send_on_topic_stream` and `send_packet_on_stream`, which have no control stream, still wait for stream credit.
 - **Control stream:** Persists for connection lifetime. Only closed on disconnect.
 
 ### Disconnect Draining

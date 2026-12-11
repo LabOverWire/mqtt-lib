@@ -193,7 +193,6 @@ pub struct UnifiedWriter {
     flush_wanted: AtomicU64,
     flush_queued: AtomicBool,
     background_flusher: OnceLock<tokio::sync::mpsc::UnboundedSender<Arc<UnifiedWriter>>>,
-    drained: Option<Arc<tokio::sync::Notify>>,
     #[cfg(feature = "transport-quic")]
     slot: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     #[cfg(test)]
@@ -230,7 +229,6 @@ impl UnifiedWriter {
             flush_wanted: AtomicU64::new(0),
             flush_queued: AtomicBool::new(false),
             background_flusher: OnceLock::new(),
-            drained: None,
             #[cfg(feature = "transport-quic")]
             slot: Mutex::new(None),
             #[cfg(test)]
@@ -268,38 +266,18 @@ impl UnifiedWriter {
     }
 
     #[cfg(feature = "transport-quic")]
-    #[must_use]
-    pub fn with_drained(mut self, drained: Arc<tokio::sync::Notify>) -> Self {
-        self.drained = Some(drained);
-        self
+    pub fn quic_unopened(connection: Arc<Connection>, header: Option<BytesMut>) -> Self {
+        Self::quic_data(WriterStream::QuicUnopened(connection), header)
     }
 
     #[cfg(feature = "transport-quic")]
-    pub fn quic_unopened(
-        connection: Arc<Connection>,
-        drained: Arc<tokio::sync::Notify>,
-        header: Option<BytesMut>,
-    ) -> Self {
-        Self::quic_data(WriterStream::QuicUnopened(connection), drained, header)
+    pub fn quic_opened(stream: SendStream, header: Option<BytesMut>) -> Self {
+        Self::quic_data(WriterStream::Quic(stream), header)
     }
 
     #[cfg(feature = "transport-quic")]
-    pub fn quic_opened(
-        stream: SendStream,
-        drained: Arc<tokio::sync::Notify>,
-        header: Option<BytesMut>,
-    ) -> Self {
-        Self::quic_data(WriterStream::Quic(stream), drained, header)
-    }
-
-    #[cfg(feature = "transport-quic")]
-    fn quic_data(
-        stream: WriterStream,
-        drained: Arc<tokio::sync::Notify>,
-        header: Option<BytesMut>,
-    ) -> Self {
+    fn quic_data(stream: WriterStream, header: Option<BytesMut>) -> Self {
         let mut writer = Self::new(stream);
-        writer.drained = Some(drained);
         if let Some(header) = header {
             writer.transport.get_mut().prefix = header;
         }
@@ -480,7 +458,6 @@ impl UnifiedWriter {
                     .map_or(true, |p| p.flushed < end)
             } => {
                 role.release();
-                self.notify_drained();
                 return if closed {
                     Err(MqttError::NotConnected)
                 } else {
@@ -489,7 +466,7 @@ impl UnifiedWriter {
             }
         };
         let mut rounds_past_end = 0;
-        let (result, drained) = loop {
+        let result = loop {
             let flushed = self.record_flushed(&transport);
             if transport.unsent() == 0 {
                 let mut pending = self.pending.lock();
@@ -499,14 +476,11 @@ impl UnifiedWriter {
                     let stranded = !pending.bytes.is_empty();
                     pending.flushing = false;
                     role.released(stranded);
-                    break (
-                        if done {
-                            Ok(())
-                        } else {
-                            Err(MqttError::NotConnected)
-                        },
-                        !stranded,
-                    );
+                    break if done {
+                        Ok(())
+                    } else {
+                        Err(MqttError::NotConnected)
+                    };
                 }
                 self.take_pending(&mut transport, &mut pending);
                 if flushed >= end {
@@ -515,13 +489,10 @@ impl UnifiedWriter {
             }
             if let Err(e) = self.write_step(&mut transport).await {
                 role.release();
-                break (if self.is_flushed(end) { Ok(()) } else { Err(e) }, true);
+                break if self.is_flushed(end) { Ok(()) } else { Err(e) };
             }
         };
         drop(transport);
-        if drained || result.is_err() {
-            self.notify_drained();
-        }
         result
     }
 
@@ -532,16 +503,13 @@ impl UnifiedWriter {
     }
 
     fn advance_flushed(&self, flushed: u64) {
-        let advanced = self.progress.send_if_modified(|progress| {
+        self.progress.send_if_modified(|progress| {
             let advanced = progress.flushed < flushed;
             if advanced {
                 progress.flushed = flushed;
             }
             advanced
         });
-        if advanced {
-            self.notify_drained();
-        }
     }
 
     fn take_pending(&self, transport: &mut Transport, pending: &mut Pending) {
@@ -613,12 +581,6 @@ impl UnifiedWriter {
         self.progress.borrow().write_failed
     }
 
-    fn notify_drained(&self) {
-        if let Some(drained) = &self.drained {
-            drained.notify_waiters();
-        }
-    }
-
     pub fn is_flushed(&self, end: u64) -> bool {
         self.progress.borrow().flushed >= end
     }
@@ -652,7 +614,6 @@ impl UnifiedWriter {
         self.progress.send_modify(|progress| progress.closed = true);
         drop(pending);
         self.room.notify_waiters();
-        self.notify_drained();
     }
 
     pub async fn close(&self, final_packet: Option<Packet>) -> Result<()> {
@@ -703,21 +664,8 @@ impl UnifiedWriter {
     }
 
     #[cfg(feature = "transport-quic")]
-    pub fn try_finish_idle(&self) -> bool {
-        let mut pending = self.pending.lock();
-        if !pending.bytes.is_empty() || pending.flushing {
-            return false;
-        }
-        let Ok(mut transport) = self.transport.try_lock() else {
-            return false;
-        };
-        if transport.unsent() != 0 {
-            return false;
-        }
-        pending.closed = true;
-        self.progress.send_modify(|progress| progress.closed = true);
-        transport.end_quic_stream();
-        true
+    pub fn is_closed(&self) -> bool {
+        self.progress.borrow().closed
     }
 
     #[cfg(feature = "transport-quic")]
