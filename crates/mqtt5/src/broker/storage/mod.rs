@@ -646,8 +646,8 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails to load retained messages.
     pub async fn initialize(&self) -> Result<()> {
-        let retained_messages = self.backend.get_all_retained_messages().await?;
         let mut cache = self.retained_cache.write().await;
+        let retained_messages = self.backend.get_all_retained_messages().await?;
         for (topic, msg) in retained_messages {
             cache.insert(topic, msg);
         }
@@ -660,12 +660,16 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails to persist the message.
     pub async fn store_retained(&self, topic: &str, message: RetainedMessage) -> Result<()> {
-        self.retained_cache
-            .write()
-            .await
-            .insert(topic.to_string(), message.clone());
-
-        self.backend.store_retained_message(topic, message).await
+        let mut cache = self.retained_cache.write().await;
+        let previous = cache.insert(topic.to_string(), message.clone());
+        let stored = self.backend.store_retained_message(topic, message).await;
+        if stored.is_err() {
+            match previous {
+                Some(previous) => cache.insert(topic.to_string(), previous),
+                None => cache.remove(topic),
+            };
+        }
+        stored
     }
 
     /// Get retained message
@@ -681,19 +685,21 @@ impl<B: StorageBackend + 'static> Storage<B> {
                 return Some(current.clone());
             }
             cache.remove(topic);
-            drop(cache);
             if let Err(e) = self.backend.remove_expired_retained_message(topic).await {
                 warn!("Failed to remove expired retained message for {topic}: {e}");
             }
             return None;
         }
 
+        let mut cache = self.retained_cache.write().await;
+        if let Some(current) = cache.get(topic) {
+            return Some(current)
+                .filter(|current| !current.is_expired())
+                .cloned();
+        }
         match self.backend.get_retained_message(topic).await {
             Ok(Some(msg)) if !msg.is_expired() => {
-                self.retained_cache
-                    .write()
-                    .await
-                    .insert(topic.to_string(), msg.clone());
+                cache.insert(topic.to_string(), msg.clone());
                 Some(msg)
             }
             _ => None,
@@ -705,9 +711,13 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails to remove the message.
     pub async fn remove_retained(&self, topic: &str) -> Result<()> {
-        self.retained_cache.write().await.remove(topic);
-
-        self.backend.remove_retained_message(topic).await
+        let mut cache = self.retained_cache.write().await;
+        let previous = cache.remove(topic);
+        let removed = self.backend.remove_retained_message(topic).await;
+        if let (Err(_), Some(previous)) = (&removed, previous) {
+            cache.insert(topic.to_string(), previous);
+        }
+        removed
     }
 
     /// Get retained messages matching topic filter
@@ -721,7 +731,7 @@ impl<B: StorageBackend + 'static> Storage<B> {
             .read()
             .await
             .iter()
-            .filter(|(topic, _)| topic_matches_filter(topic, topic_filter))
+            .filter(|(topic, msg)| !msg.is_expired() && topic_matches_filter(topic, topic_filter))
             .map(|(topic, msg)| (topic.clone(), msg.clone()))
             .collect()
     }
