@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A delayed will pending at shutdown is published when the broker shuts down**, not after its Will Delay Interval (#438). The broker does not re-arm stored wills at restart, so such a will was lost before.
 - **The shutdown storage flush is bounded by the size of the buffered batch, not by a timer** (#438), so a large backlog lengthens shutdown instead of being partly lost.
 - **A `FileBackend` dropped without `shutdown()` keeps its directory locked until its writer has written what was queued** (#438). Writes issued after `shutdown()` are not persisted; the backend logs them with their counts when it drops. Code that drops a backend and reopens its directory right away should call `shutdown()` first.
+- **The broker publish handler no longer panics on a missing client id, packet identifier or QUIC connection** (#477). Those values are set on every reachable path, so behaviour there is unchanged. If one is missing, PUBLISH and PUBREL handling now returns a protocol error and the acknowledgement handlers skip their storage update, instead of panicking the connection task. A PUBREL that arrives before the client id is set ends the connection instead of being answered.
 
 ### Fixed
 
