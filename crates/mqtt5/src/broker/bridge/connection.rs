@@ -526,6 +526,10 @@ fn next_hashed_identifier(identifier: u32) -> u32 {
     FIRST_HASHED_IDENTIFIER + (identifier - FIRST_HASHED_IDENTIFIER + 1) % HASHED_IDENTIFIER_COUNT
 }
 
+fn positional_identifier(index: usize) -> u32 {
+    u32::try_from(index + 1).unwrap_or(u32::MAX)
+}
+
 fn is_positional_identifier(identifier: u32) -> bool {
     identifier < FIRST_HASHED_IDENTIFIER
 }
@@ -1753,7 +1757,14 @@ impl BridgeConnection {
             };
             let named: Vec<&IngressFilter> = filters
                 .iter()
-                .filter(|filter| ids.contains(&filter.identifier) && topic_matches(filter))
+                .enumerate()
+                .filter(|(index, filter)| {
+                    let positional = positional_identifier(*index);
+                    let identified = ids.contains(&filter.identifier)
+                        || (is_positional_identifier(positional) && ids.contains(&positional));
+                    identified && topic_matches(filter)
+                })
+                .map(|(_, filter)| filter)
                 .collect();
             let routable_by_topic = ids.iter().all(|id| {
                 is_positional_identifier(*id)

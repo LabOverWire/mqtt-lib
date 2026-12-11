@@ -314,8 +314,10 @@ async fn removed_overlapping_filter_does_not_duplicate_live_messages() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn queued_message_with_a_positional_identifier_from_before_the_upgrade_is_routed_by_topic() {
+async fn backlog_after_upgrade(
+    old_subscriptions: &[(&str, u32)],
+    upgraded_order: &[(&str, &str)],
+) -> Vec<String> {
     let remote = start_session_keeping_remote().await;
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = proxy_listener.local_addr().unwrap();
@@ -338,33 +340,36 @@ async fn queued_message_with_a_positional_identifier_from_before_the_upgrade_is_
         )
         .await
         .unwrap();
-    old_bridge
-        .subscribe_with_options(
-            "a/#",
-            SubscribeOptions {
-                qos: QoS::AtLeastOnce,
-                subscription_identifier: Some(2),
-                ..Default::default()
-            },
-            |_| {},
-        )
-        .await
-        .unwrap();
+    for (filter, identifier) in old_subscriptions {
+        old_bridge
+            .subscribe_with_options(
+                *filter,
+                SubscribeOptions {
+                    qos: QoS::AtLeastOnce,
+                    subscription_identifier: Some(*identifier),
+                    ..Default::default()
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+    }
     old_bridge.disconnect().await.unwrap();
     publisher.publish_qos1("a/x", b"x".to_vec()).await.unwrap();
 
-    let upgraded = start_broker(local_config(proxy, &[("a/#", "fromA/")])).await;
+    let upgraded = start_broker(local_config(proxy, upgraded_order)).await;
     let (watcher, received) = watch(upgraded.addr, "upgraded-watcher").await;
     open.store(true, Ordering::SeqCst);
     let ready = publish_until_delivered(&publisher, &received, "a/ready").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let topics: Vec<String> = received
+    let mut topics: Vec<String> = received
         .lock()
         .unwrap()
         .iter()
         .filter(|t| t.ends_with("/a/x"))
         .cloned()
         .collect();
+    topics.sort();
     let _ = watcher.disconnect().await;
     let _ = publisher.disconnect().await;
     upgraded.stop().await;
@@ -372,10 +377,31 @@ async fn queued_message_with_a_positional_identifier_from_before_the_upgrade_is_
     remote.stop().await;
 
     assert!(ready, "setup: the upgraded bridge never delivered");
+    topics
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_message_with_a_positional_identifier_from_before_the_upgrade_is_routed_by_topic() {
+    let topics = backlog_after_upgrade(&[("a/#", 2)], &[("a/#", "fromA/")]).await;
     assert_eq!(
         topics,
         vec!["fromA/a/x".to_string()],
         "a/x was queued under positional identifier 2 before the upgrade, but it was routed as {topics:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_messages_with_positional_identifiers_of_overlapping_filters_reach_each_mapping_once(
+) {
+    let topics = backlog_after_upgrade(
+        &[("a/#", 1), ("a/+", 2)],
+        &[("a/#", "fromA/"), ("a/+", "fromP/")],
+    )
+    .await;
+    assert_eq!(
+        topics,
+        vec!["fromA/a/x".to_string(), "fromP/a/x".to_string()],
+        "a/x was queued once under positional identifier 1 (a/#) and once under 2 (a/+), with the mappings in the same order after the upgrade, but it was routed as {topics:?}"
     );
 }
 
