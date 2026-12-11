@@ -18,10 +18,10 @@ struct RunningBridge {
 }
 
 impl RunningBridge {
-    async fn shut_down(self) -> Result<()> {
+    async fn shut_down(mut self) -> Result<()> {
         let stopped = self.connection.stop().await;
         self.task.abort();
-        if let Err(e) = self.task.await {
+        if let Err(e) = (&mut self.task).await {
             if !e.is_cancelled() {
                 error!(
                     "Bridge '{}' task failed: {e}",
@@ -30,6 +30,12 @@ impl RunningBridge {
             }
         }
         stopped
+    }
+}
+
+impl Drop for RunningBridge {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -254,8 +260,12 @@ impl BridgeManager {
     pub async fn stop_all(&self) -> Result<()> {
         info!("Stopping all bridges");
 
-        let drained: Vec<(String, RunningBridge)> = self.bridges.write().drain().collect();
-        for (name, running) in drained {
+        let names = self.list_bridges();
+        for name in names {
+            let removed = self.bridges.write().remove(&name);
+            let Some(running) = removed else {
+                continue;
+            };
             debug!("Stopping bridge '{name}'");
             if let Err(e) = running.shut_down().await {
                 error!("Failed to stop bridge '{name}': {e}");
