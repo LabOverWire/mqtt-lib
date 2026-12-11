@@ -87,6 +87,13 @@ async fn publish_through_transform(sent_qos: QoS, routed_qos: Option<QoS>) {
         collector.count()
     );
     assert!(
+        collector
+            .get_messages()
+            .iter()
+            .all(|message| message.payload == b"transformed"),
+        "a subscriber received a message that was not transformed"
+    );
+    assert!(
         publisher.is_connected().await,
         "the broker disconnected the publisher"
     );
@@ -103,7 +110,7 @@ async fn a_qos2_publish_transformed_without_a_packet_id_completes() {
 }
 
 #[tokio::test]
-async fn a_qos0_publish_transformed_to_qos1_is_not_acknowledged() {
+async fn a_qos0_publish_transformed_to_qos1_is_delivered_and_keeps_the_connection() {
     publish_through_transform(QoS::AtMostOnce, Some(QoS::AtLeastOnce)).await;
 }
 
