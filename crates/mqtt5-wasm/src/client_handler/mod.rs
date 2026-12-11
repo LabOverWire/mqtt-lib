@@ -27,6 +27,7 @@ use mqtt5_protocol::KeepaliveConfig;
 use outbound::OutboundInflight;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use tracing::{debug, error, info, warn};
@@ -108,6 +109,8 @@ pub struct WasmClientHandler {
     pub(super) pending_connect: Option<PendingConnect>,
     event_callbacks: WasmEventCallbacks,
 }
+
+pub(super) const CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 static HANDLER_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
@@ -326,6 +329,9 @@ impl WasmClientHandler {
             return Err(e);
         }
         self.stats.client_connected();
+        self.resource_monitor
+            .register_connection(client_id.clone(), CLIENT_IP)
+            .await;
 
         let result = self
             .packet_loop(&mut reader, writer, disconnect_rx, queue)
@@ -340,6 +346,9 @@ impl WasmClientHandler {
         };
 
         self.fire_client_disconnect(&client_id, reason, unexpected);
+        self.resource_monitor
+            .unregister_connection(&client_id, CLIENT_IP)
+            .await;
         self.stats.client_disconnected();
 
         result
