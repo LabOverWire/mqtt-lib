@@ -511,13 +511,23 @@ fn reached_filters(filter: &str, filters: &[IngressFilter], with_identifiers: bo
         .collect()
 }
 
+const FIRST_HASHED_IDENTIFIER: u32 = 65_536;
 const MAX_SUBSCRIPTION_IDENTIFIER: u32 = 268_435_455;
+const HASHED_IDENTIFIER_COUNT: u32 = MAX_SUBSCRIPTION_IDENTIFIER - FIRST_HASHED_IDENTIFIER + 1;
 
 fn filter_hash(filter: &str) -> u32 {
     let hash = filter.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
     });
-    hash % MAX_SUBSCRIPTION_IDENTIFIER + 1
+    FIRST_HASHED_IDENTIFIER + hash % HASHED_IDENTIFIER_COUNT
+}
+
+fn next_hashed_identifier(identifier: u32) -> u32 {
+    FIRST_HASHED_IDENTIFIER + (identifier - FIRST_HASHED_IDENTIFIER + 1) % HASHED_IDENTIFIER_COUNT
+}
+
+fn is_positional_identifier(identifier: u32) -> bool {
+    identifier < FIRST_HASHED_IDENTIFIER
 }
 
 fn stable_identifiers(filters: &[&str]) -> Vec<u32> {
@@ -528,7 +538,7 @@ fn stable_identifiers(filters: &[&str]) -> Vec<u32> {
     for index in by_name {
         let mut identifier = filter_hash(filters[index]);
         while taken.contains(&identifier) {
-            identifier = identifier % MAX_SUBSCRIPTION_IDENTIFIER + 1;
+            identifier = next_hashed_identifier(identifier);
         }
         taken.push(identifier);
         identifiers[index] = identifier;
@@ -1737,34 +1747,48 @@ impl BridgeConnection {
             publish.properties.inject_sender(None);
             publish.properties.inject_client_id(None);
 
-            let selected: Vec<&IngressFilter> = if ids.is_empty() {
-                if !noted_missing_ids.swap(true, Ordering::Relaxed) {
+            let named: Vec<&IngressFilter> = filters
+                .iter()
+                .filter(|filter| ids.contains(&filter.identifier))
+                .collect();
+            let only_positional = ids.iter().all(|id| is_positional_identifier(*id));
+            let selected: Vec<&IngressFilter> = match (named.is_empty(), only_positional) {
+                (false, _) => named,
+                (true, true) => {
+                    if ids.is_empty() {
+                        if !noted_missing_ids.swap(true, Ordering::Relaxed) {
+                            debug!(
+                                bridge = %bridge_name,
+                                "Remote sends no subscription identifiers; routing by topic"
+                            );
+                        }
+                    } else {
+                        debug!(
+                            bridge = %bridge_name,
+                            topic = %publish.topic_name,
+                            ?ids,
+                            "Positional subscription identifiers from an earlier version; routing by topic"
+                        );
+                    }
+                    filters
+                        .iter()
+                        .filter(|filter| {
+                            let (remote_filter, _) =
+                                parse_shared_subscription(&filter.remote_filter);
+                            topic_matches_filter(&publish.topic_name, remote_filter)
+                        })
+                        .collect()
+                }
+                (true, false) => {
                     debug!(
                         bridge = %bridge_name,
-                        "Remote sends no subscription identifiers; routing by topic"
+                        topic = %publish.topic_name,
+                        ?ids,
+                        "Subscription identifiers name a filter no longer configured; dropping remote delivery"
                     );
+                    Vec::new()
                 }
-                filters
-                    .iter()
-                    .filter(|filter| {
-                        let (remote_filter, _) = parse_shared_subscription(&filter.remote_filter);
-                        topic_matches_filter(&publish.topic_name, remote_filter)
-                    })
-                    .collect()
-            } else {
-                filters
-                    .iter()
-                    .filter(|filter| ids.contains(&filter.identifier))
-                    .collect()
             };
-            if selected.is_empty() && !ids.is_empty() {
-                debug!(
-                    bridge = %bridge_name,
-                    topic = %publish.topic_name,
-                    ?ids,
-                    "Subscription identifiers name no current filter; dropping remote delivery"
-                );
-            }
             let mappings: Vec<&TopicMappingCore> = selected
                 .into_iter()
                 .flat_map(|filter| filter.mappings.iter())
@@ -2127,8 +2151,9 @@ impl BridgeConnection {
 #[cfg(test)]
 mod tests {
     use super::{
-        filter_hash, filters_overlap, stable_identifiers, subscriptions_without_identifiers,
-        BridgeConnection, IngressFilter, MAX_SUBSCRIPTION_IDENTIFIER,
+        filter_hash, filters_overlap, is_positional_identifier, next_hashed_identifier,
+        stable_identifiers, subscriptions_without_identifiers, BridgeConnection, IngressFilter,
+        FIRST_HASHED_IDENTIFIER, MAX_SUBSCRIPTION_IDENTIFIER,
     };
     use crate::broker::bridge::{BridgeConfig, BridgeDirection, BridgeError, BridgeProtocol};
     use crate::broker::router::MessageRouter;
@@ -2189,7 +2214,28 @@ mod tests {
         assert_ne!(identifiers[0], identifiers[2]);
         assert!(identifiers
             .iter()
-            .all(|identifier| (1..=MAX_SUBSCRIPTION_IDENTIFIER).contains(identifier)));
+            .all(|identifier| !is_positional_identifier(*identifier)
+                && *identifier <= MAX_SUBSCRIPTION_IDENTIFIER));
+    }
+
+    #[test]
+    fn probing_wraps_within_the_hashed_identifiers() {
+        assert_eq!(
+            next_hashed_identifier(MAX_SUBSCRIPTION_IDENTIFIER),
+            FIRST_HASHED_IDENTIFIER
+        );
+        assert_eq!(
+            next_hashed_identifier(FIRST_HASHED_IDENTIFIER),
+            FIRST_HASHED_IDENTIFIER + 1
+        );
+    }
+
+    #[test]
+    fn positional_identifiers_are_below_every_hashed_identifier() {
+        assert!(is_positional_identifier(1));
+        assert!(is_positional_identifier(FIRST_HASHED_IDENTIFIER - 1));
+        assert!(!is_positional_identifier(FIRST_HASHED_IDENTIFIER));
+        assert!(!is_positional_identifier(filter_hash("")));
     }
 
     #[test]

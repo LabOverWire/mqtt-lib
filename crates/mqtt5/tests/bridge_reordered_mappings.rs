@@ -5,7 +5,7 @@ use mqtt5::broker::config::StorageBackend;
 use mqtt5::broker::{BrokerConfig, BrokerShutdownHandle, MqttBroker, StorageConfig};
 use mqtt5::client::MqttClient;
 use mqtt5::time::Duration;
-use mqtt5::QoS;
+use mqtt5::{ConnectOptions, QoS, SubscribeOptions};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,6 +48,19 @@ async fn start_broker(config: BrokerConfig) -> RunningBroker {
         task,
         shutdown,
     }
+}
+
+async fn start_session_keeping_remote() -> RunningBroker {
+    start_broker(
+        BrokerConfig::default()
+            .with_bind_address(free_port())
+            .with_storage(StorageConfig {
+                backend: StorageBackend::Memory,
+                enable_persistence: true,
+                ..Default::default()
+            }),
+    )
+    .await
 }
 
 fn local_config(remote: SocketAddr, order: &[(&str, &str)]) -> BrokerConfig {
@@ -123,16 +136,7 @@ async fn queued_routing_after_restart(
     first_order: &[(&str, &str)],
     second_order: &[(&str, &str)],
 ) -> Vec<String> {
-    let remote = start_broker(
-        BrokerConfig::default()
-            .with_bind_address(free_port())
-            .with_storage(StorageConfig {
-                backend: StorageBackend::Memory,
-                enable_persistence: true,
-                ..Default::default()
-            }),
-    )
-    .await;
+    let remote = start_session_keeping_remote().await;
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = proxy_listener.local_addr().unwrap();
     let open = Arc::new(AtomicBool::new(true));
@@ -231,16 +235,7 @@ async fn queued_message_whose_filter_is_gone_after_restart_is_dropped() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removed_overlapping_filter_does_not_duplicate_live_messages() {
-    let remote = start_broker(
-        BrokerConfig::default()
-            .with_bind_address(free_port())
-            .with_storage(StorageConfig {
-                backend: StorageBackend::Memory,
-                enable_persistence: true,
-                ..Default::default()
-            }),
-    )
-    .await;
+    let remote = start_session_keeping_remote().await;
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = proxy_listener.local_addr().unwrap();
     let open = Arc::new(AtomicBool::new(true));
@@ -299,5 +294,70 @@ async fn removed_overlapping_filter_does_not_duplicate_live_messages() {
         topics,
         vec!["fromA/a/x".to_string()],
         "live a/x after removing the a/x mapping was routed as {topics:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_message_with_a_positional_identifier_from_before_the_upgrade_is_routed_by_topic() {
+    let remote = start_session_keeping_remote().await;
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = proxy_listener.local_addr().unwrap();
+    let open = Arc::new(AtomicBool::new(false));
+    let proxy_task = tokio::spawn(gated_proxy(proxy_listener, remote.addr, Arc::clone(&open)));
+    let publisher = MqttClient::new("positional-publisher");
+    publisher
+        .connect(&format!("mqtt://{}", remote.addr))
+        .await
+        .unwrap();
+
+    let old_bridge = MqttClient::new("bridge-reordered");
+    old_bridge
+        .connect_with_options(
+            &format!("mqtt://{}", remote.addr),
+            ConnectOptions::new("bridge-reordered")
+                .with_clean_start(false)
+                .with_session_expiry_interval(300)
+                .with_automatic_reconnect(false),
+        )
+        .await
+        .unwrap();
+    old_bridge
+        .subscribe_with_options(
+            "a/#",
+            SubscribeOptions {
+                qos: QoS::AtLeastOnce,
+                subscription_identifier: Some(2),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+    old_bridge.disconnect().await.unwrap();
+    publisher.publish_qos1("a/x", b"x".to_vec()).await.unwrap();
+
+    let upgraded = start_broker(local_config(proxy, &[("a/#", "fromA/")])).await;
+    let (watcher, received) = watch(upgraded.addr, "upgraded-watcher").await;
+    open.store(true, Ordering::SeqCst);
+    let ready = publish_until_delivered(&publisher, &received, "a/ready").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let topics: Vec<String> = received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| t.ends_with("/a/x"))
+        .cloned()
+        .collect();
+    let _ = watcher.disconnect().await;
+    let _ = publisher.disconnect().await;
+    upgraded.stop().await;
+    proxy_task.abort();
+    remote.stop().await;
+
+    assert!(ready, "setup: the upgraded bridge never delivered");
+    assert_eq!(
+        topics,
+        vec!["fromA/a/x".to_string()],
+        "a/x was queued under positional identifier 2 before the upgrade, but it was routed as {topics:?}"
     );
 }

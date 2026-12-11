@@ -1353,6 +1353,8 @@ The backend URL scheme must match the transport the client should use for the ba
 
 Direction values: `"in"` forwards from remote to local, `"out"` forwards from local to remote, and `"both"` enables bidirectional forwarding.
 
+When the remote supports Subscription Identifiers, the bridge subscribes each remote filter of an `"in"` or `"both"` mapping with an identifier derived from the filter (65536 to 268435455), and routes each incoming message to the mappings of the filters its identifiers name. The mappings can be listed in any order: a message the remote queued while the bridge was down reaches the mapping it was queued for after a restart. A message the remote delivers through a filter removed from `topics`, which its session for the bridge still holds, is dropped. A message queued by a version that numbered the filters by position (identifiers below 65536) is routed by its topic.
+
 ### Complete Configuration Examples
 
 #### Minimal Configuration
