@@ -63,6 +63,18 @@ impl TopicRoutes {
             .or_else(|| (self.owners.len() >= MAX_DATA_STREAMS).then(|| shared_slot(topic)))
     }
 
+    fn claim(&mut self, topic: &str) -> bool {
+        if self.owners.contains_key(topic) {
+            return true;
+        }
+        let slot = self.owners.len();
+        let room = slot < MAX_DATA_STREAMS;
+        if room {
+            self.owners.insert(topic.to_string(), slot);
+        }
+        room
+    }
+
     fn slot(&mut self, topic: &str) -> usize {
         self.assigned_slot(topic).unwrap_or_else(|| {
             let slot = self.owners.len();
@@ -346,8 +358,12 @@ impl QuicStreamManager {
 
     pub fn get_flow_id_for_topic(&self, topic: &str) -> Option<FlowId> {
         let routes = self.topic_routes.lock();
-        let slot = routes.assigned_slot(topic)?;
+        let slot = *routes.owners.get(topic)?;
         routes.routes[slot].as_ref().and_then(TopicRoute::flow_id)
+    }
+
+    pub fn claim_topic_route(&self, topic: &str) -> bool {
+        self.topic_routes.lock().claim(topic)
     }
 
     #[instrument(skip(self, stream), level = "debug")]

@@ -2148,10 +2148,11 @@ impl DirectClientInner {
         &self,
         packet: &SubscribePacket,
     ) -> Option<&Arc<QuicStreamManager>> {
-        if packet.filters.len() != 1 {
+        let [filter] = packet.filters.as_slice() else {
             return None;
-        }
+        };
         self.topic_stream_manager()
+            .filter(|manager| manager.claim_topic_route(&filter.filter))
     }
 
     #[cfg(feature = "transport-quic")]
