@@ -4,6 +4,7 @@
 //! `MqttClient` implementation.
 
 use crate::broker::acl::rules::within_pattern;
+use crate::broker::bridge::subscription_state::{self, RemoteFilters};
 use crate::broker::bridge::{BridgeConfig, BridgeError, BridgeProtocol, BridgeStats, Result};
 use crate::broker::router::MessageRouter;
 use crate::client::{ConnectionEvent, DisconnectReason, MqttClient};
@@ -22,6 +23,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use mqtt5_protocol::bridge::{evaluate_forwarding, TopicMappingCore};
 use rand::RngExt;
 use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
@@ -35,6 +37,8 @@ const INGRESS_LANE_CAPACITY: usize = 1024;
 /// How long the remote keeps the bridge's session (and its unacknowledged messages)
 /// across a reconnect.
 const BRIDGE_SESSION_EXPIRY_SECS: u32 = 3600;
+
+type Subscription = (String, QoS, Option<u32>);
 
 /// One incoming delivery from the remote: every local copy it maps to, plus the token
 /// that acknowledges the remote once all of them are routed.
@@ -441,6 +445,7 @@ struct IngressFilter {
 struct RemoteSubscriptions {
     held: Vec<(ConnectedBroker, String)>,
     retained_delivered: Vec<(ConnectedBroker, String)>,
+    restored: bool,
 }
 
 impl RemoteSubscriptions {
@@ -498,6 +503,16 @@ impl RemoteSubscriptions {
     fn unsubscribed(&mut self, broker: ConnectedBroker, filter: &str) {
         self.held
             .retain(|(on, held)| !(*on == broker && held == filter));
+    }
+
+    fn session_lost(&mut self, broker: ConnectedBroker) {
+        self.held.retain(|(on, _)| *on != broker);
+    }
+
+    fn restore(&mut self, broker: ConnectedBroker, filter: String) {
+        if !self.holds(broker, &filter) {
+            self.held.push((broker, filter));
+        }
     }
 }
 
@@ -706,6 +721,7 @@ pub struct BridgeConnection {
     unsettled: OnceLock<Arc<Unsettled>>,
     link: watch::Sender<bool>,
     subscribed: tokio::sync::Mutex<RemoteSubscriptions>,
+    subscription_state: Option<PathBuf>,
     session_present: AtomicBool,
     server_disconnect: Arc<Mutex<Option<ReasonCode>>>,
     watching_disconnects: AtomicBool,
@@ -757,14 +773,93 @@ impl BridgeConnection {
             unsettled: OnceLock::new(),
             link: watch::Sender::new(false),
             subscribed: tokio::sync::Mutex::new(RemoteSubscriptions::default()),
+            subscription_state: None,
             session_present: AtomicBool::new(false),
             server_disconnect: Arc::new(Mutex::new(None)),
             watching_disconnects: AtomicBool::new(false),
         })
     }
 
+    /// Keeps the filters this bridge subscribed on each remote in a file under `dir`, so
+    /// after a restart that finds its session on the remote it unsubscribes the filters it
+    /// no longer maps. Without it, only filters subscribed by the same process are
+    /// unsubscribed. A missing, empty or unreadable file is ignored with a warning.
+    #[must_use]
+    pub fn with_state_dir(mut self, dir: &Path) -> Self {
+        self.subscription_state = Some(subscription_state::state_file(dir, &self.config.name));
+        self
+    }
+
     pub(crate) fn config(&self) -> &BridgeConfig {
         &self.config
+    }
+
+    fn broker_at(&self, address: &str) -> Option<ConnectedBroker> {
+        if address == self.config.remote_address {
+            return Some(ConnectedBroker::Primary);
+        }
+        self.config
+            .backup_brokers
+            .iter()
+            .position(|backup| backup == address)
+            .map(ConnectedBroker::Backup)
+    }
+
+    fn address_of(&self, broker: ConnectedBroker) -> Option<&str> {
+        match broker {
+            ConnectedBroker::Primary => Some(self.config.remote_address.as_str()),
+            ConnectedBroker::Backup(index) => {
+                self.config.backup_brokers.get(index).map(String::as_str)
+            }
+        }
+    }
+
+    async fn restore_subscriptions(&self, subscribed: &mut RemoteSubscriptions) {
+        if subscribed.restored {
+            return;
+        }
+        subscribed.restored = true;
+        let Some(path) = &self.subscription_state else {
+            return;
+        };
+        for (address, filters) in subscription_state::load(path).await {
+            let Some(broker) = self.broker_at(&address) else {
+                continue;
+            };
+            for filter in filters {
+                subscribed.restore(broker, filter);
+            }
+        }
+    }
+
+    async fn persist_subscriptions(
+        &self,
+        subscribed: &RemoteSubscriptions,
+        wanted: Option<(ConnectedBroker, &[Subscription])>,
+    ) {
+        let Some(path) = &self.subscription_state else {
+            return;
+        };
+        let mut filters = RemoteFilters::new();
+        for (broker, filter) in &subscribed.held {
+            if let Some(address) = self.address_of(*broker) {
+                filters
+                    .entry(address.to_string())
+                    .or_default()
+                    .insert(filter.clone());
+            }
+        }
+        if let Some((broker, subscriptions)) = wanted {
+            if let Some(address) = self.address_of(broker) {
+                filters
+                    .entry(address.to_string())
+                    .or_default()
+                    .extend(subscriptions.iter().map(|(filter, _, _)| filter.clone()));
+            }
+        }
+        if let Err(e) = subscription_state::save(path, &filters).await {
+            warn!(bridge = %self.config.name, path = %path.display(), error = %e, "Could not save bridge subscription state; filters removed from the configuration before the next restart may stay subscribed on the remote");
+        }
     }
 
     /// Starts the bridge connection.
@@ -1543,14 +1638,18 @@ impl BridgeConnection {
     /// none. Filters the broker does not hold yet are subscribed first, so while a broker that
     /// kept the session changes how it is subscribed, a message reaches a mapping twice rather
     /// than not at all. Then it unsubscribes the filters it subscribed on that broker and no
-    /// longer wants.
+    /// longer wants, including, with a state directory, those an earlier process subscribed.
     async fn setup_subscriptions(&self, broker: ConnectedBroker) -> Result<()> {
         let with_identifiers = self.client.subscription_identifiers_available().await;
         let session_present = self.session_present.load(Ordering::Relaxed);
         let mut subscribed = self.subscribed.lock().await;
+        self.restore_subscriptions(&mut subscribed).await;
+        if !session_present {
+            subscribed.session_lost(broker);
+        }
         let filters = Arc::new(self.ingress_filters());
         let ingress = self.ingress();
-        let mut subscriptions: Vec<(String, QoS, Option<u32>)> = if with_identifiers {
+        let mut subscriptions: Vec<Subscription> = if with_identifiers {
             filters
                 .iter()
                 .map(|filter| {
@@ -1565,6 +1664,8 @@ impl BridgeConnection {
             self.subscriptions_without_identifiers(&filters)
         };
         subscriptions.sort_by_key(|(filter, _, _)| subscribed.holds(broker, filter));
+        self.persist_subscriptions(&subscribed, Some((broker, &subscriptions)))
+            .await;
 
         for (remote_filter, qos, subscription_identifier) in &subscriptions {
             let reaches = reached_filters(remote_filter, &filters, with_identifiers);
@@ -1613,6 +1714,22 @@ impl BridgeConnection {
                 self.config.name, remote_filter, qos
             );
         }
+        if self
+            .unsubscribe_unwanted(broker, &mut subscribed, &subscriptions)
+            .await
+        {
+            self.persist_subscriptions(&subscribed, None).await;
+        }
+
+        Ok(())
+    }
+
+    async fn unsubscribe_unwanted(
+        &self,
+        broker: ConnectedBroker,
+        subscribed: &mut RemoteSubscriptions,
+        subscriptions: &[Subscription],
+    ) -> bool {
         let stale: Vec<String> = subscribed
             .held
             .iter()
@@ -1634,14 +1751,13 @@ impl BridgeConnection {
                 if !self.client.is_connected().await || self.connection_failed(&e).await {
                     warn!(bridge = %self.config.name, filter = %remote_filter, error = %e, "connection lost while unsubscribing; unsubscribing again after reconnecting");
                     self.drop_connection().await;
-                    return Ok(());
+                    return false;
                 }
                 debug!(bridge = %self.config.name, filter = %remote_filter, error = %e, "unsubscribe of a filter no longer subscribed failed");
             }
             subscribed.unsubscribed(broker, &remote_filter);
         }
-
-        Ok(())
+        true
     }
 
     async fn connection_failed(&self, error: &MqttError) -> bool {
@@ -2160,12 +2276,14 @@ impl BridgeConnection {
 mod tests {
     use super::{
         filter_hash, filters_overlap, is_positional_identifier, next_hashed_identifier,
-        stable_identifiers, subscriptions_without_identifiers, BridgeConnection, IngressFilter,
+        stable_identifiers, subscription_state, subscriptions_without_identifiers,
+        BridgeConnection, ConnectedBroker, IngressFilter, RemoteFilters, RemoteSubscriptions,
         FIRST_HASHED_IDENTIFIER, MAX_SUBSCRIPTION_IDENTIFIER,
     };
     use crate::broker::bridge::{BridgeConfig, BridgeDirection, BridgeError, BridgeProtocol};
     use crate::broker::router::MessageRouter;
     use crate::QoS;
+    use std::path::Path;
     use std::sync::Arc;
 
     #[test]
@@ -2321,6 +2439,118 @@ mod tests {
                 ("$share/g/a/#".to_string(), QoS::AtMostOnce),
                 ("a/#".to_string(), QoS::AtMostOnce),
             ]
+        );
+    }
+
+    fn state_connection(dir: &Path) -> BridgeConnection {
+        let mut config = BridgeConfig::new("state", "primary:1883").add_topic(
+            "a/#",
+            BridgeDirection::In,
+            QoS::AtLeastOnce,
+        );
+        config.backup_brokers = vec!["backup:1883".to_string()];
+        BridgeConnection::new(config, Arc::new(MessageRouter::new()))
+            .unwrap()
+            .with_state_dir(dir)
+    }
+
+    fn state(entries: &[(&str, &[&str])]) -> RemoteFilters {
+        entries
+            .iter()
+            .map(|(address, filters)| {
+                (
+                    (*address).to_string(),
+                    filters.iter().map(|filter| (*filter).to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn restored_filters_follow_the_configured_brokers_and_a_lost_session_clears_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = state_connection(dir.path());
+        let path = connection.subscription_state.clone().unwrap();
+        subscription_state::save(
+            &path,
+            &state(&[
+                ("primary:1883", &["a/#", "old/#"]),
+                ("backup:1883", &["b/#"]),
+                ("removed:1883", &["c/#"]),
+            ]),
+        )
+        .await
+        .unwrap();
+
+        let mut subscribed = RemoteSubscriptions::default();
+        connection.restore_subscriptions(&mut subscribed).await;
+        assert!(subscribed.holds(ConnectedBroker::Primary, "a/#"));
+        assert!(subscribed.holds(ConnectedBroker::Primary, "old/#"));
+        assert!(subscribed.holds(ConnectedBroker::Backup(0), "b/#"));
+        assert_eq!(subscribed.held.len(), 3);
+
+        subscription_state::save(&path, &RemoteFilters::new())
+            .await
+            .unwrap();
+        connection.restore_subscriptions(&mut subscribed).await;
+        assert_eq!(
+            subscribed.held.len(),
+            3,
+            "state is restored once per process"
+        );
+
+        subscribed.session_lost(ConnectedBroker::Primary);
+        assert_eq!(
+            subscribed.held,
+            vec![(ConnectedBroker::Backup(0), "b/#".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_state_covers_wanted_filters_before_they_are_subscribed() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = state_connection(dir.path());
+        let path = connection.subscription_state.clone().unwrap();
+        let mut subscribed = RemoteSubscriptions::default();
+        subscribed.restore(ConnectedBroker::Primary, "old/#".to_string());
+        subscribed.restore(ConnectedBroker::Backup(0), "b/#".to_string());
+        let wanted = vec![("a/#".to_string(), QoS::AtLeastOnce, None)];
+
+        connection
+            .persist_subscriptions(&subscribed, Some((ConnectedBroker::Primary, &wanted)))
+            .await;
+        assert_eq!(
+            subscription_state::load(&path).await,
+            state(&[
+                ("primary:1883", &["a/#", "old/#"]),
+                ("backup:1883", &["b/#"]),
+            ])
+        );
+
+        subscribed.unsubscribed(ConnectedBroker::Primary, "old/#");
+        connection.persist_subscriptions(&subscribed, None).await;
+        assert_eq!(
+            subscription_state::load(&path).await,
+            state(&[("backup:1883", &["b/#"])])
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_state_dir_nothing_is_restored() {
+        let config = BridgeConfig::new("state", "primary:1883").add_topic(
+            "a/#",
+            BridgeDirection::In,
+            QoS::AtLeastOnce,
+        );
+        let connection = BridgeConnection::new(config, Arc::new(MessageRouter::new())).unwrap();
+        let mut subscribed = RemoteSubscriptions::default();
+        subscribed.restore(ConnectedBroker::Primary, "a/#".to_string());
+        connection.persist_subscriptions(&subscribed, None).await;
+        connection.restore_subscriptions(&mut subscribed).await;
+        assert!(connection.subscription_state.is_none());
+        assert_eq!(
+            subscribed.held,
+            vec![(ConnectedBroker::Primary, "a/#".to_string())]
         );
     }
 }

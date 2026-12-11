@@ -1037,7 +1037,15 @@ impl MqttBroker {
             return None;
         }
         info!("Initializing {} bridge(s)", config.bridges.len());
-        let manager = Arc::new(BridgeManager::new(Arc::clone(router)));
+        let manager = BridgeManager::new(Arc::clone(router));
+        let storage = &config.storage_config;
+        let manager =
+            if storage.enable_persistence && matches!(storage.backend, StorageBackendType::File) {
+                manager.with_state_dir(storage.base_dir.join("bridges"))
+            } else {
+                manager
+            };
+        let manager = Arc::new(manager);
         router.set_bridge_manager(Arc::clone(&manager)).await;
         for bridge_config in &config.bridges {
             info!("Adding bridge '{}'", bridge_config.name);

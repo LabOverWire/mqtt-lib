@@ -8,6 +8,7 @@ use crate::packet::publish::PublishPacket;
 use parking_lot::RwLock;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info};
@@ -45,6 +46,7 @@ pub struct BridgeManager {
     router: Arc<MessageRouter>,
     loop_prevention: Arc<RwLock<Option<Arc<LoopPrevention>>>>,
     runtime_handle: Option<tokio::runtime::Handle>,
+    state_dir: Option<PathBuf>,
 }
 
 impl BridgeManager {
@@ -55,6 +57,7 @@ impl BridgeManager {
             router,
             loop_prevention: Arc::new(RwLock::new(None)),
             runtime_handle: None,
+            state_dir: None,
         }
     }
 
@@ -65,7 +68,16 @@ impl BridgeManager {
             router,
             loop_prevention: Arc::new(RwLock::new(None)),
             runtime_handle: Some(handle),
+            state_dir: None,
         }
+    }
+
+    /// Gives every bridge added afterwards a file under `dir` for the filters it subscribed
+    /// on each remote (see [`BridgeConnection::with_state_dir`]).
+    #[must_use]
+    pub fn with_state_dir(mut self, dir: PathBuf) -> Self {
+        self.state_dir = Some(dir);
+        self
     }
 
     pub fn set_loop_prevention(&self, ttl: crate::time::Duration, cache_size: usize) {
@@ -126,6 +138,10 @@ impl BridgeManager {
 
     fn build_bridge(&self, config: BridgeConfig) -> Result<Arc<BridgeConnection>> {
         let bridge = BridgeConnection::new(config, self.router.clone())?;
+        let bridge = match &self.state_dir {
+            Some(dir) => bridge.with_state_dir(dir),
+            None => bridge,
+        };
         self.get_or_init_loop_prevention(bridge.config());
         Ok(Arc::new(bridge))
     }
