@@ -1269,8 +1269,7 @@ impl DirectClientInner {
                     .with_flow_headers(effective_flow_headers)
                     .with_flow_expire_interval(split.flow_expire_interval)
                     .with_flow_flags(split.flow_flags);
-                let control = UnifiedWriter::quic_control(split.send, conn_arc)
-                    .with_drained(manager.drained());
+                let control = UnifiedWriter::quic_control(split.send, conn_arc);
                 self.quic_stream_manager = Some(Arc::new(manager));
                 (UnifiedReader::quic(split.recv, protocol_version), control)
             }
