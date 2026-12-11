@@ -54,7 +54,7 @@ use crate::telemetry::propagation;
 use crate::transport::flow::{FlowFlags, FlowId};
 #[cfg(feature = "transport-quic")]
 use crate::transport::quic_stream_manager::{
-    packet_size, CommittedPacket, DataStream, PreparedStream,
+    packet_size, CommittedPacket, DataStream, PreparedStream, ResumableRoutes,
 };
 #[cfg(feature = "transport-quic")]
 use crate::transport::QuicStreamManager;
@@ -478,6 +478,8 @@ pub struct DirectClientInner {
     pub quic_datagrams_enabled: bool,
     #[cfg(feature = "transport-quic")]
     pub quic_stream_manager: Option<Arc<QuicStreamManager>>,
+    #[cfg(feature = "transport-quic")]
+    quic_resumable_routes: Option<ResumableRoutes>,
     pub session: Arc<tokio::sync::RwLock<SessionState>>,
     pub session_state_owner: SessionStateOwner,
     pub connected: Arc<AtomicBool>,
@@ -681,6 +683,8 @@ impl DirectClientInner {
             quic_datagrams_enabled: false,
             #[cfg(feature = "transport-quic")]
             quic_stream_manager: None,
+            #[cfg(feature = "transport-quic")]
+            quic_resumable_routes: None,
             session,
             session_state_owner: SessionStateOwner {
                 client_id: session_state_client_id,
@@ -835,6 +839,7 @@ impl DirectClientInner {
 
         #[cfg(feature = "transport-quic")]
         if let Some(manager) = self.quic_stream_manager.take() {
+            self.quic_resumable_routes = Some(manager.resumable_routes());
             manager.close_all_streams();
         }
 
@@ -1268,7 +1273,8 @@ impl DirectClientInner {
                 let manager = QuicStreamManager::new(Arc::clone(&conn_arc), split.strategy)
                     .with_flow_headers(effective_flow_headers)
                     .with_flow_expire_interval(split.flow_expire_interval)
-                    .with_flow_flags(split.flow_flags);
+                    .with_flow_flags(split.flow_flags)
+                    .with_resumable_routes(self.quic_resumable_routes.take());
                 let control = UnifiedWriter::quic_control(split.send, conn_arc);
                 self.quic_stream_manager = Some(Arc::new(manager));
                 (UnifiedReader::quic(split.recv, protocol_version), control)
@@ -2620,13 +2626,13 @@ impl DirectClientInner {
     }
 
     #[cfg(feature = "transport-quic")]
-    pub(crate) async fn recover_flows(&self) -> Result<usize> {
+    pub(crate) async fn recover_flows(&self, session_present: bool) -> Result<usize> {
         let Some(manager) = &self.quic_stream_manager else {
             return Ok(0);
         };
 
         let flows = self.get_recoverable_flows().await;
-        let mut recovered = 0;
+        let mut recovered = manager.recover_topic_routes(session_present).await;
 
         for (flow_id, flags) in flows {
             let recovery_flags = FlowFlags { clean: 0, ..flags };

@@ -151,9 +151,9 @@ impl MqttClient {
     }
 
     #[cfg(feature = "transport-quic")]
-    pub(crate) async fn recover_quic_flows(&self) {
+    pub(crate) async fn recover_quic_flows(&self, session_present: bool) {
         let inner = self.inner.read().await;
-        match inner.recover_flows().await {
+        match inner.recover_flows(session_present).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(recovered = n, "Recovered QUIC flows after reconnect"),
             Err(e) => tracing::warn!(error = %e, "Failed to recover QUIC flows"),

@@ -360,7 +360,7 @@ pub fn varint_len(value: u64) -> usize {
 }
 
 // [MQoQ§4.3] Flow ID allocation
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct FlowIdGenerator {
     next_client: u64,
     next_server: u64,
