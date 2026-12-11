@@ -646,8 +646,8 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails to load retained messages.
     pub async fn initialize(&self) -> Result<()> {
-        let retained_messages = self.backend.get_all_retained_messages().await?;
         let mut cache = self.retained_cache.write().await;
+        let retained_messages = self.backend.get_all_retained_messages().await?;
         for (topic, msg) in retained_messages {
             cache.insert(topic, msg);
         }
