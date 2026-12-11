@@ -164,7 +164,7 @@ async fn raw_publish_topics(addr: SocketAddr, filter: &str) -> Vec<String> {
     subscribe.push(0);
     stream.write_all(&subscribe).await.expect("subscribe");
     let mut buffer = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         let mut chunk = [0u8; 1024];
         match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {

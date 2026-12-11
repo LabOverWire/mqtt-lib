@@ -553,9 +553,11 @@ impl FileBackend {
     async fn check_storage_version(base_dir: &Path) -> Result<StoredVersion> {
         let version_file = base_dir.join(".storage_version");
 
-        if !version_file.exists() && base_dir.join("retained").exists() {
-            info!("Storage has retained files but no version; migrating it to {STORAGE_VERSION}");
-            return Ok(StoredVersion::CaseFoldedNames);
+        if !version_file.exists()
+            && (base_dir.join("retained").exists() || base_dir.join("sessions").exists())
+        {
+            info!("Storage has data but no version; migrating it to {STORAGE_VERSION}");
+            return Ok(StoredVersion::SessionFiles);
         }
 
         if !version_file.exists() {
@@ -704,16 +706,25 @@ impl FileBackend {
                 std::fs::read(path)
                     .ok()
                     .and_then(|data| serde_json::from_slice::<RetainedMessage>(&data).ok())
-                    .is_some_and(|message| Self::retained_file_stem(&message.topic) == stem)
+                    .is_some_and(|message| {
+                        is_valid_topic_name(&message.topic)
+                            && Self::retained_file_stem(&message.topic) == stem
+                    })
             })
     }
 
-    fn stored_retained_topic(path: &Path) -> Option<String> {
+    fn stored_retained_message(path: &Path) -> Option<RetainedMessage> {
         std::fs::read(path)
             .ok()
             .and_then(|data| serde_json::from_slice::<RetainedMessage>(&data).ok())
-            .map(|message| message.topic)
-            .filter(|topic| is_valid_topic_name(topic))
+    }
+
+    fn other_file_is_newer(path: &Path, target: &Path, stored: Option<&RetainedMessage>) -> bool {
+        let same_bytes = std::fs::read(path).ok() == std::fs::read(target).ok();
+        !same_bytes
+            && Self::stored_retained_message(target).is_some_and(|existing| {
+                stored.is_none_or(|stored| existing.stored_at_secs >= stored.stored_at_secs)
+            })
     }
 
     async fn rename_retained_files(retained_dir: PathBuf) -> Result<usize> {
@@ -750,9 +761,28 @@ impl FileBackend {
             let Some(named_topic) = Self::retained_topic(&path) else {
                 continue;
             };
-            let topic = Self::stored_retained_topic(&path).unwrap_or(named_topic);
+            let stored = Self::stored_retained_message(&path);
+            let topic = stored
+                .as_ref()
+                .map(|message| message.topic.clone())
+                .filter(|topic| is_valid_topic_name(topic))
+                .unwrap_or(named_topic);
             let target = retained_dir.join(format!("{}.json", Self::retained_file_stem(&topic)));
             if target == path {
+                continue;
+            }
+            if Self::other_file_is_newer(&path, &target, stored.as_ref()) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        renamed += 1;
+                        warn!(
+                            "Dropped retained file {} for topic {topic}: {} holds a newer message",
+                            path.display(),
+                            target.display()
+                        );
+                    }
+                    Err(e) => warn!("Could not remove retained file {}: {e}", path.display()),
+                }
                 continue;
             }
             match std::fs::rename(&path, &target) {
@@ -939,10 +969,14 @@ impl FileBackend {
             match self.read_retained(file_path.clone()).await {
                 Ok(Some(message)) if !message.is_expired() => match named_topic {
                     Some(topic) => messages.push((topic, message)),
-                    None if Self::retained_file_stem(&message.topic) != stem => warn!(
-                        file = %file_path.display(),
-                        "Skipping retained file whose name is not the hash of its topic"
-                    ),
+                    None if !is_valid_topic_name(&message.topic)
+                        || Self::retained_file_stem(&message.topic) != stem =>
+                    {
+                        warn!(
+                            file = %file_path.display(),
+                            "Skipping retained file whose name is not the hash of a valid topic it holds"
+                        );
+                    }
                     None if wanted(&message.topic) => {
                         messages.push((message.topic.clone(), message));
                     }
