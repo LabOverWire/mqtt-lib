@@ -661,11 +661,15 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// Returns an error if the backend fails to persist the message.
     pub async fn store_retained(&self, topic: &str, message: RetainedMessage) -> Result<()> {
         let mut cache = self.retained_cache.write().await;
-        self.backend
-            .store_retained_message(topic, message.clone())
-            .await?;
-        cache.insert(topic.to_string(), message);
-        Ok(())
+        let previous = cache.insert(topic.to_string(), message.clone());
+        let stored = self.backend.store_retained_message(topic, message).await;
+        if stored.is_err() {
+            match previous {
+                Some(previous) => cache.insert(topic.to_string(), previous),
+                None => cache.remove(topic),
+            };
+        }
+        stored
     }
 
     /// Get retained message
@@ -708,9 +712,12 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// Returns an error if the backend fails to remove the message.
     pub async fn remove_retained(&self, topic: &str) -> Result<()> {
         let mut cache = self.retained_cache.write().await;
-        self.backend.remove_retained_message(topic).await?;
-        cache.remove(topic);
-        Ok(())
+        let previous = cache.remove(topic);
+        let removed = self.backend.remove_retained_message(topic).await;
+        if let (Err(_), Some(previous)) = (&removed, previous) {
+            cache.insert(topic.to_string(), previous);
+        }
+        removed
     }
 
     /// Get retained messages matching topic filter
