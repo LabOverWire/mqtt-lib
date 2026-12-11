@@ -8,14 +8,14 @@ use mqtt5_protocol::packet::connect::ConnectPacket;
 use mqtt5_protocol::packet::Packet;
 use mqtt5_protocol::protocol::v5::reason_codes::ReasonCode;
 use mqtt5_protocol::{u64_to_u32_saturating, usize_to_u32_saturating};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use tracing::{debug, error, info, warn};
 
 use super::SharedWriter;
 use crate::decoder::read_packet;
 use crate::transport::WasmReader;
 
-use super::{AuthState, PendingConnect, WasmClientHandler};
+use super::{AuthState, PendingConnect, WasmClientHandler, CLIENT_IP};
 
 impl WasmClientHandler {
     pub(super) async fn wait_for_connect(
@@ -73,7 +73,7 @@ impl WasmClientHandler {
             return Err(MqttError::InvalidClientId(connect.client_id));
         }
 
-        let dummy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let client_addr = SocketAddr::new(CLIENT_IP, 0);
 
         if self.protocol_version == 5 {
             if let Some(auth_method) = connect.properties.get_authentication_method() {
@@ -108,7 +108,7 @@ impl WasmClientHandler {
 
         let auth_result = self
             .auth_provider
-            .authenticate(&connect, dummy_addr)
+            .authenticate(&connect, client_addr)
             .await?;
 
         if !auth_result.authenticated {
