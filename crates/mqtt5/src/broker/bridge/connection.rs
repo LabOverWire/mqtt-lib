@@ -1747,12 +1747,19 @@ impl BridgeConnection {
             publish.properties.inject_sender(None);
             publish.properties.inject_client_id(None);
 
+            let topic_matches = |filter: &IngressFilter| {
+                let (remote_filter, _) = parse_shared_subscription(&filter.remote_filter);
+                topic_matches_filter(&publish.topic_name, remote_filter)
+            };
             let named: Vec<&IngressFilter> = filters
                 .iter()
-                .filter(|filter| ids.contains(&filter.identifier))
+                .filter(|filter| ids.contains(&filter.identifier) && topic_matches(filter))
                 .collect();
-            let only_positional = ids.iter().all(|id| is_positional_identifier(*id));
-            let selected: Vec<&IngressFilter> = match (named.is_empty(), only_positional) {
+            let routable_by_topic = ids.iter().all(|id| {
+                is_positional_identifier(*id)
+                    || filters.iter().any(|filter| filter.identifier == *id)
+            });
+            let selected: Vec<&IngressFilter> = match (named.is_empty(), routable_by_topic) {
                 (false, _) => named,
                 (true, true) => {
                     if ids.is_empty() {
@@ -1767,16 +1774,12 @@ impl BridgeConnection {
                             bridge = %bridge_name,
                             topic = %publish.topic_name,
                             ?ids,
-                            "Positional subscription identifiers from an earlier version; routing by topic"
+                            "Subscription identifiers from an earlier version or another filter set; routing by topic"
                         );
                     }
                     filters
                         .iter()
-                        .filter(|filter| {
-                            let (remote_filter, _) =
-                                parse_shared_subscription(&filter.remote_filter);
-                            topic_matches_filter(&publish.topic_name, remote_filter)
-                        })
+                        .filter(|filter| topic_matches(filter))
                         .collect()
                 }
                 (true, false) => {

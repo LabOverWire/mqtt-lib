@@ -136,6 +136,15 @@ async fn queued_routing_after_restart(
     first_order: &[(&str, &str)],
     second_order: &[(&str, &str)],
 ) -> Vec<String> {
+    queued_routing_under(first_order, second_order, "a", "fromA/").await
+}
+
+async fn queued_routing_under(
+    first_order: &[(&str, &str)],
+    second_order: &[(&str, &str)],
+    root: &str,
+    first_prefix: &str,
+) -> Vec<String> {
     let remote = start_session_keeping_remote().await;
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = proxy_listener.local_addr().unwrap();
@@ -152,10 +161,14 @@ async fn queued_routing_after_restart(
     let mut probed = false;
     for _ in 0..25 {
         publisher
-            .publish_qos1("a/probe", b"p".to_vec())
+            .publish_qos1(format!("{root}/probe"), b"p".to_vec())
             .await
             .unwrap();
-        if wait_for(&first_received, |t| t == "fromA/a/probe").await {
+        if wait_for(&first_received, |t| {
+            t == format!("{first_prefix}{root}/probe")
+        })
+        .await
+        {
             probed = true;
             break;
         }
@@ -164,18 +177,22 @@ async fn queued_routing_after_restart(
     first.stop().await;
     open.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    publisher.publish_qos1("a/x", b"x".to_vec()).await.unwrap();
+    publisher
+        .publish_qos1(format!("{root}/x"), b"x".to_vec())
+        .await
+        .unwrap();
 
     let second = start_broker(local_config(proxy, second_order)).await;
     let (second_watcher, second_received) = watch(second.addr, "second-watcher").await;
     open.store(true, Ordering::SeqCst);
-    let ready = publish_until_delivered(&publisher, &second_received, "a/ready").await;
+    let ready =
+        publish_until_delivered(&publisher, &second_received, &format!("{root}/ready")).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let topics: Vec<String> = second_received
         .lock()
         .unwrap()
         .iter()
-        .filter(|t| t.ends_with("/a/x"))
+        .filter(|t| t.ends_with(&format!("/{root}/x")))
         .cloned()
         .collect();
     let _ = second_watcher.disconnect().await;
@@ -359,5 +376,21 @@ async fn queued_message_with_a_positional_identifier_from_before_the_upgrade_is_
         topics,
         vec!["fromA/a/x".to_string()],
         "a/x was queued under positional identifier 2 before the upgrade, but it was routed as {topics:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_message_keeps_its_mapping_when_a_filter_with_a_colliding_hash_is_added() {
+    let topics = queued_routing_under(
+        &[("t/62216/#", "fromX/")],
+        &[("t/62216/#", "fromX/"), ("t/14819/#", "fromY/")],
+        "t/62216",
+        "fromX/",
+    )
+    .await;
+    assert_eq!(
+        topics,
+        vec!["fromX/t/62216/x".to_string()],
+        "t/14819/# and t/62216/# hash to the same identifier; adding t/14819/# moved t/62216/# to the next identifier, and the queued t/62216/x was routed as {topics:?}"
     );
 }
