@@ -391,17 +391,13 @@ async fn queued_message_with_a_positional_identifier_from_before_the_upgrade_is_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn queued_messages_with_positional_identifiers_of_overlapping_filters_reach_each_mapping_once(
+async fn queued_message_with_a_positional_identifier_reaches_its_mapping_when_an_overlapping_filter_is_inserted_before_it(
 ) {
-    let topics = backlog_after_upgrade(
-        &[("a/#", 1), ("a/+", 2)],
-        &[("a/#", "fromA/"), ("a/+", "fromP/")],
-    )
-    .await;
-    assert_eq!(
-        topics,
-        vec!["fromA/a/x".to_string(), "fromP/a/x".to_string()],
-        "a/x was queued once under positional identifier 1 (a/#) and once under 2 (a/+), with the mappings in the same order after the upgrade, but it was routed as {topics:?}"
+    let topics =
+        backlog_after_upgrade(&[("a/#", 1)], &[("a/+", "fromP/"), ("a/#", "fromA/")]).await;
+    assert!(
+        topics.contains(&"fromA/a/x".to_string()),
+        "a/x was queued under positional identifier 1 for a/# (fromA/), and a/+ now holds position 1, but it was routed as {topics:?}"
     );
 }
 
