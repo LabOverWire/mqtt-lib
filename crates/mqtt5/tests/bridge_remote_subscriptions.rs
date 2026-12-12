@@ -40,7 +40,7 @@ async fn start_broker(config: BrokerConfig) -> RunningBroker {
     let mut broker = loop {
         match MqttBroker::with_config(config.clone()).await {
             Err(MqttError::Configuration(message))
-                if message.contains("already in use")
+                if message.contains("is already in use by another broker")
                     && began.elapsed() < Duration::from_secs(2) =>
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
