@@ -7,7 +7,6 @@ use crate::codec::CodecRegistry;
 use crate::error::{MqttError, Result};
 use crate::packet::auth::AuthPacket;
 use crate::packet::disconnect::DisconnectPacket;
-use crate::packet::suback::SubAckPacket;
 use crate::packet::unsuback::UnsubAckPacket;
 use crate::packet::Packet;
 use crate::protocol::v5::properties::{Properties, PropertyId};
@@ -45,7 +44,7 @@ const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub(super) struct PacketReaderContext {
     pub(super) session: Arc<tokio::sync::RwLock<SessionState>>,
     pub(super) callback_manager: Arc<CallbackManager>,
-    pub(super) suback_channels: Arc<Mutex<HashMap<u16, oneshot::Sender<SubAckPacket>>>>,
+    pub(super) suback_channels: Arc<Mutex<HashMap<u16, super::PendingSubAck>>>,
     pub(super) unsuback_channels: Arc<Mutex<HashMap<u16, oneshot::Sender<UnsubAckPacket>>>>,
     pub(super) publish_outcomes: super::tracking::SharedOutcomes,
     pub(super) writer: Arc<UnifiedWriter>,
@@ -271,8 +270,9 @@ async fn process_packet(packet: Packet, ctx: &PacketReaderContext) -> Result<()>
     }
     match &packet {
         Packet::SubAck(suback) => {
-            if let Some(tx) = ctx.suback_channels.lock().remove(&suback.packet_id) {
-                let _ = tx.send(suback.clone());
+            let pending = ctx.suback_channels.lock().remove(&suback.packet_id);
+            if let Some(pending) = pending {
+                pending.acknowledge(suback.clone());
                 return Ok(());
             }
         }

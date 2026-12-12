@@ -147,23 +147,58 @@ impl SubscriptionFlowRecords {
         }
     }
 
-    fn restore(
+    fn restore_refused(
         &mut self,
-        recorded: RecordedSubscriptionFlows,
-        filter_refused: impl Fn(&str) -> bool,
+        recorded: &RecordedSubscriptionFlows,
+        reason_codes: &[SubAckReasonCode],
     ) {
-        for (filter, previous) in recorded.previous {
+        let refused = |name: &str| {
+            recorded
+                .previous
+                .iter()
+                .zip(reason_codes)
+                .any(|((filter, _), reason_code)| {
+                    filter == name && reason_code.granted_qos().is_none()
+                })
+        };
+        for (filter, previous) in &recorded.previous {
             let still_recorded = self
                 .records
-                .get(&filter)
+                .get(filter)
                 .is_some_and(|record| record.write == recorded.write);
-            if !still_recorded || !filter_refused(&filter) {
+            if !still_recorded || !refused(filter) {
                 continue;
             }
             match previous {
-                Some(previous) => self.records.insert(filter, previous),
-                None => self.records.remove(&filter),
+                Some(previous) => self.records.insert(filter.clone(), *previous),
+                None => self.records.remove(filter),
             };
+        }
+    }
+}
+
+pub(crate) struct PendingSubAck {
+    sender: oneshot::Sender<SubAckPacket>,
+    #[cfg(feature = "transport-quic")]
+    flows: Option<(SubscriptionFlows, RecordedSubscriptionFlows)>,
+}
+
+impl PendingSubAck {
+    fn new(sender: oneshot::Sender<SubAckPacket>) -> Self {
+        Self {
+            sender,
+            #[cfg(feature = "transport-quic")]
+            flows: None,
+        }
+    }
+
+    pub(crate) fn acknowledge(self, suback: SubAckPacket) {
+        #[cfg(feature = "transport-quic")]
+        if let Some((flows, recorded)) = &self.flows {
+            flows.lock().restore_refused(recorded, &suback.reason_codes);
+        }
+        if self.sender.send(suback).is_err() {
+            tracing::debug!("SUBACK arrived after its SUBSCRIBE was dropped");
         }
     }
 }
@@ -274,8 +309,6 @@ struct SubscribeUndo {
     callback: RegisteredCallback,
     callback_id: CallbackId,
     stored: Option<(StoredSubscriptions, Vec<String>)>,
-    #[cfg(feature = "transport-quic")]
-    flows: Option<(SubscriptionFlows, RecordedSubscriptionFlows)>,
     armed: bool,
 }
 
@@ -298,16 +331,7 @@ impl SubscribeUndo {
             callback,
             callback_id,
             stored: None,
-            #[cfg(feature = "transport-quic")]
-            flows: None,
             armed: true,
-        }
-    }
-
-    #[cfg(feature = "transport-quic")]
-    fn restore_refused_flows(&mut self, refused: impl Fn(&str) -> bool) {
-        if let Some((flows, recorded)) = self.flows.take() {
-            flows.lock().restore(recorded, refused);
         }
     }
 
@@ -355,7 +379,7 @@ impl SubscribeSent {
             written,
             mut suback,
             packet,
-            mut undo,
+            undo,
             session,
         } = self;
         let suback = acknowledgement(written, &mut suback).await?;
@@ -380,16 +404,6 @@ impl SubscribeSent {
             }
         }
 
-        #[cfg(feature = "transport-quic")]
-        undo.restore_refused_flows(|refused| {
-            packet
-                .filters
-                .iter()
-                .zip(&suback.reason_codes)
-                .any(|(filter, reason_code)| {
-                    filter.filter == refused && reason_code.granted_qos().is_none()
-                })
-        });
         let granted = suback
             .reason_codes
             .iter()
@@ -603,7 +617,7 @@ pub struct DirectClientInner {
     pub flow_expiration_handle: Option<JoinHandle<()>>,
     pub options: ConnectOptions,
     pub packet_id_generator: PacketIdGenerator,
-    pub pending_subacks: Arc<Mutex<HashMap<u16, oneshot::Sender<SubAckPacket>>>>,
+    pub pending_subacks: Arc<Mutex<HashMap<u16, PendingSubAck>>>,
     pub pending_unsubacks: Arc<Mutex<HashMap<u16, oneshot::Sender<UnsubAckPacket>>>>,
     pub reconnect_attempt: u32,
     pub(crate) reconnection: Option<crate::client::state::Reconnection>,
@@ -2406,7 +2420,9 @@ impl DirectClientInner {
             .filter
             .clone();
         let (tx, rx) = oneshot::channel();
-        self.pending_subacks.lock().insert(packet.packet_id, tx);
+        self.pending_subacks
+            .lock()
+            .insert(packet.packet_id, PendingSubAck::new(tx));
         drop(reservation);
 
         let stored_subscriptions = if persistence == SubscriptionPersistence::PersistAck {
@@ -2418,13 +2434,7 @@ impl DirectClientInner {
         let committed = target.commit_then(&Packet::Subscribe(packet.clone()), || {
             let mut undo = SubscribeUndo::register(callback, &topic_filter);
             #[cfg(feature = "transport-quic")]
-            {
-                let recorded = self
-                    .quic_subscription_flows
-                    .lock()
-                    .record(&packet.filters, subscribed_on);
-                undo.flows = Some((Arc::clone(&self.quic_subscription_flows), recorded));
-            }
+            self.record_subscription_flows(&packet, subscribed_on);
             maybe_store_subscriptions(
                 stored_subscriptions,
                 &packet.filters,
@@ -2465,6 +2475,17 @@ impl DirectClientInner {
             undo,
             session: Arc::clone(&self.session),
         })
+    }
+
+    #[cfg(feature = "transport-quic")]
+    fn record_subscription_flows(&self, packet: &SubscribePacket, subscribed_on: Option<FlowId>) {
+        let recorded = self
+            .quic_subscription_flows
+            .lock()
+            .record(&packet.filters, subscribed_on);
+        if let Some(pending) = self.pending_subacks.lock().get_mut(&packet.packet_id) {
+            pending.flows = Some((Arc::clone(&self.quic_subscription_flows), recorded));
+        }
     }
 
     fn commit_on(writer: &Arc<UnifiedWriter>, packet: &Packet) -> Result<PendingFlush> {
@@ -2920,15 +2941,26 @@ pub mod tests {
     }
 
     #[cfg(feature = "transport-quic")]
-    fn subscribe_undo(
+    fn pending_subscribe(
         flows: &SubscriptionFlows,
         names: &[&str],
         flow_id: Option<FlowId>,
-    ) -> SubscribeUndo {
+    ) -> PendingSubAck {
         let recorded = flows.lock().record(&filters(names), flow_id);
-        let mut undo = SubscribeUndo::register(SubscriptionCallback::Restored(0), names[0]);
-        undo.flows = Some((Arc::clone(flows), recorded));
-        undo
+        let (sender, receiver) = oneshot::channel();
+        drop(receiver);
+        let mut pending = PendingSubAck::new(sender);
+        pending.flows = Some((Arc::clone(flows), recorded));
+        pending
+    }
+
+    #[cfg(feature = "transport-quic")]
+    fn suback(reason_codes: &[SubAckReasonCode]) -> SubAckPacket {
+        reason_codes
+            .iter()
+            .fold(SubAckPacket::new(1), |suback, reason_code| {
+                suback.add_reason_code(*reason_code)
+            })
     }
 
     #[cfg(feature = "transport-quic")]
@@ -2942,9 +2974,10 @@ pub mod tests {
     #[test]
     fn a_refused_filter_gets_its_previous_subscription_flow_back() {
         let flows = flows_with_a_and_b_on(None);
-        let mut undo = subscribe_undo(&flows, &["a", "b"], Some(FlowId::client(9)));
-        undo.restore_refused_flows(|filter| filter == "a");
-        undo.keep();
+        pending_subscribe(&flows, &["a", "b"], Some(FlowId::client(9))).acknowledge(suback(&[
+            SubAckReasonCode::QuotaExceeded,
+            SubAckReasonCode::GrantedQoS1,
+        ]));
         let flows = flows.lock();
         assert_eq!(flows.get("a").map(|record| record.flow_id), Some(None));
         assert_eq!(
@@ -2955,10 +2988,13 @@ pub mod tests {
 
     #[cfg(feature = "transport-quic")]
     #[test]
-    fn a_dropped_subscribe_keeps_its_subscription_flows() {
+    fn a_subscribe_without_a_suback_keeps_its_subscription_flows() {
         let flows = flows_with_a_and_b_on(Some(FlowId::client(3)));
-        let undo = subscribe_undo(&flows, &["a", "c"], Some(FlowId::client(9)));
-        drop(undo);
+        drop(pending_subscribe(
+            &flows,
+            &["a", "c"],
+            Some(FlowId::client(9)),
+        ));
         let flows = flows.lock();
         assert_eq!(
             flows.get("a").map(|record| record.flow_id),
@@ -2972,9 +3008,10 @@ pub mod tests {
 
     #[cfg(feature = "transport-quic")]
     #[test]
-    fn a_kept_subscribe_keeps_its_subscription_flows() {
+    fn a_granted_subscribe_keeps_its_subscription_flows() {
         let flows = flows_with_a_and_b_on(None);
-        subscribe_undo(&flows, &["a"], Some(FlowId::client(9))).keep();
+        pending_subscribe(&flows, &["a"], Some(FlowId::client(9)))
+            .acknowledge(suback(&[SubAckReasonCode::GrantedQoS1]));
         assert_eq!(
             flows.lock().get("a").map(|record| record.flow_id),
             Some(Some(FlowId::client(9)))
@@ -2985,9 +3022,10 @@ pub mod tests {
     #[test]
     fn a_refused_subscribe_leaves_a_later_subscribe_of_the_same_filter_and_flow() {
         let flows = flows_with_a_and_b_on(Some(FlowId::client(3)));
-        let mut earlier = subscribe_undo(&flows, &["a"], None);
-        subscribe_undo(&flows, &["a"], None).keep();
-        earlier.restore_refused_flows(|_| true);
+        let earlier = pending_subscribe(&flows, &["a"], None);
+        pending_subscribe(&flows, &["a"], None)
+            .acknowledge(suback(&[SubAckReasonCode::GrantedQoS1]));
+        earlier.acknowledge(suback(&[SubAckReasonCode::QuotaExceeded]));
         assert_eq!(
             flows.lock().get("a").map(|record| record.flow_id),
             Some(None)
@@ -2998,10 +3036,11 @@ pub mod tests {
     #[test]
     fn a_refused_subscribe_from_a_forgotten_session_leaves_the_new_records() {
         let flows = flows_with_a_and_b_on(None);
-        let mut earlier = subscribe_undo(&flows, &["a"], Some(FlowId::client(1)));
+        let earlier = pending_subscribe(&flows, &["a"], Some(FlowId::client(1)));
         flows.lock().records.clear();
-        subscribe_undo(&flows, &["a"], Some(FlowId::client(1))).keep();
-        earlier.restore_refused_flows(|_| true);
+        pending_subscribe(&flows, &["a"], Some(FlowId::client(1)))
+            .acknowledge(suback(&[SubAckReasonCode::GrantedQoS1]));
+        earlier.acknowledge(suback(&[SubAckReasonCode::QuotaExceeded]));
         let flows = flows.lock();
         assert_eq!(
             flows.get("a").map(|record| record.flow_id),
