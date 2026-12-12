@@ -37,7 +37,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::RwLock;
 use tracing::warn;
 
@@ -615,12 +615,50 @@ pub trait StorageBackend: Send + Sync {
     }
 }
 
+struct PendingRetainedWrite<'a> {
+    unsettled: &'a Mutex<HashSet<String>>,
+    topic: &'a str,
+    finished: bool,
+}
+
+impl<'a> PendingRetainedWrite<'a> {
+    fn new(unsettled: &'a Mutex<HashSet<String>>, topic: &'a str) -> Self {
+        Self {
+            unsettled,
+            topic,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, applied: bool) {
+        self.finished = true;
+        if applied {
+            self.unsettled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(self.topic);
+        }
+    }
+}
+
+impl Drop for PendingRetainedWrite<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.unsettled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(self.topic.to_string());
+        }
+    }
+}
+
 /// In-memory storage for fast access with persistent backing
 pub struct Storage<B: StorageBackend> {
     /// Persistent storage backend
     backend: Arc<B>,
     /// In-memory retained messages cache
     retained_cache: Arc<RwLock<HashMap<String, RetainedMessage>>>,
+    unsettled_retained: Mutex<HashSet<String>>,
     /// In-memory sessions cache
     sessions_cache: Arc<RwLock<HashMap<String, ClientSession>>>,
     /// Sessions that need to be flushed to backend (write-behind)
@@ -635,6 +673,7 @@ impl<B: StorageBackend + 'static> Storage<B> {
         Self {
             backend: Arc::new(backend),
             retained_cache: Arc::new(RwLock::new(HashMap::new())),
+            unsettled_retained: Mutex::new(HashSet::new()),
             sessions_cache: Arc::new(RwLock::new(HashMap::new())),
             dirty_sessions: Arc::new(RwLock::new(HashSet::new())),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -661,19 +700,20 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// Returns an error if the backend fails to persist the message.
     pub async fn store_retained(&self, topic: &str, message: RetainedMessage) -> Result<()> {
         let mut cache = self.retained_cache.write().await;
-        let previous = cache.insert(topic.to_string(), message.clone());
-        let stored = self.backend.store_retained_message(topic, message).await;
-        if stored.is_err() {
-            match previous {
-                Some(previous) => cache.insert(topic.to_string(), previous),
-                None => cache.remove(topic),
-            };
-        }
-        stored
+        let pending = PendingRetainedWrite::new(&self.unsettled_retained, topic);
+        let stored = self
+            .backend
+            .store_retained_message(topic, message.clone())
+            .await;
+        pending.finish(stored.is_ok());
+        stored?;
+        cache.insert(topic.to_string(), message);
+        Ok(())
     }
 
     /// Get retained message
     pub async fn get_retained(&self, topic: &str) -> Option<RetainedMessage> {
+        self.settle_cancelled_retained().await;
         let cache_result = self.retained_cache.read().await.get(topic).cloned();
 
         if let Some(msg) = cache_result {
@@ -712,12 +752,38 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// Returns an error if the backend fails to remove the message.
     pub async fn remove_retained(&self, topic: &str) -> Result<()> {
         let mut cache = self.retained_cache.write().await;
-        let previous = cache.remove(topic);
+        let pending = PendingRetainedWrite::new(&self.unsettled_retained, topic);
         let removed = self.backend.remove_retained_message(topic).await;
-        if let (Err(_), Some(previous)) = (&removed, previous) {
-            cache.insert(topic.to_string(), previous);
+        pending.finish(removed.is_ok());
+        removed?;
+        cache.remove(topic);
+        Ok(())
+    }
+
+    async fn settle_cancelled_retained(&self) {
+        if self.unsettled_topics().is_empty() {
+            return;
         }
-        removed
+        let mut cache = self.retained_cache.write().await;
+        let topics = self.unsettled_topics().clone();
+        for topic in topics {
+            match self.backend.get_retained_message(&topic).await {
+                Ok(stored) => {
+                    match stored.filter(|message| !message.is_expired()) {
+                        Some(message) => cache.insert(topic.clone(), message),
+                        None => cache.remove(&topic),
+                    };
+                    self.unsettled_topics().remove(&topic);
+                }
+                Err(e) => warn!("Failed to reload retained message for {topic}: {e}"),
+            }
+        }
+    }
+
+    fn unsettled_topics(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.unsettled_retained
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Get retained messages matching topic filter
@@ -727,6 +793,7 @@ impl<B: StorageBackend + 'static> Storage<B> {
     ) -> Vec<(String, RetainedMessage)> {
         use crate::validation::topic_matches_filter;
 
+        self.settle_cancelled_retained().await;
         self.retained_cache
             .read()
             .await
