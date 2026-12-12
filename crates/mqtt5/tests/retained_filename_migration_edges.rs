@@ -264,21 +264,29 @@ async fn merged_old_name_of_252_bytes_is_served_under_the_topic_it_holds() {
 }
 
 #[tokio::test]
-async fn failed_rename_keeps_the_message_served_and_the_version() {
+async fn failed_rename_keeps_the_message_served_and_retries_the_rename() {
     let dir = tempfile::tempdir().expect("dir");
     write_v2_retained(dir.path(), "Room%2Fa.json", &retained("Room/a", "p"));
     std::fs::create_dir(dir.path().join("retained").join("%52oom%2Fa.json")).expect("blocker");
     assert_eq!(served_topics(dir.path()).await, vec!["Room/a".to_string()]);
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join(".storage_version")).expect("version"),
-        "2"
-    );
+    assert!(dir
+        .path()
+        .join("retained")
+        .join(".migrating")
+        .join("Room%2Fa.json")
+        .is_file());
     std::fs::remove_dir(dir.path().join("retained").join("%52oom%2Fa.json")).expect("unblock");
     assert_eq!(served_topics(dir.path()).await, vec!["Room/a".to_string()]);
     assert_eq!(
         std::fs::read_to_string(dir.path().join(".storage_version")).expect("version"),
         "3"
     );
+    assert!(dir
+        .path()
+        .join("retained")
+        .join("%52oom%2Fa.json")
+        .is_file());
+    assert!(!dir.path().join("retained").join(".migrating").exists());
 }
 
 async fn session_expiry(dir: &Path, id: &str) -> Option<Option<u32>> {
