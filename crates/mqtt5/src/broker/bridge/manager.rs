@@ -10,17 +10,21 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info};
 
 struct RunningBridge {
     connection: Arc<BridgeConnection>,
     task: JoinHandle<()>,
+    runtime: Handle,
+    stopped: bool,
 }
 
 impl RunningBridge {
     async fn shut_down(mut self) -> Result<()> {
         let stopped = self.connection.stop().await;
+        self.stopped = true;
         self.task.abort();
         if let Err(e) = (&mut self.task).await {
             if !e.is_cancelled() {
@@ -37,6 +41,10 @@ impl RunningBridge {
 impl Drop for RunningBridge {
     fn drop(&mut self) {
         self.task.abort();
+        if !self.stopped {
+            let connection = Arc::clone(&self.connection);
+            self.runtime.spawn(async move { connection.close().await });
+        }
     }
 }
 
@@ -45,7 +53,7 @@ pub struct BridgeManager {
     bridges: Arc<RwLock<HashMap<String, RunningBridge>>>,
     router: Arc<MessageRouter>,
     loop_prevention: Arc<RwLock<Option<Arc<LoopPrevention>>>>,
-    runtime_handle: Option<tokio::runtime::Handle>,
+    runtime_handle: Option<Handle>,
     state_dir: Option<PathBuf>,
 }
 
@@ -62,7 +70,7 @@ impl BridgeManager {
     }
 
     #[must_use]
-    pub fn with_runtime(router: Arc<MessageRouter>, handle: tokio::runtime::Handle) -> Self {
+    pub fn with_runtime(router: Arc<MessageRouter>, handle: Handle) -> Self {
         Self {
             bridges: Arc::new(RwLock::new(HashMap::new())),
             router,
@@ -154,24 +162,19 @@ impl BridgeManager {
 
         bridge.start();
 
+        let runtime = self.runtime_handle.clone().unwrap_or_else(Handle::current);
         let bridge_clone = bridge.clone();
-        let task = if let Some(ref handle) = self.runtime_handle {
-            handle.spawn(async move {
-                if let Err(e) = Box::pin(bridge_clone.run()).await {
-                    error!("Bridge task error: {e}");
-                }
-            })
-        } else {
-            tokio::spawn(async move {
-                if let Err(e) = Box::pin(bridge_clone.run()).await {
-                    error!("Bridge task error: {e}");
-                }
-            })
-        };
+        let task = runtime.spawn(async move {
+            if let Err(e) = Box::pin(bridge_clone.run()).await {
+                error!("Bridge task error: {e}");
+            }
+        });
 
         slot.insert(RunningBridge {
             connection: bridge,
             task,
+            runtime,
+            stopped: false,
         });
         Ok(())
     }
