@@ -20,7 +20,8 @@ REFERENCE_RATE = 500
 TOPICS = [2, 4, 8, 16, 32]
 RATES = [125, 250, 500, 1000]
 LOSSES = [1, 2, 5]
-Y_LABEL = "Stall share $P$"
+Y_LABEL = "Other topics delayed\nwith a delayed topic"
+ALL_OTHERS_STYLE = {"color": "0.45", "linestyle": ":", "linewidth": 1.0, "zorder": 1}
 
 
 def cell(data, config, topics, rate, loss):
@@ -55,13 +56,14 @@ def plot_series(ax, data, field, points):
     ax.set_xticks(range(len(points)))
 
 
-def isolation_hint(ax, x, align):
-    ax.text(
-        x,
-        0.05,
-        "more isolated",
-        ha=align,
-        transform=ax.transAxes,
+def all_others(ax, counts, label_at):
+    ax.plot(range(len(counts)), [count - 1 for count in counts], **ALL_OTHERS_STYLE)
+    ax.annotate(
+        "all others",
+        (label_at, counts[label_at] - 1),
+        xytext=(-4, 4),
+        textcoords="offset points",
+        ha="right",
         fontsize=8,
         style="italic",
         color="0.4",
@@ -75,28 +77,28 @@ def draw(data, output_dir: Path):
     by_rate = [(REFERENCE_TOPICS, rate, LOSS) for rate in RATES]
     by_loss = [(REFERENCE_TOPICS, REFERENCE_RATE, loss) for loss in LOSSES]
 
-    plot_series(ax_topics, data, "P", by_topics)
+    plot_series(ax_topics, data, "K", by_topics)
+    all_others(ax_topics, TOPICS, 3)
     ax_topics.set_xlabel(f"(a)  Topics\n{REFERENCE_RATE} msg/s, {LOSS}% loss")
     ax_topics.set_ylabel(Y_LABEL)
     ax_topics.set_xticklabels([str(t) for t in TOPICS])
-    ax_topics.set_ylim(0, 1.05)
-    isolation_hint(ax_topics, 0.04, "left")
+    ax_topics.set_ylim(0, 16)
 
-    plot_series(ax_rate, data, "P", by_rate)
+    plot_series(ax_rate, data, "K", by_rate)
+    all_others(ax_rate, [REFERENCE_TOPICS] * len(RATES), 1)
     ax_rate.set_xlabel(
         f"(b)  Offered rate (msg/s)\n{REFERENCE_TOPICS} topics, {LOSS}% loss"
     )
     ax_rate.set_xticklabels([str(r) for r in RATES])
-    ax_rate.set_ylim(0, 1.05)
-    isolation_hint(ax_rate, 0.96, "right")
+    ax_rate.set_ylim(0, 8)
 
-    plot_series(ax_loss, data, "P", by_loss)
+    plot_series(ax_loss, data, "K", by_loss)
+    all_others(ax_loss, [REFERENCE_TOPICS] * len(LOSSES), 1)
     ax_loss.set_xlabel(
         f"(c)  Packet loss (%)\n{REFERENCE_TOPICS} topics, {REFERENCE_RATE} msg/s"
     )
     ax_loss.set_xticklabels([str(loss) for loss in LOSSES])
-    ax_loss.set_ylim(0, 1.05)
-    isolation_hint(ax_loss, 0.96, "right")
+    ax_loss.set_ylim(0, 8)
 
     handles, labels = ax_topics.get_legend_handles_labels()
     fig.legend(

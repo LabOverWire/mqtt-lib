@@ -210,6 +210,7 @@ def co_occurrence(messages, topics):
         "S": share,
         "S0": share_chance,
         "P": (share - share_chance) / (1 - share_chance) if share_chance < 1 else 0.0,
+        "K": (share - share_chance) * (len(spikes) - 1),
     }
 
 
@@ -406,7 +407,7 @@ def hol_summary(runs):
             run["label"] for run in runs if run.get("emulation_applied") is False
         ],
     }
-    for field in ("R", "R0", "E", "C", "S", "S0", "P"):
+    for field in ("R", "R0", "E", "C", "S", "S0", "P", "K"):
         summary[field] = mean_interval(run[field] for run in applied)
     quic = [run for run in runs if run.get("quic")]
     if quic:
@@ -836,6 +837,7 @@ def hol_table(cells):
         "C",
         "S0",
         "P",
+        "K",
     ]
     rows = []
     for cell in cells:
@@ -860,6 +862,7 @@ def hol_table(cells):
                 plus_minus(s.get("C")),
                 plus_minus(s.get("S0")),
                 plus_minus(s.get("P")),
+                plus_minus(s.get("K")),
             ]
         )
     return table(header, rows)
