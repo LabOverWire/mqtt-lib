@@ -188,18 +188,97 @@ async fn migration_keeps_both_topics_when_a_v2_name_equals_another_topics_hashed
 #[tokio::test]
 async fn interrupted_migration_finishes_staged_file() {
     let dir = tempfile::tempdir().expect("dir");
-    write_v2_retained(
-        dir.path(),
-        "Room%2Fa.json.migrating",
-        &retained("Room/a", "p"),
+    write_v2_retained(dir.path(), "Done%2Fb.json", &retained("Done/b", "p"));
+    let staging = dir.path().join("retained").join(".migrating");
+    std::fs::create_dir_all(&staging).expect("staging");
+    std::fs::write(
+        staging.join("Room%2Fa.json"),
+        serde_json::to_vec(&retained("Room/a", "p")).expect("json"),
+    )
+    .expect("write staged");
+    assert_eq!(
+        served_topics(dir.path()).await,
+        vec!["Done/b".to_string(), "Room/a".to_string()]
     );
-    assert_eq!(served_topics(dir.path()).await, vec!["Room/a".to_string()]);
     let leftovers: Vec<std::path::PathBuf> = std::fs::read_dir(dir.path().join("retained"))
         .expect("ls")
         .map(|e| e.expect("e").path())
         .filter(|path| path.extension().is_none_or(|ext| ext != "json"))
         .collect();
     assert!(leftovers.is_empty(), "staged files left: {leftovers:?}");
+}
+
+async fn served_after_remove(dir: &Path, topic: &str) -> Vec<String> {
+    let backend = FileBackend::new(dir).await.expect("open");
+    backend
+        .remove_retained_message(topic)
+        .await
+        .expect("remove");
+    let served = backend.get_retained_messages("#").await.expect("read");
+    backend.shutdown().await.expect("shutdown");
+    served.into_iter().map(|(key, _)| key).collect()
+}
+
+#[tokio::test]
+async fn control_old_name_of_200_bytes_is_migrated_and_removable() {
+    let dir = tempfile::tempdir().expect("dir");
+    let topic = format!("Room/{}", "a".repeat(200));
+    write_v2_retained(
+        dir.path(),
+        &format!("Room%2F{}.json", "a".repeat(200)),
+        &retained(&topic, "old"),
+    );
+    assert!(served_after_remove(dir.path(), &topic).await.is_empty());
+}
+
+#[tokio::test]
+async fn old_name_of_252_bytes_is_migrated_and_removable() {
+    let dir = tempfile::tempdir().expect("dir");
+    let topic = format!("Room/{}", "a".repeat(240));
+    write_v2_retained(
+        dir.path(),
+        &format!("Room%2F{}.json", "a".repeat(240)),
+        &retained(&topic, "old"),
+    );
+    let served = served_after_remove(dir.path(), &topic).await;
+    assert!(served.is_empty(), "served after remove: {}", served.len());
+}
+
+#[tokio::test]
+async fn merged_old_name_of_252_bytes_is_served_under_the_topic_it_holds() {
+    let dir = tempfile::tempdir().expect("dir");
+    let held = format!("room/{}", "a".repeat(240));
+    write_v2_retained(
+        dir.path(),
+        &format!("Room%2F{}.json", "a".repeat(240)),
+        &retained(&held, "p"),
+    );
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    let served = backend.get_retained_messages("#").await.expect("read");
+    backend.shutdown().await.expect("shutdown");
+    assert!(
+        served.iter().all(|(key, message)| *key == message.topic),
+        "served under a topic other than the one it holds"
+    );
+    assert_eq!(served.len(), 1);
+}
+
+#[tokio::test]
+async fn failed_rename_keeps_the_message_served_and_the_version() {
+    let dir = tempfile::tempdir().expect("dir");
+    write_v2_retained(dir.path(), "Room%2Fa.json", &retained("Room/a", "p"));
+    std::fs::create_dir(dir.path().join("retained").join("%52oom%2Fa.json")).expect("blocker");
+    assert_eq!(served_topics(dir.path()).await, vec!["Room/a".to_string()]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".storage_version")).expect("version"),
+        "2"
+    );
+    std::fs::remove_dir(dir.path().join("retained").join("%52oom%2Fa.json")).expect("unblock");
+    assert_eq!(served_topics(dir.path()).await, vec!["Room/a".to_string()]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".storage_version")).expect("version"),
+        "3"
+    );
 }
 
 async fn session_expiry(dir: &Path, id: &str) -> Option<Option<u32>> {

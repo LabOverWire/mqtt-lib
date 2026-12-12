@@ -59,7 +59,13 @@ const STORAGE_VERSION: &str = "3";
 const SESSION_FILES_STORAGE_VERSION: &str = "1";
 const CASE_FOLDED_NAMES_STORAGE_VERSION: &str = "2";
 const MAX_ENCODED_TOPIC_LEN: usize = 200;
-const STAGED_RETAINED_EXTENSION: &str = "migrating";
+const RETAINED_STAGING_DIR: &str = ".migrating";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetainedMigration {
+    Complete,
+    Incomplete,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StoredVersion {
@@ -163,8 +169,13 @@ impl FileBackend {
         let sessions =
             SessionLog::open(sessions_dir, stored_version == StoredVersion::SessionFiles).await?;
         if stored_version != StoredVersion::Current {
-            Self::rename_retained_files(retained_dir.clone()).await?;
-            Self::write_storage_version(&base_dir).await?;
+            match Self::rename_retained_files(retained_dir.clone()).await? {
+                RetainedMigration::Complete => Self::write_storage_version(&base_dir).await?,
+                RetainedMigration::Incomplete => warn!(
+                    "Some retained files kept their old names; the storage version stays unchanged \
+                     and the next start migrates them"
+                ),
+            }
         }
 
         let write_behind = Arc::new(WriteBehind::default());
@@ -745,44 +756,38 @@ impl FileBackend {
         Some((topic, stored))
     }
 
-    async fn rename_retained_files(retained_dir: PathBuf) -> Result<usize> {
+    async fn rename_retained_files(retained_dir: PathBuf) -> Result<RetainedMigration> {
         tokio::task::spawn_blocking(move || Self::rename_retained_files_blocking(&retained_dir))
             .await
             .map_err(|e| MqttError::Io(format!("Failed to rename retained files: {e}")))?
     }
 
-    fn rename_retained_files_blocking(retained_dir: &Path) -> Result<usize> {
-        let paths: Vec<PathBuf> = match std::fs::read_dir(retained_dir) {
-            Ok(entries) => entries
-                .filter_map(|entry| match entry {
-                    Ok(entry) => Some(entry.path()),
-                    Err(e) => {
-                        warn!("Skipping unreadable retained directory entry: {e}");
-                        None
-                    }
-                })
-                .filter(|path| {
-                    path.extension()
-                        .is_some_and(|ext| ext == "json" || ext == STAGED_RETAINED_EXTENSION)
-                })
-                .collect(),
+    fn json_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+        Ok(std::fs::read_dir(dir)?
+            .filter_map(|entry| match entry {
+                Ok(entry) => Some(entry.path()),
+                Err(e) => {
+                    warn!("Skipping unreadable retained directory entry: {e}");
+                    None
+                }
+            })
+            .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "json"))
+            .collect())
+    }
+
+    fn stage_retained_files(retained_dir: &Path, staging_dir: &Path) -> RetainedMigration {
+        let paths = match Self::json_files(retained_dir) {
+            Ok(paths) => paths,
             Err(e) => {
                 warn!(
-                    "Retained directory {} is unreadable ({e}); its file names are not migrated",
+                    "Retained directory {} is unreadable ({e}); its file names are migrated on a later start",
                     retained_dir.display()
                 );
-                return Ok(0);
+                return RetainedMigration::Incomplete;
             }
         };
-        let mut staged = Vec::new();
+        let mut migration = RetainedMigration::Complete;
         for path in paths {
-            if path
-                .extension()
-                .is_some_and(|ext| ext == STAGED_RETAINED_EXTENSION)
-            {
-                staged.push(path);
-                continue;
-            }
             if Self::is_hashed_retained_file(&path) {
                 continue;
             }
@@ -793,23 +798,51 @@ impl FileBackend {
             if target == path {
                 continue;
             }
-            let staged_path = path.with_extension(format!("json.{STAGED_RETAINED_EXTENSION}"));
-            match std::fs::rename(&path, &staged_path) {
-                Ok(()) => staged.push(staged_path),
-                Err(e) => warn!(
-                    "Could not stage retained file {} for renaming: {e}",
+            let Some(file_name) = path.file_name() else {
+                continue;
+            };
+            let staged = std::fs::create_dir_all(staging_dir)
+                .and_then(|()| std::fs::rename(&path, staging_dir.join(file_name)));
+            if let Err(e) = staged {
+                warn!(
+                    "Could not stage retained file {} for renaming ({e}); its name is migrated on a later start",
                     path.display()
-                ),
+                );
+                migration = RetainedMigration::Incomplete;
             }
         }
-        if staged.is_empty() {
-            return Ok(0);
-        }
+        migration
+    }
+
+    fn rename_retained_files_blocking(retained_dir: &Path) -> Result<RetainedMigration> {
+        let staging_dir = retained_dir.join(RETAINED_STAGING_DIR);
+        let mut migration = Self::stage_retained_files(retained_dir, &staging_dir);
+        let staged = match Self::json_files(&staging_dir) {
+            Ok(staged) => staged,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(migration),
+            Err(e) => {
+                warn!(
+                    "Retained staging directory {} is unreadable ({e}); its files are migrated on a later start",
+                    staging_dir.display()
+                );
+                return Ok(RetainedMigration::Incomplete);
+            }
+        };
         sync_directory(retained_dir)?;
         let mut renamed = 0;
         for staged_path in staged {
-            let original = staged_path.with_extension("");
+            let Some(file_name) = staged_path.file_name() else {
+                continue;
+            };
+            let original = retained_dir.join(file_name);
             let Some((topic, stored)) = Self::migrated_topic(&staged_path, &original) else {
+                if let Err(e) = std::fs::rename(&staged_path, &original) {
+                    warn!(
+                        "Could not restore retained file {}: {e}",
+                        original.display()
+                    );
+                    migration = RetainedMigration::Incomplete;
+                }
                 continue;
             };
             let target = retained_dir.join(format!("{}.json", Self::retained_file_stem(&topic)));
@@ -823,27 +856,43 @@ impl FileBackend {
                             target.display()
                         );
                     }
-                    Err(e) => warn!(
-                        "Could not remove retained file {}: {e}",
-                        staged_path.display()
-                    ),
+                    Err(e) => {
+                        warn!(
+                            "Could not remove retained file {}: {e}",
+                            staged_path.display()
+                        );
+                        migration = RetainedMigration::Incomplete;
+                    }
                 }
                 continue;
             }
-            match std::fs::rename(&staged_path, &target) {
-                Ok(()) => renamed += 1,
-                Err(e) => warn!(
-                    "Could not rename retained file {} to {}: {e}",
-                    staged_path.display(),
+            if let Err(e) = std::fs::rename(&staged_path, &target) {
+                warn!(
+                    "Could not rename retained file {} to {} ({e}); it is migrated on a later start",
+                    original.display(),
                     target.display()
-                ),
+                );
+                if let Err(e) = std::fs::rename(&staged_path, &original) {
+                    warn!(
+                        "Could not restore retained file {}: {e}",
+                        original.display()
+                    );
+                }
+                migration = RetainedMigration::Incomplete;
+                continue;
             }
+            renamed += 1;
         }
         sync_directory(retained_dir)?;
+        if migration == RetainedMigration::Complete {
+            if let Err(e) = std::fs::remove_dir(&staging_dir) {
+                debug!("Could not remove retained staging directory: {e}");
+            }
+        }
         if renamed > 0 {
             info!(renamed, "Renamed retained files to case-preserving names");
         }
-        Ok(renamed)
+        Ok(migration)
     }
 
     /// Serialises `data` and replaces `path` with it atomically and durably.
