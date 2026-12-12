@@ -31,6 +31,18 @@ async fn launch_broker(
     SocketAddr,
     Arc<MessageRouter>,
 ) {
+    launch_limited_broker(max_streams, 0).await
+}
+
+async fn launch_limited_broker(
+    max_streams: u32,
+    max_subscriptions: usize,
+) -> (
+    BrokerShutdownHandle,
+    SocketAddr,
+    SocketAddr,
+    Arc<MessageRouter>,
+) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cert_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_certs");
     let quic = QuicConfig::new(cert_dir.join("server.pem"), cert_dir.join("server.key"))
@@ -39,6 +51,7 @@ async fn launch_broker(
     let config = BrokerConfig::default()
         .with_storage(StorageConfig::new().with_backend(StorageBackend::Memory))
         .with_bind_address(([127, 0, 0, 1], 0))
+        .with_max_subscriptions_per_client(max_subscriptions)
         .with_quic(quic);
     let mut broker = MqttBroker::with_config(config).await.expect("broker");
     let addr = broker.quic_local_addr().expect("quic addr");
@@ -529,4 +542,112 @@ async fn session_taken_over_under_another_client_id_keeps_one_subscription() {
     client.disconnect().await.expect("disconnect 2");
     shutdown.shutdown();
     assert_eq!(held, 1);
+}
+
+async fn control_subscription_after_its_topic_got_a_flow(
+    max_subscriptions: usize,
+    resubscribe: bool,
+) -> (usize, usize) {
+    let (shutdown, addr, _tcp, router) = launch_limited_broker(1000, max_subscriptions).await;
+    let url = format!("quic://{addr}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_client(&id).await;
+    client.set_quic_flow_headers(true).await;
+    client
+        .set_quic_stream_strategy(StreamStrategy::ControlOnly)
+        .await;
+    Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("first connect");
+    client.subscribe("keep/x", |_| {}).await.expect("subscribe");
+    client.disconnect().await.expect("disconnect");
+
+    client
+        .set_quic_stream_strategy(StreamStrategy::DataPerTopic)
+        .await;
+    let resumed = Box::pin(client.connect_with_options(&url, options(&id, false)))
+        .await
+        .expect("second connect");
+    assert!(resumed.session_present);
+    client
+        .publish_qos("keep/x", b"p".to_vec(), QoS::AtLeastOnce)
+        .await
+        .expect("publish");
+    if resubscribe {
+        let again = client.subscribe("keep/x", |_| {}).await;
+        tracing::info!(?again, "resubscribe");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = router.subscription_count_for_client(&id).await;
+    client.unsubscribe("keep/x").await.ok();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let left = router.subscription_count_for_client(&id).await;
+    tracing::info!(
+        max_subscriptions,
+        resubscribe,
+        held,
+        left,
+        "control subscription"
+    );
+    client.disconnect().await.ok();
+    shutdown.shutdown();
+    (held, left)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_subscription_is_unsubscribed_on_the_connection_its_topic_got_a_flow() {
+    assert_eq!(
+        control_subscription_after_its_topic_got_a_flow(1, false).await,
+        (1, 0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_subscription_is_unsubscribed_after_a_resubscribe_at_the_subscription_limit() {
+    assert_eq!(
+        control_subscription_after_its_topic_got_a_flow(1, true).await,
+        (1, 0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_subscription_resubscribed_after_its_topic_got_a_flow_is_held_once() {
+    assert_eq!(
+        control_subscription_after_its_topic_got_a_flow(0, true).await,
+        (1, 0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscribe_refused_on_a_topic_flow_leaves_the_filter_on_the_control_stream() {
+    let (shutdown, addr, _tcp, router) = launch_limited_broker(1000, 1).await;
+    let url = format!("quic://{addr}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_client(&id).await;
+    client.set_quic_flow_headers(true).await;
+    Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("first connect");
+    client.subscribe("held/a", |_| {}).await.expect("subscribe");
+    let refused = client.subscribe("other/b", |_| {}).await.is_err();
+    client.unsubscribe("held/a").await.expect("unsubscribe");
+    client.disconnect().await.expect("disconnect");
+
+    client
+        .set_quic_stream_strategy(StreamStrategy::ControlOnly)
+        .await;
+    let resumed = Box::pin(client.connect_with_options(&url, options(&id, false)))
+        .await
+        .expect("second connect");
+    assert!(resumed.session_present);
+    client
+        .subscribe("other/b", |_| {})
+        .await
+        .expect("subscribe after resume");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let on_control = router.has_flow_subscription(&id, "other/b", None).await;
+    tracing::info!(refused, on_control, "refused subscribe");
+    client.disconnect().await.ok();
+    shutdown.shutdown();
+    assert_eq!((refused, on_control), (true, true));
 }
