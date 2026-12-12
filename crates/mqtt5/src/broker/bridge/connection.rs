@@ -919,8 +919,7 @@ impl BridgeConnection {
         }
     }
 
-    /// Builds TLS configuration for a broker address
-    fn build_tls_config(&self, address: &str, addr: std::net::SocketAddr) -> Result<TlsConfig> {
+    fn build_tls_config(&self, address: &str) -> Result<TlsConfig> {
         let hostname = if let Some(ref server_name) = self.config.tls_server_name {
             server_name.clone()
         } else {
@@ -928,7 +927,10 @@ impl BridgeConnection {
             certificate_name(host).to_string()
         };
 
-        let mut tls_config = TlsConfig::new(addr, hostname);
+        let mut tls_config = TlsConfig::new(
+            std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
+            hostname,
+        );
 
         if let Some(ref ca_file) = self.config.ca_file {
             tls_config.load_ca_cert_pem(ca_file).map_err(|e| {
@@ -1079,15 +1081,17 @@ impl BridgeConnection {
     }
 
     async fn connect_tls_to(&self, address: &str, options: &ConnectOptions) -> Result<()> {
+        let tls_config = self.build_tls_config(address)?;
         let addrs = Self::resolve(address)
             .await
             .map_err(|e| BridgeError::ConnectionFailed(format!("Invalid address: {e}")))?;
         let mut last_error = "Could not resolve address".to_string();
         for addr in addrs {
-            let tls_config = self.build_tls_config(address, addr)?;
+            let mut addressed = tls_config.clone();
+            addressed.addr = addr;
             match self
                 .client
-                .connect_with_tls_and_options(tls_config, options.clone())
+                .connect_with_tls_and_options(addressed, options.clone())
                 .await
             {
                 Ok(result) => {
@@ -2299,14 +2303,13 @@ mod tests {
         );
         config.protocol = BridgeProtocol::Tls;
         let mut connection = BridgeConnection::new(config, Arc::new(MessageRouter::new())).unwrap();
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8883));
         for (cert, key) in [
             (Some("../../test_certs/client.pem"), None),
             (None, Some("../../test_certs/client.key")),
         ] {
             connection.config.client_cert_file = cert.map(str::to_string);
             connection.config.client_key_file = key.map(str::to_string);
-            match connection.build_tls_config("127.0.0.1:8883", addr) {
+            match connection.build_tls_config("127.0.0.1:8883") {
                 Err(BridgeError::ConfigurationError(message)) => {
                     assert!(message.contains("'unpaired'"), "{message}");
                 }
