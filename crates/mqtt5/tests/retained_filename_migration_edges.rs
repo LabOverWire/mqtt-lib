@@ -142,3 +142,110 @@ async fn migration_does_not_overwrite_newer_file_of_the_content_topic() {
     let payload = String::from_utf8_lossy(&message.payload).to_string();
     assert_eq!(payload, "fresh");
 }
+
+fn write_v2_retained(dir: &Path, filename: &str, message: &RetainedMessage) {
+    let retained_dir = dir.join("retained");
+    std::fs::create_dir_all(&retained_dir).expect("retained");
+    std::fs::write(dir.join(".storage_version"), "2").expect("version");
+    std::fs::write(
+        retained_dir.join(filename),
+        serde_json::to_vec(message).expect("json"),
+    )
+    .expect("write");
+}
+
+#[tokio::test]
+async fn migration_keeps_both_topics_when_a_v2_name_equals_another_topics_hashed_name() {
+    let mut missing = Vec::new();
+    for i in 0..12 {
+        let dir = tempfile::tempdir().expect("dir");
+        let long_topic = format!("{}/x{i}", "A".repeat(70));
+        let hash_like_topic = hashed_name(&long_topic)
+            .trim_end_matches(".json")
+            .to_string();
+        let mut older = retained(&long_topic, "long");
+        older.stored_at_secs -= 60;
+        write_v2_retained(
+            dir.path(),
+            &format!("{}.json", long_topic.replace('/', "%2F")),
+            &older,
+        );
+        write_v2_retained(
+            dir.path(),
+            &format!("{hash_like_topic}.json"),
+            &retained(&hash_like_topic, "short"),
+        );
+        let mut expected = vec![long_topic, hash_like_topic];
+        expected.sort();
+        let served = served_topics(dir.path()).await;
+        if served != expected {
+            missing.push((i, served));
+        }
+    }
+    assert!(missing.is_empty(), "topics lost in migration: {missing:?}");
+}
+
+#[tokio::test]
+async fn interrupted_migration_finishes_staged_file() {
+    let dir = tempfile::tempdir().expect("dir");
+    write_v2_retained(
+        dir.path(),
+        "Room%2Fa.json.migrating",
+        &retained("Room/a", "p"),
+    );
+    assert_eq!(served_topics(dir.path()).await, vec!["Room/a".to_string()]);
+    let leftovers: Vec<std::path::PathBuf> = std::fs::read_dir(dir.path().join("retained"))
+        .expect("ls")
+        .map(|e| e.expect("e").path())
+        .filter(|path| path.extension().is_none_or(|ext| ext != "json"))
+        .collect();
+    assert!(leftovers.is_empty(), "staged files left: {leftovers:?}");
+}
+
+async fn session_expiry(dir: &Path, id: &str) -> Option<Option<u32>> {
+    let backend = FileBackend::new(dir).await.expect("open");
+    let found = backend
+        .get_session(id)
+        .await
+        .expect("read")
+        .map(|session| session.expiry_interval);
+    backend.shutdown().await.expect("shutdown");
+    found
+}
+
+async fn write_log_with_stale_session_files(dir: &Path) {
+    let backend = FileBackend::new(dir).await.expect("open");
+    for id in ["kept", "gone"] {
+        backend
+            .store_session(ClientSession::new(id, true, Some(9000)))
+            .await
+            .expect("store");
+    }
+    backend.remove_session("gone").await.expect("remove");
+    backend.shutdown().await.expect("shutdown");
+    for id in ["kept", "gone"] {
+        std::fs::write(
+            dir.join("sessions").join(format!("{id}.json")),
+            serde_json::to_vec(&ClientSession::new(id, true, Some(5))).expect("json"),
+        )
+        .expect("write stale");
+    }
+}
+
+#[tokio::test]
+async fn control_versioned_log_wins_over_stale_session_files() {
+    let dir = tempfile::tempdir().expect("dir");
+    write_log_with_stale_session_files(dir.path()).await;
+    assert_eq!(session_expiry(dir.path(), "kept").await, Some(Some(9000)));
+    assert_eq!(session_expiry(dir.path(), "gone").await, None);
+}
+
+#[tokio::test]
+async fn unversioned_dir_with_session_log_keeps_log_over_stale_session_files() {
+    let dir = tempfile::tempdir().expect("dir");
+    write_log_with_stale_session_files(dir.path()).await;
+    std::fs::remove_file(dir.path().join(".storage_version")).expect("remove version");
+    let kept = session_expiry(dir.path(), "kept").await;
+    let gone = session_expiry(dir.path(), "gone").await;
+    assert_eq!((kept, gone), (Some(Some(9000)), None));
+}

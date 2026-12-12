@@ -2,7 +2,7 @@
 //!
 //! Provides durable storage using organized file structure with atomic operations.
 
-use super::session_log::{sync_directory, SessionChange, SessionLog};
+use super::session_log::{sync_directory, SessionChange, SessionLog, LOG_FILE};
 use super::write_behind::{InflightKey, WriteBatch, WriteBehind};
 use super::{
     ClientSession, InflightDirection, InflightMessage, QueueHandle, QueueLimits, QueueRegistry,
@@ -59,6 +59,7 @@ const STORAGE_VERSION: &str = "3";
 const SESSION_FILES_STORAGE_VERSION: &str = "1";
 const CASE_FOLDED_NAMES_STORAGE_VERSION: &str = "2";
 const MAX_ENCODED_TOPIC_LEN: usize = 200;
+const STAGED_RETAINED_EXTENSION: &str = "migrating";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StoredVersion {
@@ -553,6 +554,11 @@ impl FileBackend {
     async fn check_storage_version(base_dir: &Path) -> Result<StoredVersion> {
         let version_file = base_dir.join(".storage_version");
 
+        if !version_file.exists() && base_dir.join("sessions").join(LOG_FILE).exists() {
+            info!("Storage has a session log but no version; migrating it to {STORAGE_VERSION}");
+            return Ok(StoredVersion::CaseFoldedNames);
+        }
+
         if !version_file.exists()
             && (base_dir.join("retained").exists() || base_dir.join("sessions").exists())
         {
@@ -719,12 +725,24 @@ impl FileBackend {
             .and_then(|data| serde_json::from_slice::<RetainedMessage>(&data).ok())
     }
 
-    fn other_file_is_newer(path: &Path, target: &Path, stored: Option<&RetainedMessage>) -> bool {
-        let same_bytes = std::fs::read(path).ok() == std::fs::read(target).ok();
-        !same_bytes
-            && Self::stored_retained_message(target).is_some_and(|existing| {
-                stored.is_none_or(|stored| existing.stored_at_secs >= stored.stored_at_secs)
-            })
+    fn other_file_is_newer(target: &Path, stored: Option<&RetainedMessage>) -> bool {
+        Self::stored_retained_message(target).is_some_and(|existing| {
+            stored.is_none_or(|stored| existing.stored_at_secs >= stored.stored_at_secs)
+        })
+    }
+
+    fn migrated_topic(
+        content_path: &Path,
+        name_path: &Path,
+    ) -> Option<(String, Option<RetainedMessage>)> {
+        let named_topic = Self::retained_topic(name_path)?;
+        let stored = Self::stored_retained_message(content_path);
+        let topic = stored
+            .as_ref()
+            .map(|message| message.topic.clone())
+            .filter(|topic| is_valid_topic_name(topic))
+            .unwrap_or(named_topic);
+        Some((topic, stored))
     }
 
     async fn rename_retained_files(retained_dir: PathBuf) -> Result<usize> {
@@ -743,7 +761,10 @@ impl FileBackend {
                         None
                     }
                 })
-                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext == "json" || ext == STAGED_RETAINED_EXTENSION)
+                })
                 .collect(),
             Err(e) => {
                 warn!(
@@ -753,49 +774,73 @@ impl FileBackend {
                 return Ok(0);
             }
         };
-        let mut renamed = 0;
+        let mut staged = Vec::new();
         for path in paths {
+            if path
+                .extension()
+                .is_some_and(|ext| ext == STAGED_RETAINED_EXTENSION)
+            {
+                staged.push(path);
+                continue;
+            }
             if Self::is_hashed_retained_file(&path) {
                 continue;
             }
-            let Some(named_topic) = Self::retained_topic(&path) else {
+            let Some((topic, _)) = Self::migrated_topic(&path, &path) else {
                 continue;
             };
-            let stored = Self::stored_retained_message(&path);
-            let topic = stored
-                .as_ref()
-                .map(|message| message.topic.clone())
-                .filter(|topic| is_valid_topic_name(topic))
-                .unwrap_or(named_topic);
             let target = retained_dir.join(format!("{}.json", Self::retained_file_stem(&topic)));
             if target == path {
                 continue;
             }
-            if Self::other_file_is_newer(&path, &target, stored.as_ref()) {
-                match std::fs::remove_file(&path) {
+            let staged_path = path.with_extension(format!("json.{STAGED_RETAINED_EXTENSION}"));
+            match std::fs::rename(&path, &staged_path) {
+                Ok(()) => staged.push(staged_path),
+                Err(e) => warn!(
+                    "Could not stage retained file {} for renaming: {e}",
+                    path.display()
+                ),
+            }
+        }
+        if staged.is_empty() {
+            return Ok(0);
+        }
+        sync_directory(retained_dir)?;
+        let mut renamed = 0;
+        for staged_path in staged {
+            let original = staged_path.with_extension("");
+            let Some((topic, stored)) = Self::migrated_topic(&staged_path, &original) else {
+                continue;
+            };
+            let target = retained_dir.join(format!("{}.json", Self::retained_file_stem(&topic)));
+            if Self::other_file_is_newer(&target, stored.as_ref()) {
+                match std::fs::remove_file(&staged_path) {
                     Ok(()) => {
                         renamed += 1;
                         warn!(
                             "Dropped retained file {} for topic {topic}: {} holds a newer message",
-                            path.display(),
+                            original.display(),
                             target.display()
                         );
                     }
-                    Err(e) => warn!("Could not remove retained file {}: {e}", path.display()),
+                    Err(e) => warn!(
+                        "Could not remove retained file {}: {e}",
+                        staged_path.display()
+                    ),
                 }
                 continue;
             }
-            match std::fs::rename(&path, &target) {
+            match std::fs::rename(&staged_path, &target) {
                 Ok(()) => renamed += 1,
                 Err(e) => warn!(
                     "Could not rename retained file {} to {}: {e}",
-                    path.display(),
+                    staged_path.display(),
                     target.display()
                 ),
             }
         }
+        sync_directory(retained_dir)?;
         if renamed > 0 {
-            sync_directory(retained_dir)?;
             info!(renamed, "Renamed retained files to case-preserving names");
         }
         Ok(renamed)
