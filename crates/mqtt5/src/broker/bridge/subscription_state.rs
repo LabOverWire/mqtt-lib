@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -5,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, warn};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+const MAX_ENCODED_NAME_LEN: usize = 200;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -20,6 +22,9 @@ pub(crate) fn state_file(dir: &Path, bridge_name: &str) -> PathBuf {
             name.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
             name.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
         }
+    }
+    if name.len() > MAX_ENCODED_NAME_LEN {
+        name = format!("~{}", hex::encode(Sha256::digest(bridge_name.as_bytes())));
     }
     name.push_str(".json");
     dir.join(name)
@@ -109,6 +114,25 @@ mod tests {
         assert_eq!(slashed.parent(), Some(dir));
         assert_eq!(state_file(dir, "Edge"), dir.join("%45dge.json"));
         assert_ne!(state_file(dir, "Edge"), state_file(dir, "edge"));
+    }
+
+    #[test]
+    fn long_names_get_a_hashed_file_name() {
+        let dir = Path::new("/state");
+        let fits = "a".repeat(200);
+        assert_eq!(state_file(dir, &fits), dir.join(format!("{fits}.json")));
+        for long in ["a".repeat(201), "B".repeat(84)] {
+            let name = state_file(dir, &long)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+                .unwrap();
+            assert!(name.starts_with('~') && name.len() == 70, "{name}");
+        }
+        assert_ne!(
+            state_file(dir, &"a".repeat(201)),
+            state_file(dir, &"a".repeat(202))
+        );
     }
 
     #[tokio::test]
