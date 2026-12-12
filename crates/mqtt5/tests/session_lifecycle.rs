@@ -402,7 +402,7 @@ async fn version_one_session_files_migrate_into_the_session_log() {
     );
     assert_eq!(
         std::fs::read_to_string(dir.path().join(".storage_version")).expect("version"),
-        "2"
+        "3"
     );
     let reopened = FileBackend::new(dir.path()).await.expect("file backend");
     assert!(reopened
