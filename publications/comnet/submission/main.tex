@@ -40,7 +40,7 @@ MQTT runs over TCP, which delivers all of a client's topics as one ordered byte 
 
 \begin{highlights}
 \item Three stream mapping strategies for MQTT over QUIC evaluated
-\item Per-topic streams halve cross-topic stalls but do not shorten QUIC's tail
+\item A loss on per-topic streams delays only the topics in the lost packet
 \item At 5\% loss TCP's tail is 2.6--3.6 times single-stream QUIC's
 \item QUIC delivers 1.24--1.95 times TCP+TLS~1.3 throughput under 1--10\% loss
 \item Per-buffer loss emulation overstates QUIC's throughput gain
