@@ -4,7 +4,11 @@ use mqtt5::broker::storage::{ClientSession, RetainedMessage};
 use mqtt5::broker::{FileBackend, StorageBackend};
 use mqtt5::packet::publish::PublishPacket;
 use mqtt5::QoS;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 fn retained(topic: &str, payload: &str) -> RetainedMessage {
     let mut packet = PublishPacket::new(topic, payload.as_bytes().to_vec(), QoS::AtLeastOnce);
@@ -110,7 +114,7 @@ async fn runtime_write_after_incomplete_migration_keeps_both() {
     assert_eq!(got.len(), 2, "a retained message was lost");
 }
 
-fn write_v1_session(dir: &Path, expiry: u32) -> std::path::PathBuf {
+fn write_v1_session(dir: &Path, expiry: u32) {
     let sessions = dir.join("sessions");
     std::fs::create_dir_all(&sessions).expect("sessions");
     let mut value =
@@ -119,33 +123,11 @@ fn write_v1_session(dir: &Path, expiry: u32) -> std::path::PathBuf {
         .as_object_mut()
         .expect("object")
         .remove("connection_token");
-    let path = sessions.join("legacy.json");
-    std::fs::write(&path, serde_json::to_string(&value).expect("json")).expect("write");
-    path
-}
-
-fn chflags(flag: &str, path: &Path) {
-    let status = std::process::Command::new("chflags")
-        .arg(flag)
-        .arg(path)
-        .status()
-        .expect("chflags");
-    assert!(status.success());
-}
-
-struct Immutable(std::path::PathBuf);
-
-impl Immutable {
-    fn new(path: std::path::PathBuf) -> Self {
-        chflags("uchg", &path);
-        Self(path)
-    }
-}
-
-impl Drop for Immutable {
-    fn drop(&mut self) {
-        chflags("nouchg", &self.0);
-    }
+    std::fs::write(
+        sessions.join("legacy.json"),
+        serde_json::to_string(&value).expect("json"),
+    )
+    .expect("write");
 }
 
 async fn session_after_runtime_update(blocked: bool) -> Option<Option<u32>> {
@@ -154,7 +136,7 @@ async fn session_after_runtime_update(blocked: bool) -> Option<Option<u32>> {
     if blocked {
         block(dir.path(), "%52oom%2Fa.json");
     }
-    let legacy = Immutable::new(write_v1_session(dir.path(), 5));
+    write_v1_session(dir.path(), 5);
     let backend = FileBackend::new(dir.path()).await.expect("open");
     backend
         .store_session(ClientSession::new("legacy", true, Some(9000)))
@@ -162,6 +144,7 @@ async fn session_after_runtime_update(blocked: bool) -> Option<Option<u32>> {
         .expect("store");
     backend.shutdown().await.expect("shutdown");
     drop(backend);
+    write_v1_session(dir.path(), 5);
     let version = std::fs::read_to_string(dir.path().join(".storage_version")).expect("v");
     let backend = FileBackend::new(dir.path()).await.expect("open");
     let expiry = backend
@@ -171,7 +154,6 @@ async fn session_after_runtime_update(blocked: bool) -> Option<Option<u32>> {
         .map(|s| s.expiry_interval);
     backend.shutdown().await.expect("shutdown");
     drop(backend);
-    drop(legacy);
     assert_eq!(version, "3", "blocked={blocked}");
     expiry
 }
@@ -249,4 +231,141 @@ async fn removed_topic_stays_removed_after_incomplete_migration() {
         got.is_empty(),
         "removed retained message came back: {got:?}"
     );
+}
+
+#[cfg(unix)]
+struct Mode(PathBuf, u32);
+
+#[cfg(unix)]
+impl Mode {
+    fn set(path: &Path, mode: u32, restore: u32) -> Self {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        Self(path.to_path_buf(), restore)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Mode {
+    fn drop(&mut self) {
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1))
+            .expect("restore mode");
+    }
+}
+
+async fn served_by(backend: &FileBackend) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = backend
+        .get_retained_messages("#")
+        .await
+        .expect("read")
+        .into_iter()
+        .map(|(key, m)| (key, String::from_utf8_lossy(&m.payload).to_string()))
+        .collect();
+    out.sort();
+    out
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unwritable_retained_dir_at_first_start_is_retried_and_removal_holds() {
+    let dir = tempfile::tempdir().expect("dir");
+    setup_merged(dir.path());
+    let readonly = Mode::set(&dir.path().join("retained"), 0o555, 0o755);
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    backend.shutdown().await.expect("shutdown");
+    drop(backend);
+    drop(readonly);
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    backend
+        .remove_retained_message("Room/a")
+        .await
+        .expect("remove");
+    let got = served_by(&backend).await;
+    backend.shutdown().await.expect("shutdown");
+    drop(backend);
+    assert!(got.is_empty(), "removed topic still served: {got:?}");
+    assert!(served(dir.path()).await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_unmigrated_file_does_not_fail_removal_of_other_topics() {
+    let dir = tempfile::tempdir().expect("dir");
+    setup_merged(dir.path());
+    block(dir.path(), "%52oom%2Fa.json");
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    let staged = dir
+        .path()
+        .join("retained")
+        .join(".migrating")
+        .join("room%2Fa.json");
+    assert!(staged.is_file());
+    backend
+        .store_retained_message("other/t", retained("other/t", "x"))
+        .await
+        .expect("store");
+    let unreadable = Mode::set(&staged, 0o000, 0o644);
+    let removed = backend.remove_retained_message("other/t").await;
+    drop(unreadable);
+    backend.shutdown().await.expect("shutdown");
+    assert!(removed.is_ok(), "{removed:?}");
+}
+
+#[tokio::test]
+async fn expired_newer_message_does_not_bring_back_the_older_unmigrated_one() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut held = retained("Room/a", "old");
+    held.stored_at_secs -= 60;
+    write_retained(dir.path(), "2", "Room%2Fa.json", &held);
+    block(dir.path(), "%52oom%2Fa.json");
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    unblock(dir.path(), "%52oom%2Fa.json");
+    let mut packet = PublishPacket::new("Room/a", b"new".to_vec(), QoS::AtLeastOnce);
+    packet.retain = true;
+    packet.properties.set_message_expiry_interval(1);
+    let mut newer = RetainedMessage::new(packet);
+    newer.stored_at_secs -= 10;
+    backend
+        .store_retained_message("Room/a", newer)
+        .await
+        .expect("store");
+    let runtime = served_by(&backend).await;
+    backend.cleanup_expired().await.expect("cleanup");
+    backend.shutdown().await.expect("shutdown");
+    drop(backend);
+    let restarted = served(dir.path()).await;
+    assert!(runtime.is_empty(), "older message came back: {runtime:?}");
+    assert!(
+        restarted.is_empty(),
+        "older message came back: {restarted:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_import_runs_once_when_retained_dir_is_unwritable_at_first_start() {
+    let dir = tempfile::tempdir().expect("dir");
+    write_retained(dir.path(), "1", "Room%2Fa.json", &retained("Room/a", "p"));
+    write_v1_session(dir.path(), 5);
+    let readonly = Mode::set(&dir.path().join("retained"), 0o555, 0o755);
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    backend
+        .store_session(ClientSession::new("legacy", true, Some(9000)))
+        .await
+        .expect("store");
+    backend.shutdown().await.expect("shutdown");
+    drop(backend);
+    drop(readonly);
+    let version = std::fs::read_to_string(dir.path().join(".storage_version")).expect("v");
+    write_v1_session(dir.path(), 5);
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    let expiry = backend
+        .get_session("legacy")
+        .await
+        .expect("read")
+        .map(|s| s.expiry_interval);
+    let got = served_by(&backend).await;
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(version, "2");
+    assert_eq!(expiry, Some(Some(9000)));
+    assert_eq!(got, vec![("Room/a".to_string(), "p".to_string())]);
 }

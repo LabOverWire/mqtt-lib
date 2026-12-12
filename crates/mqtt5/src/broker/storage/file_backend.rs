@@ -169,6 +169,9 @@ impl FileBackend {
         }
         let sessions =
             SessionLog::open(sessions_dir, stored_version == StoredVersion::SessionFiles).await?;
+        if stored_version == StoredVersion::SessionFiles {
+            Self::write_storage_version(&base_dir, CASE_FOLDED_NAMES_STORAGE_VERSION).await?;
+        }
         let retained_migration = if stored_version == StoredVersion::Current
             && !retained_dir.join(RETAINED_STAGING_DIR).exists()
         {
@@ -587,7 +590,7 @@ impl FileBackend {
             fs::create_dir_all(base_dir).await.map_err(|e| {
                 MqttError::Configuration(format!("Failed to create storage dir: {e}"))
             })?;
-            Self::write_storage_version(base_dir).await?;
+            Self::write_storage_version(base_dir, STORAGE_VERSION).await?;
             info!("Created new storage with version {STORAGE_VERSION}");
             return Ok(StoredVersion::Current);
         }
@@ -626,16 +629,16 @@ impl FileBackend {
         }
     }
 
-    async fn write_storage_version(base_dir: &Path) -> Result<()> {
+    async fn write_storage_version(base_dir: &Path, version: &'static str) -> Result<()> {
         let base_dir = base_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || Self::write_storage_version_blocking(&base_dir))
-            .await
-            .map_err(|e| {
-                MqttError::Configuration(format!("Failed to write storage version: {e}"))
-            })?
+        tokio::task::spawn_blocking(move || {
+            Self::write_storage_version_blocking(&base_dir, version)
+        })
+        .await
+        .map_err(|e| MqttError::Configuration(format!("Failed to write storage version: {e}")))?
     }
 
-    fn write_storage_version_blocking(base_dir: &Path) -> Result<()> {
+    fn write_storage_version_blocking(base_dir: &Path, version: &str) -> Result<()> {
         use std::io::Write;
         let target = base_dir.join(".storage_version");
         let temp = base_dir.join(format!(
@@ -645,7 +648,7 @@ impl FileBackend {
         ));
         let written = std::fs::File::create(&temp)
             .and_then(|mut file| {
-                file.write_all(STORAGE_VERSION.as_bytes())?;
+                file.write_all(version.as_bytes())?;
                 file.sync_all()
             })
             .and_then(|()| std::fs::rename(&temp, &target));
@@ -831,7 +834,15 @@ impl FileBackend {
     ) -> Result<RetainedMigration> {
         let staging_dir = retained_dir.join(RETAINED_STAGING_DIR);
         let mut migration = Self::stage_retained_files(retained_dir, &staging_dir);
-        Self::write_storage_version_blocking(base_dir)?;
+        if migration == RetainedMigration::Incomplete && !staging_dir.is_dir() {
+            warn!(
+                "Retained staging directory {} is missing; the storage version stays unchanged \
+                 and the next start migrates the retained files",
+                staging_dir.display()
+            );
+            return Ok(migration);
+        }
+        Self::write_storage_version_blocking(base_dir, STORAGE_VERSION)?;
         let staged = match Self::json_files(&staging_dir) {
             Ok(staged) => staged,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(migration),
@@ -1065,7 +1076,9 @@ impl FileBackend {
                 let Some(topic) = Self::retained_topic(&file_path) else {
                     continue;
                 };
-                if Self::retained_file_stem(&topic) != stem || !wanted(&topic) {
+                let unmigrated = self.retained_migration == RetainedMigration::Incomplete
+                    && Self::retained_file_stem(&topic) != stem;
+                if unmigrated || !wanted(&topic) {
                     continue;
                 }
                 Some(topic)
@@ -1094,7 +1107,11 @@ impl FileBackend {
             }
         }
 
-        for file_path in self.unmigrated_files().await? {
+        let unmigrated = match self.retained_migration {
+            RetainedMigration::Complete => Vec::new(),
+            RetainedMigration::Incomplete => self.unmigrated_files().await,
+        };
+        for file_path in unmigrated {
             match self.read_unmigrated(&file_path).await {
                 Ok(Some((topic, message))) if !message.is_expired() && wanted(&topic) => {
                     match messages.iter_mut().find(|(served, _)| *served == topic) {
@@ -1130,11 +1147,26 @@ impl FileBackend {
             }))
     }
 
-    async fn unmigrated_files(&self) -> Result<Vec<PathBuf>> {
+    async fn unmigrated_files(&self) -> Vec<PathBuf> {
+        let staging_dir = self.retained_dir.join(RETAINED_STAGING_DIR);
         let mut unmigrated = self
-            .list_files(&self.retained_dir.join(RETAINED_STAGING_DIR), "json")
-            .await?;
-        for path in self.list_files(&self.retained_dir, "json").await? {
+            .list_files(&staging_dir, "json")
+            .await
+            .unwrap_or_else(|e| {
+                warn!(
+                    "Skipping retained files waiting in {}: {e}",
+                    staging_dir.display()
+                );
+                Vec::new()
+            });
+        let root = self
+            .list_files(&self.retained_dir, "json")
+            .await
+            .unwrap_or_else(|e| {
+                warn!("Skipping retained files with old names: {e}");
+                Vec::new()
+            });
+        for path in root {
             let stem = path.file_stem().and_then(|stem| stem.to_str());
             if stem.is_some_and(|stem| {
                 !stem.starts_with('~')
@@ -1144,18 +1176,21 @@ impl FileBackend {
                 unmigrated.push(path);
             }
         }
-        Ok(unmigrated)
+        unmigrated
     }
 
     async fn remove_unmigrated(&self, topic: &str) -> Result<()> {
         if self.retained_migration == RetainedMigration::Complete {
             return Ok(());
         }
-        for path in self.unmigrated_files().await? {
-            if let Some((held, _)) = self.read_unmigrated(&path).await? {
-                if held == topic {
-                    Self::delete_retained_file(&path).await?;
-                }
+        for path in self.unmigrated_files().await {
+            match self.read_unmigrated(&path).await {
+                Ok(Some((held, _))) if held == topic => Self::delete_retained_file(&path).await?,
+                Ok(_) => {}
+                Err(e) => warn!(
+                    file = %path.display(),
+                    "Skipping unreadable retained file with an old name: {e}"
+                ),
             }
         }
         Ok(())
@@ -1272,11 +1307,11 @@ impl StorageBackend for FileBackend {
     async fn store_retained_message(&self, topic: &str, message: RetainedMessage) -> Result<()> {
         let shared = self.retained_expiry.read().await;
         debug!("Storing retained message for topic: {topic}");
-        let written = self
-            .write_file_atomic(self.retained_path(topic), &message)
-            .await;
+        self.write_file_atomic(self.retained_path(topic), &message)
+            .await?;
+        let superseded = self.remove_unmigrated(topic).await;
         drop(shared);
-        written
+        superseded
     }
 
     async fn get_retained_message(&self, topic: &str) -> Result<Option<RetainedMessage>> {
