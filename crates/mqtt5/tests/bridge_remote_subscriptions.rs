@@ -5,7 +5,7 @@ use mqtt5::broker::config::StorageBackend;
 use mqtt5::broker::{BrokerConfig, BrokerShutdownHandle, MqttBroker, StorageConfig};
 use mqtt5::client::MqttClient;
 use mqtt5::time::Duration;
-use mqtt5::QoS;
+use mqtt5::{MqttError, QoS};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,7 +36,18 @@ fn free_port() -> SocketAddr {
 }
 
 async fn start_broker(config: BrokerConfig) -> RunningBroker {
-    let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let began = std::time::Instant::now();
+    let mut broker = loop {
+        match MqttBroker::with_config(config.clone()).await {
+            Err(MqttError::Configuration(message))
+                if message.contains("already in use")
+                    && began.elapsed() < Duration::from_secs(2) =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            started => break started.unwrap(),
+        }
+    };
     let addr = broker.local_addr().unwrap();
     let mut ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
