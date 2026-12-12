@@ -6,10 +6,13 @@ use mqtt5::broker::{BrokerShutdownHandle, MqttBroker};
 use mqtt5::time::Duration;
 use mqtt5::transport::StreamStrategy;
 use mqtt5::{ConnectOptions, MqttClient, QoS};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use ulid::Ulid;
 
 async fn start_broker() -> (BrokerShutdownHandle, SocketAddr, Arc<MessageRouter>) {
@@ -650,4 +653,167 @@ async fn a_subscribe_refused_on_a_topic_flow_leaves_the_filter_on_the_control_st
     client.disconnect().await.ok();
     shutdown.shutdown();
     assert_eq!((refused, on_control), (true, true));
+}
+
+async fn flow_header_client(id: &str, strategy: StreamStrategy) -> MqttClient {
+    let client = MqttClient::new(id);
+    client.set_insecure_tls(true).await;
+    client.set_quic_flow_headers(true).await;
+    client.set_quic_stream_strategy(strategy).await;
+    client
+}
+
+async fn ready_after_one_poll<F: Future + Unpin>(future: &mut F) -> bool {
+    std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx).is_ready())).await
+}
+
+async fn resubscribe_after_its_topic_got_a_flow(
+    client: &MqttClient,
+    url: &str,
+    id: &str,
+    router: &MessageRouter,
+) -> usize {
+    client.disconnect().await.expect("disconnect");
+    client
+        .set_quic_stream_strategy(StreamStrategy::DataPerTopic)
+        .await;
+    let resumed = Box::pin(client.connect_with_options(url, options(id, false)))
+        .await
+        .expect("resume");
+    assert!(resumed.session_present);
+    client
+        .publish_qos("b/x", b"p".to_vec(), QoS::AtLeastOnce)
+        .await
+        .expect("publish");
+    client.subscribe("b/x", |_| {}).await.expect("resubscribe");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = router.subscription_count_for_client(id).await;
+    tracing::info!(held, "after resubscribe");
+    held
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_subscribe_leaves_a_later_granted_subscribe_of_the_same_filter_recorded() {
+    let (shutdown, addr, _tcp, router) = launch_limited_broker(1000, 1).await;
+    let url = format!("quic://{addr}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_header_client(&id, StreamStrategy::ControlOnly).await;
+    Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("connect");
+    client.subscribe("a/x", |_| {}).await.expect("subscribe a");
+
+    let mut refused = Box::pin(client.subscribe("b/x", |_| {}));
+    assert!(!ready_after_one_poll(&mut refused).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.unsubscribe("a/x").await.expect("unsubscribe a");
+    client
+        .subscribe("b/x", |_| {})
+        .await
+        .expect("granted subscribe b");
+    assert!(refused.await.is_err());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(router.subscription_count_for_client(&id).await, 1);
+
+    let held = resubscribe_after_its_topic_got_a_flow(&client, &url, &id, &router).await;
+    client.disconnect().await.ok();
+    shutdown.shutdown();
+    assert_eq!(held, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_subscribe_leaves_a_later_granted_subscribe_of_the_same_filter_recorded() {
+    let (shutdown, addr, _tcp, router) = launch_limited_broker(1000, 0).await;
+    let url = format!("quic://{addr}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_header_client(&id, StreamStrategy::ControlOnly).await;
+    Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("connect");
+
+    let mut cancelled = Box::pin(client.subscribe("b/x", |_| {}));
+    assert!(!ready_after_one_poll(&mut cancelled).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client
+        .subscribe("b/x", |_| {})
+        .await
+        .expect("granted subscribe b");
+    drop(cancelled);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(router.subscription_count_for_client(&id).await, 1);
+
+    let held = resubscribe_after_its_topic_got_a_flow(&client, &url, &id, &router).await;
+    client.disconnect().await.ok();
+    shutdown.shutdown();
+    assert_eq!(held, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_granted_subscribe_without_a_concurrent_one_is_held_once_after_a_resubscribe() {
+    let (shutdown, addr, _tcp, router) = launch_limited_broker(1000, 1).await;
+    let url = format!("quic://{addr}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_header_client(&id, StreamStrategy::ControlOnly).await;
+    Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("connect");
+    client.subscribe("a/x", |_| {}).await.expect("subscribe a");
+    client.unsubscribe("a/x").await.expect("unsubscribe a");
+    client.subscribe("b/x", |_| {}).await.expect("subscribe b");
+
+    let held = resubscribe_after_its_topic_got_a_flow(&client, &url, &id, &router).await;
+    client.disconnect().await.ok();
+    shutdown.shutdown();
+    assert_eq!(held, 1);
+}
+
+async fn subscribe_refused_across_a_clean_start(settle_before_reconnect: bool) -> usize {
+    let (shutdown, addr, _tcp, router) = launch_limited_broker(1000, 1).await;
+    let url = format!("quic://{addr}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_header_client(&id, StreamStrategy::DataPerTopic).await;
+    Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("connect");
+    client.subscribe("a/x", |_| {}).await.expect("subscribe a");
+
+    let mut refused = Box::pin(client.subscribe("b/x", |_| {}));
+    assert!(!ready_after_one_poll(&mut refused).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    if settle_before_reconnect {
+        assert!((&mut refused).await.is_err());
+    }
+    client.disconnect().await.expect("disconnect");
+    let fresh = Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("clean connect");
+    assert!(!fresh.session_present);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.unsubscribe("a/x").await.ok();
+    client
+        .subscribe("b/x", |_| {})
+        .await
+        .expect("subscribe b in the new session");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    if !settle_before_reconnect {
+        assert!(refused.await.is_err());
+    }
+
+    client.unsubscribe("b/x").await.ok();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let left = router.subscription_count_for_client(&id).await;
+    tracing::info!(settle_before_reconnect, left, "after unsubscribe");
+    client.disconnect().await.ok();
+    shutdown.shutdown();
+    left
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscribe_refused_after_a_clean_start_leaves_the_new_sessions_record() {
+    assert_eq!(subscribe_refused_across_a_clean_start(false).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscribe_refused_before_a_clean_start_leaves_the_new_sessions_record() {
+    assert_eq!(subscribe_refused_across_a_clean_start(true).await, 0);
 }

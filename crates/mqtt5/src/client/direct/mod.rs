@@ -96,9 +96,77 @@ pub(crate) enum SubscriptionPersistence {
 pub(crate) type StoredSubscription = (String, SubscriptionOptions, Option<u32>, CallbackId);
 pub(crate) type StoredSubscriptions = Arc<Mutex<Vec<StoredSubscription>>>;
 #[cfg(feature = "transport-quic")]
-type SubscriptionFlows = Arc<Mutex<HashMap<String, Option<FlowId>>>>;
+type SubscriptionFlows = Arc<Mutex<SubscriptionFlowRecords>>;
+
 #[cfg(feature = "transport-quic")]
-type PreviousSubscriptionFlows = Vec<(String, Option<Option<FlowId>>)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SubscriptionFlowRecord {
+    flow_id: Option<FlowId>,
+    write: u64,
+}
+
+#[cfg(feature = "transport-quic")]
+#[derive(Debug)]
+struct RecordedSubscriptionFlows {
+    write: u64,
+    previous: Vec<(String, Option<SubscriptionFlowRecord>)>,
+}
+
+#[cfg(feature = "transport-quic")]
+#[derive(Debug, Default)]
+struct SubscriptionFlowRecords {
+    writes: u64,
+    records: HashMap<String, SubscriptionFlowRecord>,
+}
+
+#[cfg(feature = "transport-quic")]
+impl SubscriptionFlowRecords {
+    fn get(&self, filter: &str) -> Option<SubscriptionFlowRecord> {
+        self.records.get(filter).copied()
+    }
+
+    fn record(
+        &mut self,
+        filters: &[TopicFilter],
+        flow_id: Option<FlowId>,
+    ) -> RecordedSubscriptionFlows {
+        self.writes += 1;
+        let record = SubscriptionFlowRecord {
+            flow_id,
+            write: self.writes,
+        };
+        RecordedSubscriptionFlows {
+            write: self.writes,
+            previous: filters
+                .iter()
+                .map(|filter| {
+                    let previous = self.records.insert(filter.filter.clone(), record);
+                    (filter.filter.clone(), previous)
+                })
+                .collect(),
+        }
+    }
+
+    fn restore(
+        &mut self,
+        recorded: RecordedSubscriptionFlows,
+        filter_refused: impl Fn(&str) -> bool,
+    ) {
+        for (filter, previous) in recorded.previous {
+            let still_recorded = self
+                .records
+                .get(&filter)
+                .is_some_and(|record| record.write == recorded.write);
+            if !still_recorded || !filter_refused(&filter) {
+                continue;
+            }
+            match previous {
+                Some(previous) => self.records.insert(filter, previous),
+                None => self.records.remove(&filter),
+            };
+        }
+    }
+}
 pub(crate) type ConnectionEpoch = Arc<AtomicU64>;
 const ACKNOWLEDGEMENT_WAIT: Duration = Duration::from_secs(10);
 
@@ -207,7 +275,7 @@ struct SubscribeUndo {
     callback_id: CallbackId,
     stored: Option<(StoredSubscriptions, Vec<String>)>,
     #[cfg(feature = "transport-quic")]
-    flows: Option<(SubscriptionFlows, PreviousSubscriptionFlows)>,
+    flows: Option<(SubscriptionFlows, RecordedSubscriptionFlows)>,
     armed: bool,
 }
 
@@ -238,11 +306,8 @@ impl SubscribeUndo {
 
     #[cfg(feature = "transport-quic")]
     fn restore_refused_flows(&mut self, refused: impl Fn(&str) -> bool) {
-        if let Some((flows, previous)) = self.flows.take() {
-            restore_subscription_flows(
-                &flows,
-                previous.into_iter().filter(|(filter, _)| refused(filter)),
-            );
+        if let Some((flows, recorded)) = self.flows.take() {
+            flows.lock().restore(recorded, refused);
         }
     }
 
@@ -270,23 +335,9 @@ impl Drop for SubscribeUndo {
             });
         }
         #[cfg(feature = "transport-quic")]
-        if let Some((flows, previous)) = self.flows.take() {
-            restore_subscription_flows(&flows, previous);
+        if let Some((flows, recorded)) = self.flows.take() {
+            flows.lock().restore(recorded, |_| true);
         }
-    }
-}
-
-#[cfg(feature = "transport-quic")]
-fn restore_subscription_flows(
-    flows: &SubscriptionFlows,
-    previous: impl IntoIterator<Item = (String, Option<Option<FlowId>>)>,
-) {
-    let mut flows = flows.lock();
-    for (filter, record) in previous {
-        match record {
-            Some(record) => flows.insert(filter, record),
-            None => flows.remove(&filter),
-        };
     }
 }
 
@@ -742,7 +793,7 @@ impl DirectClientInner {
             #[cfg(feature = "transport-quic")]
             quic_resumable_routes: None,
             #[cfg(feature = "transport-quic")]
-            quic_subscription_flows: Arc::new(Mutex::new(HashMap::new())),
+            quic_subscription_flows: Arc::new(Mutex::new(SubscriptionFlowRecords::default())),
             session,
             session_state_owner: SessionStateOwner {
                 client_id: session_state_client_id,
@@ -2210,7 +2261,7 @@ impl DirectClientInner {
 
     #[cfg(feature = "transport-quic")]
     fn flow_bound_manager(&self, topic: &str) -> Option<&Arc<QuicStreamManager>> {
-        let subscribed_on = self.quic_subscription_flows.lock().get(topic).copied()??;
+        let subscribed_on = self.quic_subscription_flows.lock().get(topic)?.flow_id?;
         self.quic_stream_manager
             .as_ref()
             .filter(|manager| manager.get_flow_id_for_topic(topic) == Some(subscribed_on))
@@ -2218,27 +2269,11 @@ impl DirectClientInner {
 
     #[cfg(feature = "transport-quic")]
     fn forget_quic_subscription_flows(&mut self) {
-        self.quic_subscription_flows.lock().clear();
+        self.quic_subscription_flows.lock().records.clear();
         self.quic_resumable_routes = None;
         if let Some(manager) = &self.quic_stream_manager {
             manager.forget_carried_routes();
         }
-    }
-
-    #[cfg(feature = "transport-quic")]
-    fn record_subscription_flow(
-        &self,
-        filters: &[TopicFilter],
-        flow_id: Option<FlowId>,
-    ) -> PreviousSubscriptionFlows {
-        let mut flows = self.quic_subscription_flows.lock();
-        filters
-            .iter()
-            .map(|filter| {
-                let previous = flows.insert(filter.filter.clone(), flow_id);
-                (filter.filter.clone(), previous)
-            })
-            .collect()
     }
 
     #[cfg(feature = "transport-quic")]
@@ -2249,13 +2284,9 @@ impl DirectClientInner {
         let [filter] = packet.filters.as_slice() else {
             return None;
         };
-        let recorded = self
-            .quic_subscription_flows
-            .lock()
-            .get(&filter.filter)
-            .copied();
+        let recorded = self.quic_subscription_flows.lock().get(&filter.filter);
         match recorded {
-            Some(None) => None,
+            Some(SubscriptionFlowRecord { flow_id: None, .. }) => None,
             _ => self.flow_bound_manager(&filter.filter).or_else(|| {
                 self.topic_stream_manager()
                     .filter(|manager| manager.claim_topic_route(&filter.filter))
@@ -2392,10 +2423,11 @@ impl DirectClientInner {
             let mut undo = SubscribeUndo::register(callback, &topic_filter);
             #[cfg(feature = "transport-quic")]
             {
-                undo.flows = Some((
-                    Arc::clone(&self.quic_subscription_flows),
-                    self.record_subscription_flow(&packet.filters, subscribed_on),
-                ));
+                let recorded = self
+                    .quic_subscription_flows
+                    .lock()
+                    .record(&packet.filters, subscribed_on);
+                undo.flows = Some((Arc::clone(&self.quic_subscription_flows), recorded));
             }
             maybe_store_subscriptions(
                 stored_subscriptions,
@@ -2491,7 +2523,7 @@ impl DirectClientInner {
             {
                 let mut flows = self.quic_subscription_flows.lock();
                 for topic in &packet.filters {
-                    flows.remove(topic);
+                    flows.records.remove(topic);
                 }
             }
             for topic in &packet.filters {
@@ -2756,8 +2788,11 @@ impl DirectClientInner {
         let subscribed = manager.slots_on_flows(
             self.quic_subscription_flows
                 .lock()
+                .records
                 .iter()
-                .filter_map(|(topic, flow_id)| flow_id.map(|flow_id| (topic.as_str(), flow_id))),
+                .filter_map(|(topic, record)| {
+                    record.flow_id.map(|flow_id| (topic.as_str(), flow_id))
+                }),
         );
         let flows = self.get_recoverable_flows().await;
         let mut recovered = if session_resumed {
@@ -2884,47 +2919,99 @@ pub mod tests {
     }
 
     #[cfg(feature = "transport-quic")]
-    fn undo_with_flows(previous: PreviousSubscriptionFlows) -> (SubscribeUndo, SubscriptionFlows) {
-        let flows: SubscriptionFlows = Arc::new(Mutex::new(HashMap::from([
-            ("a".to_string(), Some(FlowId::client(9))),
-            ("b".to_string(), Some(FlowId::client(9))),
-        ])));
-        let mut undo = SubscribeUndo::register(SubscriptionCallback::Restored(0), "a");
-        undo.flows = Some((Arc::clone(&flows), previous));
-        (undo, flows)
+    fn filters(names: &[&str]) -> Vec<TopicFilter> {
+        names
+            .iter()
+            .map(|name| TopicFilter::new(*name, QoS::AtLeastOnce))
+            .collect()
+    }
+
+    #[cfg(feature = "transport-quic")]
+    fn subscribe_undo(
+        flows: &SubscriptionFlows,
+        names: &[&str],
+        flow_id: Option<FlowId>,
+    ) -> SubscribeUndo {
+        let recorded = flows.lock().record(&filters(names), flow_id);
+        let mut undo = SubscribeUndo::register(SubscriptionCallback::Restored(0), names[0]);
+        undo.flows = Some((Arc::clone(flows), recorded));
+        undo
+    }
+
+    #[cfg(feature = "transport-quic")]
+    fn flows_with_a_and_b_on(flow_id: Option<FlowId>) -> SubscriptionFlows {
+        let flows: SubscriptionFlows = Arc::new(Mutex::new(SubscriptionFlowRecords::default()));
+        flows.lock().record(&filters(&["a", "b"]), flow_id);
+        flows
     }
 
     #[cfg(feature = "transport-quic")]
     #[test]
     fn a_refused_filter_gets_its_previous_subscription_flow_back() {
-        let (mut undo, flows) =
-            undo_with_flows(vec![("a".to_string(), Some(None)), ("b".to_string(), None)]);
+        let flows = flows_with_a_and_b_on(None);
+        let mut undo = subscribe_undo(&flows, &["a", "b"], Some(FlowId::client(9)));
         undo.restore_refused_flows(|filter| filter == "a");
         undo.keep();
         let flows = flows.lock();
-        assert_eq!(flows.get("a"), Some(&None));
-        assert_eq!(flows.get("b"), Some(&Some(FlowId::client(9))));
+        assert_eq!(flows.get("a").map(|record| record.flow_id), Some(None));
+        assert_eq!(
+            flows.get("b").map(|record| record.flow_id),
+            Some(Some(FlowId::client(9)))
+        );
     }
 
     #[cfg(feature = "transport-quic")]
     #[test]
     fn an_undone_subscribe_restores_every_subscription_flow() {
-        let (undo, flows) = undo_with_flows(vec![
-            ("a".to_string(), Some(Some(FlowId::client(3)))),
-            ("b".to_string(), None),
-        ]);
+        let flows = flows_with_a_and_b_on(Some(FlowId::client(3)));
+        let undo = subscribe_undo(&flows, &["a", "c"], Some(FlowId::client(9)));
         drop(undo);
         let flows = flows.lock();
-        assert_eq!(flows.get("a"), Some(&Some(FlowId::client(3))));
-        assert_eq!(flows.get("b"), None);
+        assert_eq!(
+            flows.get("a").map(|record| record.flow_id),
+            Some(Some(FlowId::client(3)))
+        );
+        assert_eq!(flows.get("c").map(|record| record.flow_id), None);
     }
 
     #[cfg(feature = "transport-quic")]
     #[test]
     fn a_kept_subscribe_keeps_its_subscription_flows() {
-        let (undo, flows) = undo_with_flows(vec![("a".to_string(), None)]);
-        undo.keep();
-        assert_eq!(flows.lock().get("a"), Some(&Some(FlowId::client(9))));
+        let flows = flows_with_a_and_b_on(None);
+        subscribe_undo(&flows, &["a"], Some(FlowId::client(9))).keep();
+        assert_eq!(
+            flows.lock().get("a").map(|record| record.flow_id),
+            Some(Some(FlowId::client(9)))
+        );
+    }
+
+    #[cfg(feature = "transport-quic")]
+    #[test]
+    fn an_undone_subscribe_leaves_a_later_subscribe_of_the_same_filter_and_flow() {
+        let flows = flows_with_a_and_b_on(Some(FlowId::client(3)));
+        let earlier = subscribe_undo(&flows, &["a"], None);
+        subscribe_undo(&flows, &["a"], None).keep();
+        drop(earlier);
+        assert_eq!(
+            flows.lock().get("a").map(|record| record.flow_id),
+            Some(None)
+        );
+    }
+
+    #[cfg(feature = "transport-quic")]
+    #[test]
+    fn an_undone_subscribe_from_a_forgotten_session_leaves_the_new_records() {
+        let flows = flows_with_a_and_b_on(None);
+        let earlier = subscribe_undo(&flows, &["a"], Some(FlowId::client(1)));
+        flows.lock().records.clear();
+        subscribe_undo(&flows, &["a"], Some(FlowId::client(1))).keep();
+        drop(earlier);
+        let flows = flows.lock();
+        assert_eq!(
+            flows.get("a").map(|record| record.flow_id),
+            Some(Some(FlowId::client(1)))
+        );
+        assert_eq!(flows.get("b").map(|record| record.flow_id), None);
     }
 
     #[tokio::test]
