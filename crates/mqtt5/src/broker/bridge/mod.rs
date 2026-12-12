@@ -8,6 +8,7 @@ pub mod config;
 pub mod connection;
 pub mod loop_prevention;
 pub mod manager;
+mod subscription_state;
 
 pub use config::{BridgeConfig, BridgeDirection, BridgeProtocol, TopicMapping};
 pub use connection::{BridgeConnection, ConnectedBroker};
