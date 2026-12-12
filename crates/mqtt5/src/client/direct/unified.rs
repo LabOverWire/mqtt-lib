@@ -285,6 +285,16 @@ impl UnifiedWriter {
     }
 
     #[cfg(feature = "transport-quic")]
+    pub async fn write_prefix(&self) -> Result<()> {
+        let mut guard = self.transport.lock().await;
+        let transport = &mut *guard;
+        match &mut transport.stream {
+            WriterStream::Quic(writer) => write_quic(writer, &mut transport.prefix).await,
+            _ => Err(MqttError::NotConnected),
+        }
+    }
+
+    #[cfg(feature = "transport-quic")]
     pub fn hold_slot(&self, permit: tokio::sync::OwnedSemaphorePermit) {
         *self.slot.lock() = Some(permit);
     }

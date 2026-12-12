@@ -43,9 +43,16 @@ impl TopicRoute {
 
 const MAX_DATA_STREAMS: usize = 100;
 
+pub(crate) struct ResumableRoutes {
+    flow_ids: FlowIdGenerator,
+    owners: HashMap<String, usize>,
+    flows: [Option<FlowId>; MAX_DATA_STREAMS],
+}
+
 struct TopicRoutes {
     owners: HashMap<String, usize>,
     routes: [Option<TopicRoute>; MAX_DATA_STREAMS],
+    resumable: [Option<FlowId>; MAX_DATA_STREAMS],
 }
 
 impl TopicRoutes {
@@ -53,34 +60,54 @@ impl TopicRoutes {
         Self {
             owners: HashMap::with_capacity(MAX_DATA_STREAMS),
             routes: std::array::from_fn(|_| None),
+            resumable: [None; MAX_DATA_STREAMS],
         }
+    }
+
+    fn flow_id(&self, slot: usize) -> Option<FlowId> {
+        self.routes[slot]
+            .as_ref()
+            .and_then(TopicRoute::flow_id)
+            .or(self.resumable[slot])
+    }
+
+    fn free_slot(&self) -> Option<usize> {
+        let mut owned = [false; MAX_DATA_STREAMS];
+        for &slot in self.owners.values() {
+            owned[slot] = true;
+        }
+        owned.iter().position(|taken| !taken)
     }
 
     fn assigned_slot(&self, topic: &str) -> Option<usize> {
         self.owners
             .get(topic)
             .copied()
-            .or_else(|| (self.owners.len() >= MAX_DATA_STREAMS).then(|| shared_slot(topic)))
+            .or_else(|| self.free_slot().is_none().then(|| shared_slot(topic)))
     }
 
     fn claim(&mut self, topic: &str) -> bool {
         if self.owners.contains_key(topic) {
             return true;
         }
-        let slot = self.owners.len();
-        let room = slot < MAX_DATA_STREAMS;
-        if room {
+        let free = self.free_slot();
+        if let Some(slot) = free {
             self.owners.insert(topic.to_string(), slot);
         }
-        room
+        free.is_some()
     }
 
     fn slot(&mut self, topic: &str) -> usize {
-        self.assigned_slot(topic).unwrap_or_else(|| {
-            let slot = self.owners.len();
-            self.owners.insert(topic.to_string(), slot);
-            slot
-        })
+        if let Some(slot) = self.assigned_slot(topic) {
+            return slot;
+        }
+        let slot = self.free_slot().unwrap_or_else(|| shared_slot(topic));
+        self.owners.insert(topic.to_string(), slot);
+        slot
+    }
+
+    fn carried(&self, slot: usize) -> bool {
+        self.flow_id(slot).is_some() || matches!(self.routes[slot], Some(TopicRoute::Control))
     }
 }
 
@@ -149,6 +176,113 @@ impl QuicStreamManager {
     pub fn with_flow_flags(mut self, flags: FlowFlags) -> Self {
         self.flow_flags = flags;
         self
+    }
+
+    #[must_use]
+    pub(crate) fn with_resumable_routes(mut self, resumable: Option<ResumableRoutes>) -> Self {
+        let Some(resumable) = resumable else {
+            return self;
+        };
+        *self.flow_id_generator.get_mut() = resumable.flow_ids;
+        if self.enable_flow_headers {
+            let routes = self.topic_routes.get_mut();
+            for &slot in resumable.owners.values() {
+                if resumable.flows[slot].is_none() {
+                    routes.routes[slot] = Some(TopicRoute::Control);
+                }
+            }
+            routes.owners = resumable.owners;
+            routes.resumable = resumable.flows;
+        }
+        self
+    }
+
+    pub(crate) fn resumable_routes(&self) -> ResumableRoutes {
+        let routes = self.topic_routes.lock();
+        let (owners, flows) = if self.enable_flow_headers {
+            (
+                routes
+                    .owners
+                    .iter()
+                    .filter(|(_, &slot)| routes.carried(slot))
+                    .map(|(topic, &slot)| (topic.clone(), slot))
+                    .collect(),
+                std::array::from_fn(|slot| routes.flow_id(slot)),
+            )
+        } else {
+            (HashMap::new(), [None; MAX_DATA_STREAMS])
+        };
+        ResumableRoutes {
+            flow_ids: *self.flow_id_generator.lock(),
+            owners,
+            flows,
+        }
+    }
+
+    pub(crate) fn slots_on_flows<'a>(
+        &self,
+        subscriptions: impl IntoIterator<Item = (&'a str, FlowId)>,
+    ) -> [bool; MAX_DATA_STREAMS] {
+        let routes = self.topic_routes.lock();
+        let mut slots = [false; MAX_DATA_STREAMS];
+        for (topic, flow_id) in subscriptions {
+            if let Some(&slot) = routes.owners.get(topic) {
+                slots[slot] |= routes.flow_id(slot) == Some(flow_id);
+            }
+        }
+        slots
+    }
+
+    pub(crate) fn forget_carried_routes(&self) {
+        let mut routes = self.topic_routes.lock();
+        routes.resumable = [None; MAX_DATA_STREAMS];
+        for route in &mut routes.routes {
+            if matches!(route, Some(TopicRoute::Control)) {
+                *route = None;
+            }
+        }
+    }
+
+    pub(crate) async fn recover_topic_routes(&self, subscribed: [bool; MAX_DATA_STREAMS]) -> usize {
+        let mut recovered = 0;
+        for slot in (0..MAX_DATA_STREAMS).filter(|&slot| subscribed[slot]) {
+            let Some((writer, flow_id)) = self.reopen_resumable(slot) else {
+                continue;
+            };
+            match writer.write_prefix().await {
+                Ok(()) => {
+                    debug!(slot, flow_id = ?flow_id, "Recovered topic route flow");
+                    recovered += 1;
+                }
+                Err(e) => {
+                    warn!(slot, flow_id = ?flow_id, error = %e, "Topic route flow not recovered");
+                }
+            }
+        }
+        recovered
+    }
+
+    fn reopen_resumable(&self, slot: usize) -> Option<(SharedWriter, FlowId)> {
+        let mut routes = self.topic_routes.lock();
+        if self.closed.load(Ordering::Acquire) || routes.routes[slot].is_some() {
+            return None;
+        }
+        let flow_id = routes.resumable[slot]?;
+        let stream = match self.try_open_uni() {
+            Ok(OpenAttempt::Opened(stream)) => stream,
+            Ok(OpenAttempt::Blocked) => return None,
+            Err(e) => {
+                warn!(slot, flow_id = ?flow_id, error = %e, "Topic route flow not reopened");
+                return None;
+            }
+        };
+        let writer = Arc::new(UnifiedWriter::quic_opened(
+            stream,
+            self.recovery_header(flow_id),
+        ));
+        routes.resumable[slot] = None;
+        routes.routes[slot] = Some(TopicRoute::Stream(Arc::clone(&writer), flow_id));
+        Some((writer, flow_id))
     }
 
     /// # Errors
@@ -222,12 +356,35 @@ impl QuicStreamManager {
     }
 
     fn flow_header(&self, flow_id: FlowId) -> Option<BytesMut> {
+        self.header_with_flags(flow_id, self.flow_flags)
+    }
+
+    fn recovery_header(&self, flow_id: FlowId) -> Option<BytesMut> {
+        self.header_with_flags(
+            flow_id,
+            FlowFlags {
+                clean: 0,
+                ..self.flow_flags
+            },
+        )
+    }
+
+    fn header_with_flags(&self, flow_id: FlowId, flags: FlowFlags) -> Option<BytesMut> {
         self.enable_flow_headers.then(|| {
             let mut buf = BytesMut::with_capacity(32);
-            DataFlowHeader::client(flow_id, self.flow_expire_interval, self.flow_flags)
-                .encode(&mut buf);
+            DataFlowHeader::client(flow_id, self.flow_expire_interval, flags).encode(&mut buf);
             buf
         })
+    }
+
+    fn route_flow(&self, resumed: Option<FlowId>) -> (FlowId, Option<BytesMut>) {
+        resumed.map_or_else(
+            || {
+                let flow_id = self.next_flow_id();
+                (flow_id, self.flow_header(flow_id))
+            },
+            |flow_id| (flow_id, self.recovery_header(flow_id)),
+        )
     }
 
     fn unopened_stream(&self) -> (SharedWriter, FlowId) {
@@ -305,22 +462,34 @@ impl QuicStreamManager {
         if let Some(route) = routes.routes[slot].as_ref().filter(|route| route.is_open()) {
             return Ok(route.clone());
         }
-        let route = self.open_route(slot, control_available)?;
+        let route = self.open_route(slot, control_available, routes.resumable[slot])?;
+        if let TopicRoute::Stream(..) = route {
+            routes.resumable[slot] = None;
+        }
         routes.routes[slot] = Some(route.clone());
         Ok(route)
     }
 
-    fn open_route(&self, slot: usize, control_available: bool) -> Result<TopicRoute> {
+    fn open_route(
+        &self,
+        slot: usize,
+        control_available: bool,
+        resumed: Option<FlowId>,
+    ) -> Result<TopicRoute> {
         if !control_available {
-            let (stream, flow_id) = self.unopened_stream();
+            let (flow_id, header) = self.route_flow(resumed);
+            let stream = Arc::new(UnifiedWriter::quic_unopened(
+                Arc::clone(&self.connection),
+                header,
+            ));
             debug!(slot, flow_id = ?flow_id, "Opening new stream for topic route");
             return Ok(TopicRoute::Stream(stream, flow_id));
         }
         match self.try_open_uni()? {
             OpenAttempt::Opened(stream) => {
-                let flow_id = self.next_flow_id();
+                let (flow_id, header) = self.route_flow(resumed);
                 debug!(slot, flow_id = ?flow_id, "Opened new stream for topic route");
-                let writer = UnifiedWriter::quic_opened(stream, self.flow_header(flow_id));
+                let writer = UnifiedWriter::quic_opened(stream, header);
                 Ok(TopicRoute::Stream(Arc::new(writer), flow_id))
             }
             OpenAttempt::Blocked => {
@@ -359,7 +528,7 @@ impl QuicStreamManager {
     pub fn get_flow_id_for_topic(&self, topic: &str) -> Option<FlowId> {
         let routes = self.topic_routes.lock();
         let slot = *routes.owners.get(topic)?;
-        routes.routes[slot].as_ref().and_then(TopicRoute::flow_id)
+        routes.flow_id(slot)
     }
 
     pub fn claim_topic_route(&self, topic: &str) -> bool {
@@ -484,11 +653,18 @@ impl QuicStreamManager {
         }
 
         self.flow_streams.lock().remove(&flow_id);
-        for route in &mut self.topic_routes.lock().routes {
+        let mut routes = self.topic_routes.lock();
+        for route in &mut routes.routes {
             if route.as_ref().and_then(TopicRoute::flow_id) == Some(flow_id) {
                 *route = None;
             }
         }
+        for resumable in &mut routes.resumable {
+            if *resumable == Some(flow_id) {
+                *resumable = None;
+            }
+        }
+        drop(routes);
 
         debug!(flow_id = ?flow_id, "discarded flow at peer and cleaned up local state");
 
@@ -529,6 +705,13 @@ pub(crate) enum PreparedStream {
 }
 
 impl PreparedStream {
+    pub(crate) fn flow_id(&self) -> Option<FlowId> {
+        match self {
+            Self::Topic(_, flow_id) | Self::Dedicated(_, flow_id) => Some(*flow_id),
+            Self::Control(_) => None,
+        }
+    }
+
     pub(crate) fn commit_then(
         self,
         packet: &Packet,
