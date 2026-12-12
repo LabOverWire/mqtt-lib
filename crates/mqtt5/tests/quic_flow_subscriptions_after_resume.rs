@@ -13,11 +13,17 @@ use std::sync::Arc;
 use ulid::Ulid;
 
 async fn start_broker() -> (BrokerShutdownHandle, SocketAddr, Arc<MessageRouter>) {
+    start_broker_with_streams(1000).await
+}
+
+async fn start_broker_with_streams(
+    max_streams: u32,
+) -> (BrokerShutdownHandle, SocketAddr, Arc<MessageRouter>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cert_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_certs");
     let quic = QuicConfig::new(cert_dir.join("server.pem"), cert_dir.join("server.key"))
         .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().expect("bind"))
-        .with_max_concurrent_streams(1000);
+        .with_max_concurrent_streams(max_streams);
     let config = BrokerConfig::default()
         .with_storage(StorageConfig::new().with_backend(StorageBackend::Memory))
         .with_bind_address(([127, 0, 0, 1], 0))
@@ -218,4 +224,172 @@ async fn resumed_flow_subscription_delivers_immediately() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resumed_flow_subscription_delivers_after_flow_expire_interval() {
     assert_eq!(delivered_after_resume(Duration::from_secs(4)).await, 5);
+}
+
+async fn subscription_without_flow_after_an_unresumed_connection(first_topic: &str) -> bool {
+    let (shutdown, addr, router) = start_broker().await;
+    let url = format!("quic://{addr}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_client(&id).await;
+    client.set_quic_flow_headers(true).await;
+    Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("first connect");
+    client
+        .publish_qos(first_topic, b"p".to_vec(), QoS::AtLeastOnce)
+        .await
+        .expect("first publish");
+    client.disconnect().await.expect("disconnect");
+
+    let fresh = Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("second connect");
+    assert!(!fresh.session_present);
+    client.disconnect().await.expect("disconnect 2");
+
+    let resumed = Box::pin(client.connect_with_options(&url, options(&id, false)))
+        .await
+        .expect("third connect");
+    assert!(resumed.session_present);
+    client.subscribe("keep/x", |_| {}).await.expect("subscribe");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(router.has_subscription(&id, "keep/x").await);
+    let without_flow = router.has_flow_subscription(&id, "keep/x", None).await;
+    tracing::info!(
+        first_topic,
+        without_flow,
+        "subscription after an unresumed connection"
+    );
+    client.disconnect().await.expect("disconnect 3");
+    shutdown.shutdown();
+    without_flow
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_topic_after_an_unresumed_connection_gets_a_flow() {
+    assert!(!subscription_without_flow_after_an_unresumed_connection("other/y").await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn topic_used_before_an_unresumed_connection_gets_a_flow_after_resume() {
+    assert!(!subscription_without_flow_after_an_unresumed_connection("keep/x").await);
+}
+
+async fn per_publish_stream_after_resume(first_flow_headers: bool) -> bool {
+    let (shutdown, addr, _router) = start_broker_with_streams(4).await;
+    let url = format!("quic://{addr}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_client(&id).await;
+    client.set_quic_flow_headers(first_flow_headers).await;
+    Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("first connect");
+    for index in 0..4 {
+        client
+            .publish_qos(format!("t/{index}"), b"f".to_vec(), QoS::AtLeastOnce)
+            .await
+            .expect("topic publish");
+    }
+    client.disconnect().await.expect("disconnect");
+
+    client.set_quic_flow_headers(true).await;
+    client
+        .set_quic_stream_strategy(StreamStrategy::DataPerPublish)
+        .await;
+    let resumed = Box::pin(client.connect_with_options(&url, options(&id, false)))
+        .await
+        .expect("second connect");
+    assert!(resumed.session_present);
+    let sent = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.publish_qos("z", b"d".to_vec(), QoS::AtLeastOnce),
+    )
+    .await;
+    let completed = matches!(sent, Ok(Ok(_)));
+    tracing::info!(
+        first_flow_headers,
+        completed,
+        "per publish stream after resume"
+    );
+    tokio::time::timeout(Duration::from_secs(2), client.disconnect())
+        .await
+        .ok();
+    shutdown.shutdown();
+    completed
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn per_publish_stream_after_resume_without_topic_flows() {
+    assert!(per_publish_stream_after_resume(false).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn per_publish_stream_after_resume_with_topic_flows() {
+    assert!(per_publish_stream_after_resume(true).await);
+}
+
+async fn flow_subscription_after_resume_with(strategy: StreamStrategy) -> (usize, usize, usize) {
+    let (shutdown, addr, router) = start_broker().await;
+    let url = format!("quic://{addr}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_client(&id).await;
+    client.set_quic_flow_headers(true).await;
+    Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("first connect");
+    client.subscribe("keep/x", |_| {}).await.expect("subscribe");
+    client.disconnect().await.expect("disconnect");
+
+    client.set_quic_stream_strategy(strategy).await;
+    let resumed = Box::pin(client.connect_with_options(&url, options(&id, false)))
+        .await
+        .expect("second connect");
+    assert!(resumed.session_present);
+    let received = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&received);
+    client
+        .subscribe("keep/x", move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        })
+        .await
+        .expect("resubscribe");
+    let subscriptions = router.subscription_count_for_client(&id).await;
+    let delivered = send_five(&url, &received).await;
+    client.unsubscribe("keep/x").await.expect("unsubscribe");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let left = router.subscription_count_for_client(&id).await;
+    tracing::info!(
+        ?strategy,
+        subscriptions,
+        delivered,
+        left,
+        "flow subscription after resume"
+    );
+    client.disconnect().await.expect("disconnect 2");
+    shutdown.shutdown();
+    (subscriptions, delivered, left)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flow_subscription_after_resume_with_the_same_strategy() {
+    assert_eq!(
+        flow_subscription_after_resume_with(StreamStrategy::DataPerTopic).await,
+        (1, 5, 0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flow_subscription_after_resume_with_control_only() {
+    assert_eq!(
+        flow_subscription_after_resume_with(StreamStrategy::ControlOnly).await,
+        (1, 5, 0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flow_subscription_after_resume_with_per_publish_streams() {
+    assert_eq!(
+        flow_subscription_after_resume_with(StreamStrategy::DataPerPublish).await,
+        (1, 5, 0)
+    );
 }

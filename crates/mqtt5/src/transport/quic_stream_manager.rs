@@ -71,31 +71,43 @@ impl TopicRoutes {
             .or(self.resumable[slot])
     }
 
+    fn free_slot(&self) -> Option<usize> {
+        let mut owned = [false; MAX_DATA_STREAMS];
+        for &slot in self.owners.values() {
+            owned[slot] = true;
+        }
+        owned.iter().position(|taken| !taken)
+    }
+
     fn assigned_slot(&self, topic: &str) -> Option<usize> {
         self.owners
             .get(topic)
             .copied()
-            .or_else(|| (self.owners.len() >= MAX_DATA_STREAMS).then(|| shared_slot(topic)))
+            .or_else(|| self.free_slot().is_none().then(|| shared_slot(topic)))
     }
 
     fn claim(&mut self, topic: &str) -> bool {
         if self.owners.contains_key(topic) {
             return true;
         }
-        let slot = self.owners.len();
-        let room = slot < MAX_DATA_STREAMS;
-        if room {
+        let free = self.free_slot();
+        if let Some(slot) = free {
             self.owners.insert(topic.to_string(), slot);
         }
-        room
+        free.is_some()
     }
 
     fn slot(&mut self, topic: &str) -> usize {
-        self.assigned_slot(topic).unwrap_or_else(|| {
-            let slot = self.owners.len();
-            self.owners.insert(topic.to_string(), slot);
-            slot
-        })
+        if let Some(slot) = self.assigned_slot(topic) {
+            return slot;
+        }
+        let slot = self.free_slot().unwrap_or_else(|| shared_slot(topic));
+        self.owners.insert(topic.to_string(), slot);
+        slot
+    }
+
+    fn carried(&self, slot: usize) -> bool {
+        self.flow_id(slot).is_some() || matches!(self.routes[slot], Some(TopicRoute::Control))
     }
 }
 
@@ -189,7 +201,12 @@ impl QuicStreamManager {
         let routes = self.topic_routes.lock();
         let (owners, flows) = if self.enable_flow_headers {
             (
-                routes.owners.clone(),
+                routes
+                    .owners
+                    .iter()
+                    .filter(|(_, &slot)| routes.carried(slot))
+                    .map(|(topic, &slot)| (topic.clone(), slot))
+                    .collect(),
                 std::array::from_fn(|slot| routes.flow_id(slot)),
             )
         } else {
@@ -202,7 +219,26 @@ impl QuicStreamManager {
         }
     }
 
-    pub(crate) async fn recover_topic_routes(&self, session_present: bool) -> usize {
+    pub(crate) fn slots_of<'a>(
+        &self,
+        topics: impl IntoIterator<Item = &'a str>,
+    ) -> [bool; MAX_DATA_STREAMS] {
+        let routes = self.topic_routes.lock();
+        let mut slots = [false; MAX_DATA_STREAMS];
+        for slot in topics
+            .into_iter()
+            .filter_map(|topic| routes.assigned_slot(topic))
+        {
+            slots[slot] = true;
+        }
+        slots
+    }
+
+    pub(crate) async fn recover_topic_routes(
+        &self,
+        session_present: bool,
+        subscribed: [bool; MAX_DATA_STREAMS],
+    ) -> usize {
         if !session_present {
             let mut routes = self.topic_routes.lock();
             routes.resumable = [None; MAX_DATA_STREAMS];
@@ -214,7 +250,7 @@ impl QuicStreamManager {
             return 0;
         }
         let mut recovered = 0;
-        for slot in 0..MAX_DATA_STREAMS {
+        for slot in (0..MAX_DATA_STREAMS).filter(|&slot| subscribed[slot]) {
             let Some((writer, flow_id)) = self.reopen_resumable(slot) else {
                 continue;
             };

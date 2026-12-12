@@ -2145,8 +2145,14 @@ impl DirectClientInner {
         let [filter] = packet.filters.as_slice() else {
             return None;
         };
-        let manager = self.topic_stream_manager()?;
-        manager.get_flow_id_for_topic(filter).map(|_| manager)
+        self.flow_bound_manager(filter)
+    }
+
+    #[cfg(feature = "transport-quic")]
+    fn flow_bound_manager(&self, topic: &str) -> Option<&Arc<QuicStreamManager>> {
+        self.quic_stream_manager
+            .as_ref()
+            .filter(|manager| manager.get_flow_id_for_topic(topic).is_some())
     }
 
     #[cfg(feature = "transport-quic")]
@@ -2157,8 +2163,10 @@ impl DirectClientInner {
         let [filter] = packet.filters.as_slice() else {
             return None;
         };
-        self.topic_stream_manager()
-            .filter(|manager| manager.claim_topic_route(&filter.filter))
+        self.flow_bound_manager(&filter.filter).or_else(|| {
+            self.topic_stream_manager()
+                .filter(|manager| manager.claim_topic_route(&filter.filter))
+        })
     }
 
     #[cfg(feature = "transport-quic")]
@@ -2631,8 +2639,20 @@ impl DirectClientInner {
             return Ok(0);
         };
 
+        let subscribed = {
+            let plain = self.stored_subscriptions.lock();
+            let acked = self.stored_ack_subscriptions.lock();
+            manager.slots_of(
+                plain
+                    .iter()
+                    .chain(acked.iter())
+                    .map(|(topic, _, _, _)| topic.as_str()),
+            )
+        };
         let flows = self.get_recoverable_flows().await;
-        let mut recovered = manager.recover_topic_routes(session_present).await;
+        let mut recovered = manager
+            .recover_topic_routes(session_present, subscribed)
+            .await;
 
         for (flow_id, flags) in flows {
             let recovery_flags = FlowFlags { clean: 0, ..flags };
