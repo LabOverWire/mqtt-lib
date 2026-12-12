@@ -2906,10 +2906,7 @@ fn maybe_store_subscriptions(
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::packet::connack::ConnAckPacket;
     use crate::protocol::v5::reason_codes::ReasonCode;
-    use crate::test_utils::*;
-    use crate::transport::mock::MockTransport;
 
     fn create_test_client() -> DirectClientInner {
         let options = ConnectOptions::new("test-client")
@@ -3024,37 +3021,8 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn test_connect_success() {
+    async fn test_build_connect_packet_uses_client_options() {
         let client = create_test_client();
-        let transport = MockTransport::new();
-
-        let connack = ConnAckPacket {
-            protocol_version: 5,
-            session_present: false,
-            reason_code: ReasonCode::Success,
-            properties: Properties::default(),
-        };
-        let connack_bytes = encode_packet(&Packet::ConnAck(connack)).unwrap();
-        transport.inject_packet(connack_bytes).await;
-
-        let transport_type = TransportType::Tcp(crate::transport::tcp::TcpTransport::from_addr(
-            std::net::SocketAddr::from(([127, 0, 0, 1], 1883)),
-        ));
-
-        let mock_transport = MockTransport::new();
-        mock_transport
-            .inject_packet(
-                encode_packet(&Packet::ConnAck(ConnAckPacket {
-                    protocol_version: 5,
-                    session_present: false,
-                    reason_code: ReasonCode::Success,
-                    properties: Properties::default(),
-                }))
-                .unwrap(),
-            )
-            .await;
-
-        let _ = transport_type;
         assert!(!client.is_connected());
 
         let connect_packet = client.build_connect_packet().await;
