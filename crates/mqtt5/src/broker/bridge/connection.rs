@@ -783,7 +783,7 @@ impl BridgeConnection {
     /// Keeps the filters this bridge subscribed on each remote in a file under `dir`, so
     /// after a restart that finds its session on the remote it unsubscribes the filters it
     /// no longer maps. Without it, only filters subscribed by the same process are
-    /// unsubscribed. A missing, empty or unreadable file is ignored with a warning.
+    /// unsubscribed. A missing file is ignored; an empty or unreadable one is ignored with a warning.
     #[must_use]
     pub fn with_state_dir(mut self, dir: &Path) -> Self {
         self.subscription_state = Some(subscription_state::state_file(dir, &self.config.name));
