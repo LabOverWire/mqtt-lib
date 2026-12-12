@@ -23,19 +23,25 @@ ROWS_PER_GROUP = {
     "holrto": 20,
     "holemqx": 100,
     "holpayload": 240,
+    "holpackets": 27,
     "tput": 175,
     "tputmethod": 150,
     "tputwindow": 180,
     "limits": 208,
     "connlat": 75,
 }
-DEFAULT_RUNS = {phase: 5 for phase in ROWS_PER_GROUP} | {"holsweep": 4, "limits": 4}
+DEFAULT_RUNS = {phase: 5 for phase in ROWS_PER_GROUP} | {
+    "holsweep": 4,
+    "limits": 4,
+    "holpackets": 3,
+}
 EXPERIMENT_DIRS = {
     "holref": "02j_holref_g1",
     "holsweep": "02k_holsweep_g1",
     "holrto": "02l_holrto_g1",
     "holemqx": "02m_holemqx_g1",
     "holpayload": "02n_holpayload_g1",
+    "holpackets": "02o_holpackets_g1",
     "tput": "03k_tput_g1",
     "tputmethod": "03l_tputmethod_g1",
     "tputwindow": "03m_tputwindow_g1",

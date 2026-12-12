@@ -35,7 +35,15 @@ SECTIONS = [
     ("Experiment 1: connection latency", ["connlat"]),
     (
         "Experiment 2: head-of-line blocking",
-        ["holref", "holsweep", "holrto", "holemqx", "holpayload", "payload"],
+        [
+            "holref",
+            "holsweep",
+            "holrto",
+            "holemqx",
+            "holpayload",
+            "holpackets",
+            "payload",
+        ],
     ),
     (
         "Experiment 3: throughput under loss",

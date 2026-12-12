@@ -69,12 +69,15 @@ LIMIT_STREAMS = [100, 250, 1000]
 LIMIT_WINDOWS = [131072, 262144, 1048576]
 CONN_CONFIGS = ["conn-tcp", "conn-tls", "conn-quic"]
 CONN_DELAYS_MS = [0, 25, 50, 100, 200]
+HOL_PACKET_CONFIGS = ["quic-ctl", "quic-ptopic", "quic-ppub"]
+HOL_PACKET_RATES = [125, 500, 1000]
 PARAM_PHASES = [
     "holref",
     "holsweep",
     "holrto",
     "holemqx",
     "holpayload",
+    "holpackets",
     "tput",
     "tputmethod",
     "tputwindow",
@@ -92,6 +95,7 @@ DEFAULT_RUNS = {
     "holrto": 5,
     "holemqx": 5,
     "holpayload": 5,
+    "holpackets": 3,
     "tput": 5,
     "tputmethod": 5,
     "tputwindow": 5,
@@ -366,6 +370,14 @@ def holpayload_cells():
     ]
 
 
+def holpackets_cells():
+    return [
+        cell("router", config, 1, "hol", topics=8, holrate=rate)
+        for rate in HOL_PACKET_RATES
+        for config in HOL_PACKET_CONFIGS
+    ]
+
+
 def tput_cells():
     return [cell("router", config, loss) for loss in LOSSES for config in SWEEP_CONFIGS]
 
@@ -476,6 +488,7 @@ PARAM_CELLS = {
     "holrto": holrto_cells,
     "holemqx": holemqx_cells,
     "holpayload": holpayload_cells,
+    "holpackets": holpackets_cells,
     "tput": tput_cells,
     "tputmethod": tputmethod_cells,
     "tputwindow": tputwindow_cells,

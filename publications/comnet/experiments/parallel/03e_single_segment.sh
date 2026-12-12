@@ -11,7 +11,7 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 source "$(dirname "${BASH_SOURCE[0]}")/common_parallel.sh"
 
-: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|tput|tputmethod|tputwindow|limits|connlat}"
+: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|holpackets|tput|tputmethod|tputwindow|limits|connlat}"
 : "${ROUTER_IP:?Set ROUTER_IP in group${GROUP}.env}"
 : "${ROUTER_HOP_US:?Set ROUTER_HOP_US (measured router one-way delay, microseconds) in group${GROUP}.env}"
 : "${PUB_INTERNAL_IP:?Set PUB_INTERNAL_IP in group${GROUP}.env}"
@@ -26,7 +26,7 @@ RESULTS_DIR="${ROOT_DIR}/results-v5"
 PLAN_RUNS=""
 param_phase() {
     case "$1" in
-        holref|holsweep|holrto|holemqx|holpayload|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
+        holref|holsweep|holrto|holemqx|holpayload|holpackets|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -57,6 +57,7 @@ case "$PHASE" in
     holrto) EXPERIMENT="02l_holrto_g${GROUP}" ;;
     holemqx) EXPERIMENT="02m_holemqx_g${GROUP}" ;;
     holpayload) EXPERIMENT="02n_holpayload_g${GROUP}" ;;
+    holpackets) EXPERIMENT="02o_holpackets_g${GROUP}" ;;
     tput) EXPERIMENT="03k_tput_g${GROUP}" ;;
     tputmethod) EXPERIMENT="03l_tputmethod_g${GROUP}" ;;
     tputwindow) EXPERIMENT="03m_tputwindow_g${GROUP}" ;;
@@ -476,6 +477,28 @@ stop_side_monitors() {
     BACKLOG_PID=""
 }
 
+CAPTURE_ACTIVE=0
+CAPTURE_FILTER="udp port 14567"
+
+start_captures() {
+    ssh_router "sudo pkill -INT -x tcpdump; sudo rm -f /tmp/packets.pcap; sudo nohup tcpdump -i ens4 -Q in -s 64 -w /tmp/packets.pcap ${CAPTURE_FILTER} > /dev/null 2>&1 &" || return 1
+    ssh_pub "sudo pkill -INT -x tcpdump; sudo rm -f /tmp/packets.pcap; sudo nohup tcpdump -i ens4 -s 64 -w /tmp/packets.pcap ${CAPTURE_FILTER} > /dev/null 2>&1 &" || return 1
+    CAPTURE_ACTIVE=1
+    sleep 2
+}
+
+stop_captures() {
+    local label="$1" stop="sudo pkill -INT -x tcpdump; for _ in \$(seq 1 20); do pgrep -x tcpdump >/dev/null || break; sleep 0.5; done; sudo chmod 644 /tmp/packets.pcap"
+    [ "$CAPTURE_ACTIVE" = "1" ] || return 0
+    ssh_router "$stop" || true
+    ssh_pub "$stop" || true
+    if [ -n "$label" ]; then
+        scp_router /tmp/packets.pcap "${OUTPUT_DIR}/${label}_router.pcap" || echo "WARN: router capture copy failed ${label}" >&2
+        scp -q -i "$SSH_KEY_PATH" "${SSH_USER}@${PUB_IP}:/tmp/packets.pcap" "${OUTPUT_DIR}/${label}_client.pcap" || echo "WARN: client capture copy failed ${label}" >&2
+    fi
+    CAPTURE_ACTIVE=0
+}
+
 stop_run_probes() {
     local label="$1"
     if [ -n "$ROUTER_PROBE_PID" ]; then
@@ -493,6 +516,7 @@ stop_run_probes() {
 cleanup() {
     trap - EXIT INT TERM
     stop_run_probes ""
+    stop_captures ""
     stop_side_monitors ""
     stop_sampler ""
     stop_stale_monitors
@@ -612,7 +636,7 @@ run_line() {
         broker_kind="emqx"
         broker_flags="emqx"
     fi
-    if [[ "$config" == quic-* ]] && { [ "$phase" = "holref" ] || [ "$phase" = "limits" ]; }; then
+    if [[ "$config" == quic-* ]] && { [ "$phase" = "holref" ] || [ "$phase" = "limits" ] || [ "$phase" = "holpackets" ]; }; then
         quic_stats=1
     fi
     if [ "$phase" = "holrto" ]; then
@@ -697,6 +721,9 @@ run_line() {
     if [ "$tcp_info" = "1" ]; then
         start_sampler
     fi
+    if [ "$phase" = "holpackets" ]; then
+        start_captures || echo "WARN: packet capture start failed ${label}" >&2
+    fi
 
     case "$workload" in
         hol) run_hol "$label" "$bench_args" ;;
@@ -704,6 +731,7 @@ run_line() {
         *) run_bench_split "$EXPERIMENT" "$label" "$bench_args" ;;
     esac
 
+    stop_captures "$label"
     stop_sampler "$label"
     stop_side_monitors "$label"
     stop_monitors "$OUTPUT_DIR" "$label"
