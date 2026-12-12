@@ -19,6 +19,18 @@ async fn start_broker() -> (BrokerShutdownHandle, SocketAddr, Arc<MessageRouter>
 async fn start_broker_with_streams(
     max_streams: u32,
 ) -> (BrokerShutdownHandle, SocketAddr, Arc<MessageRouter>) {
+    let (shutdown, addr, _tcp, router) = launch_broker(max_streams).await;
+    (shutdown, addr, router)
+}
+
+async fn launch_broker(
+    max_streams: u32,
+) -> (
+    BrokerShutdownHandle,
+    SocketAddr,
+    SocketAddr,
+    Arc<MessageRouter>,
+) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cert_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_certs");
     let quic = QuicConfig::new(cert_dir.join("server.pem"), cert_dir.join("server.key"))
@@ -30,12 +42,13 @@ async fn start_broker_with_streams(
         .with_quic(quic);
     let mut broker = MqttBroker::with_config(config).await.expect("broker");
     let addr = broker.quic_local_addr().expect("quic addr");
+    let tcp = broker.local_addr().expect("tcp addr");
     let router = broker.router();
     let mut ready = broker.ready_receiver();
     let shutdown = broker.shutdown_handle();
     tokio::spawn(async move { broker.run().await });
     ready.wait_for(|&up| up).await.expect("ready");
-    (shutdown, addr, router)
+    (shutdown, addr, tcp, router)
 }
 
 fn options(id: &str, clean: bool) -> ConnectOptions {
@@ -392,4 +405,128 @@ async fn flow_subscription_after_resume_with_per_publish_streams() {
         flow_subscription_after_resume_with(StreamStrategy::DataPerPublish).await,
         (1, 5, 0)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flow_subscription_replaced_over_tcp_is_unsubscribed_after_quic_resume() {
+    let (shutdown, quic, tcp, router) = launch_broker(1000).await;
+    let quic_url = format!("quic://{quic}");
+    let tcp_url = format!("mqtt://{tcp}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_client(&id).await;
+    client.set_quic_flow_headers(true).await;
+    Box::pin(client.connect_with_options(&quic_url, options(&id, true)))
+        .await
+        .expect("quic connect");
+    client.subscribe("keep/x", |_| {}).await.expect("subscribe");
+    client.disconnect().await.expect("disconnect");
+
+    let fresh = Box::pin(client.connect_with_options(&tcp_url, options(&id, true)))
+        .await
+        .expect("tcp connect");
+    assert!(!fresh.session_present);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after_tcp = router.subscription_count_for_client(&id).await;
+    client.disconnect().await.expect("disconnect 2");
+
+    let resumed = Box::pin(client.connect_with_options(&quic_url, options(&id, false)))
+        .await
+        .expect("quic resume");
+    assert!(resumed.session_present);
+    client.unsubscribe("keep/x").await.expect("unsubscribe");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let left = router.subscription_count_for_client(&id).await;
+    tracing::info!(after_tcp, left, "quic, tcp clean start, quic resume");
+    client.disconnect().await.expect("disconnect 3");
+    shutdown.shutdown();
+    assert_eq!((after_tcp, left), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_subscription_is_unsubscribed_after_its_topic_got_a_flow() {
+    let (shutdown, addr, router) = start_broker().await;
+    let url = format!("quic://{addr}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_client(&id).await;
+    client.set_quic_flow_headers(true).await;
+    client
+        .set_quic_stream_strategy(StreamStrategy::ControlOnly)
+        .await;
+    Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("first connect");
+    client.subscribe("keep/x", |_| {}).await.expect("subscribe");
+    client.disconnect().await.expect("disconnect");
+
+    client
+        .set_quic_stream_strategy(StreamStrategy::DataPerTopic)
+        .await;
+    let second = Box::pin(client.connect_with_options(&url, options(&id, false)))
+        .await
+        .expect("second connect");
+    assert!(second.session_present);
+    client
+        .publish_qos("keep/x", b"p".to_vec(), QoS::AtLeastOnce)
+        .await
+        .expect("publish");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.disconnect().await.expect("disconnect 2");
+
+    client
+        .set_quic_stream_strategy(StreamStrategy::ControlOnly)
+        .await;
+    let third = Box::pin(client.connect_with_options(&url, options(&id, false)))
+        .await
+        .expect("third connect");
+    assert!(third.session_present);
+    client.unsubscribe("keep/x").await.expect("unsubscribe");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let left = router.subscription_count_for_client(&id).await;
+    tracing::info!(left, "control subscription after its topic got a flow");
+    client.disconnect().await.expect("disconnect 3");
+    shutdown.shutdown();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_taken_over_under_another_client_id_keeps_one_subscription() {
+    let (shutdown, addr, router) = start_broker().await;
+    let url = format!("quic://{addr}");
+    let first_id = format!("resume-{}", Ulid::new());
+    let second_id = format!("resume-{}", Ulid::new());
+
+    let other = MqttClient::new(second_id.clone());
+    other.set_insecure_tls(true).await;
+    Box::pin(other.connect_with_options(&url, options(&second_id, true)))
+        .await
+        .expect("other connect");
+    other
+        .subscribe("keep/x", |_| {})
+        .await
+        .expect("other subscribe");
+    other.disconnect().await.expect("other disconnect");
+
+    let client = flow_client(&first_id).await;
+    client.set_quic_flow_headers(true).await;
+    Box::pin(client.connect_with_options(&url, options(&first_id, true)))
+        .await
+        .expect("connect under the first id");
+    client
+        .subscribe("keep/x", |_| {})
+        .await
+        .expect("subscribe under the first id");
+    client.disconnect().await.expect("disconnect");
+
+    client
+        .set_quic_stream_strategy(StreamStrategy::ControlOnly)
+        .await;
+    Box::pin(client.connect_with_options(&url, options(&second_id, false)))
+        .await
+        .expect("connect under the second id");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = router.subscription_count_for_client(&second_id).await;
+    tracing::info!(held, "session taken over under another client id");
+    client.disconnect().await.expect("disconnect 2");
+    shutdown.shutdown();
+    assert_eq!(held, 1);
 }

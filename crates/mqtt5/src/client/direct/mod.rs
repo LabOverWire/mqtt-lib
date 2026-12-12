@@ -370,6 +370,14 @@ enum CommitTarget {
 }
 
 impl CommitTarget {
+    #[cfg(feature = "transport-quic")]
+    fn flow_id(&self) -> Option<FlowId> {
+        match self {
+            Self::Data(prepared) => prepared.flow_id(),
+            Self::Control(_) => None,
+        }
+    }
+
     fn commit_then(self, packet: &Packet, committed: impl FnOnce()) -> Result<PendingFlush> {
         match self {
             #[cfg(feature = "transport-quic")]
@@ -480,6 +488,8 @@ pub struct DirectClientInner {
     pub quic_stream_manager: Option<Arc<QuicStreamManager>>,
     #[cfg(feature = "transport-quic")]
     quic_resumable_routes: Option<ResumableRoutes>,
+    #[cfg(feature = "transport-quic")]
+    quic_subscription_flows: Mutex<HashMap<String, FlowId>>,
     pub session: Arc<tokio::sync::RwLock<SessionState>>,
     pub session_state_owner: SessionStateOwner,
     pub connected: Arc<AtomicBool>,
@@ -685,6 +695,8 @@ impl DirectClientInner {
             quic_stream_manager: None,
             #[cfg(feature = "transport-quic")]
             quic_resumable_routes: None,
+            #[cfg(feature = "transport-quic")]
+            quic_subscription_flows: Mutex::new(HashMap::new()),
             session,
             session_state_owner: SessionStateOwner {
                 client_id: session_state_client_id,
@@ -1327,6 +1339,8 @@ impl DirectClientInner {
             connack.session_present && sent_client_id == self.session_state_owner.client_id;
         if !self.session_state_owner.resumed {
             self.discard_session_state().await;
+            #[cfg(feature = "transport-quic")]
+            self.forget_quic_subscription_flows();
         }
         self.adopt_assigned_client_identifier(connack).await;
         self.session_state_owner.client_id = self.session.read().await.client_id().to_string();
@@ -2150,9 +2164,30 @@ impl DirectClientInner {
 
     #[cfg(feature = "transport-quic")]
     fn flow_bound_manager(&self, topic: &str) -> Option<&Arc<QuicStreamManager>> {
+        let subscribed_on = self.quic_subscription_flows.lock().get(topic).copied()?;
         self.quic_stream_manager
             .as_ref()
-            .filter(|manager| manager.get_flow_id_for_topic(topic).is_some())
+            .filter(|manager| manager.get_flow_id_for_topic(topic) == Some(subscribed_on))
+    }
+
+    #[cfg(feature = "transport-quic")]
+    fn forget_quic_subscription_flows(&mut self) {
+        self.quic_subscription_flows.get_mut().clear();
+        self.quic_resumable_routes = None;
+        if let Some(manager) = &self.quic_stream_manager {
+            manager.forget_carried_routes();
+        }
+    }
+
+    #[cfg(feature = "transport-quic")]
+    fn record_subscription_flow(&self, filters: &[TopicFilter], flow_id: Option<FlowId>) {
+        let mut flows = self.quic_subscription_flows.lock();
+        for filter in filters {
+            match flow_id {
+                Some(flow_id) => flows.insert(filter.filter.clone(), flow_id),
+                None => flows.remove(&filter.filter),
+            };
+        }
     }
 
     #[cfg(feature = "transport-quic")]
@@ -2265,6 +2300,12 @@ impl DirectClientInner {
         };
         #[cfg(not(feature = "transport-quic"))]
         let target = CommitTarget::Control(writer.reserve_room(size).await);
+        #[cfg(feature = "transport-quic")]
+        let subscribed_on = target.flow_id().filter(|_| {
+            self.quic_stream_manager
+                .as_ref()
+                .is_some_and(|manager| manager.flow_headers_enabled())
+        });
 
         let reservation = self.allocate_packet_id().await?;
         let mut packet = packet;
@@ -2289,6 +2330,8 @@ impl DirectClientInner {
         };
         let mut registered = None;
         let committed = target.commit_then(&Packet::Subscribe(packet.clone()), || {
+            #[cfg(feature = "transport-quic")]
+            self.record_subscription_flow(&packet.filters, subscribed_on);
             let mut undo = SubscribeUndo::register(callback, &topic_filter);
             maybe_store_subscriptions(
                 stored_subscriptions,
@@ -2380,6 +2423,13 @@ impl DirectClientInner {
         drop(reservation);
 
         let committed = target.commit_then(&Packet::Unsubscribe(packet.clone()), || {
+            #[cfg(feature = "transport-quic")]
+            {
+                let mut flows = self.quic_subscription_flows.lock();
+                for topic in &packet.filters {
+                    flows.remove(topic);
+                }
+            }
             for topic in &packet.filters {
                 self.stored_subscriptions
                     .lock()
@@ -2634,25 +2684,23 @@ impl DirectClientInner {
     }
 
     #[cfg(feature = "transport-quic")]
-    pub(crate) async fn recover_flows(&self, session_present: bool) -> Result<usize> {
+    pub(crate) async fn recover_flows(&self, session_resumed: bool) -> Result<usize> {
         let Some(manager) = &self.quic_stream_manager else {
             return Ok(0);
         };
 
-        let subscribed = {
-            let plain = self.stored_subscriptions.lock();
-            let acked = self.stored_ack_subscriptions.lock();
-            manager.slots_of(
-                plain
-                    .iter()
-                    .chain(acked.iter())
-                    .map(|(topic, _, _, _)| topic.as_str()),
-            )
-        };
+        let subscribed = manager.slots_on_flows(
+            self.quic_subscription_flows
+                .lock()
+                .iter()
+                .map(|(topic, &flow_id)| (topic.as_str(), flow_id)),
+        );
         let flows = self.get_recoverable_flows().await;
-        let mut recovered = manager
-            .recover_topic_routes(session_present, subscribed)
-            .await;
+        let mut recovered = if session_resumed {
+            manager.recover_topic_routes(subscribed).await
+        } else {
+            0
+        };
 
         for (flow_id, flags) in flows {
             let recovery_flags = FlowFlags { clean: 0, ..flags };

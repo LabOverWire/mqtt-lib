@@ -164,7 +164,7 @@ impl MqttClient {
         })
         .await;
         #[cfg(feature = "transport-quic")]
-        self.recover_quic_flows(session_present).await;
+        self.recover_quic_flows(session_state_resumed).await;
         self.restore_subscriptions_after_connect(stored_subs, session_state_resumed)
             .await;
     }

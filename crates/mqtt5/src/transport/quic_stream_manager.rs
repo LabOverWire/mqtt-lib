@@ -219,36 +219,31 @@ impl QuicStreamManager {
         }
     }
 
-    pub(crate) fn slots_of<'a>(
+    pub(crate) fn slots_on_flows<'a>(
         &self,
-        topics: impl IntoIterator<Item = &'a str>,
+        subscriptions: impl IntoIterator<Item = (&'a str, FlowId)>,
     ) -> [bool; MAX_DATA_STREAMS] {
         let routes = self.topic_routes.lock();
         let mut slots = [false; MAX_DATA_STREAMS];
-        for slot in topics
-            .into_iter()
-            .filter_map(|topic| routes.assigned_slot(topic))
-        {
-            slots[slot] = true;
+        for (topic, flow_id) in subscriptions {
+            if let Some(&slot) = routes.owners.get(topic) {
+                slots[slot] |= routes.flow_id(slot) == Some(flow_id);
+            }
         }
         slots
     }
 
-    pub(crate) async fn recover_topic_routes(
-        &self,
-        session_present: bool,
-        subscribed: [bool; MAX_DATA_STREAMS],
-    ) -> usize {
-        if !session_present {
-            let mut routes = self.topic_routes.lock();
-            routes.resumable = [None; MAX_DATA_STREAMS];
-            for route in &mut routes.routes {
-                if matches!(route, Some(TopicRoute::Control)) {
-                    *route = None;
-                }
+    pub(crate) fn forget_carried_routes(&self) {
+        let mut routes = self.topic_routes.lock();
+        routes.resumable = [None; MAX_DATA_STREAMS];
+        for route in &mut routes.routes {
+            if matches!(route, Some(TopicRoute::Control)) {
+                *route = None;
             }
-            return 0;
         }
+    }
+
+    pub(crate) async fn recover_topic_routes(&self, subscribed: [bool; MAX_DATA_STREAMS]) -> usize {
         let mut recovered = 0;
         for slot in (0..MAX_DATA_STREAMS).filter(|&slot| subscribed[slot]) {
             let Some((writer, flow_id)) = self.reopen_resumable(slot) else {
@@ -710,6 +705,13 @@ pub(crate) enum PreparedStream {
 }
 
 impl PreparedStream {
+    pub(crate) fn flow_id(&self) -> Option<FlowId> {
+        match self {
+            Self::Topic(_, flow_id) | Self::Dedicated(_, flow_id) => Some(*flow_id),
+            Self::Control(_) => None,
+        }
+    }
+
     pub(crate) fn commit_then(
         self,
         packet: &Packet,
