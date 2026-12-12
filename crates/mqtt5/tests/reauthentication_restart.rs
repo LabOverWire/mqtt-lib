@@ -125,9 +125,9 @@ async fn a_reauthentication_started_again_during_one_starts_over() {
     let reauth = AuthPacket::re_authenticate("M".to_string(), Some(b"x".to_vec())).unwrap();
     send(&mut s, &reauth).await;
     let (first, _) = frames(&mut s, 300).await;
-    assert_eq!(first[..3], [0xF0, 0x06, 0x18]);
+    assert_eq!(first.get(..3), Some(&[0xF0, 0x06, 0x18][..]));
     send(&mut s, &reauth).await;
     let (second, closed) = frames(&mut s, 500).await;
-    assert_eq!(second[..3], [0xF0, 0x06, 0x18]);
+    assert_eq!(second.get(..3), Some(&[0xF0, 0x06, 0x18][..]));
     assert!(!closed);
 }
