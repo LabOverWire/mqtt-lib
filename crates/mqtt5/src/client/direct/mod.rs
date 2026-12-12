@@ -334,10 +334,6 @@ impl Drop for SubscribeUndo {
                 *callback_id != self.callback_id || !filters.contains(topic)
             });
         }
-        #[cfg(feature = "transport-quic")]
-        if let Some((flows, recorded)) = self.flows.take() {
-            flows.lock().restore(recorded, |_| true);
-        }
     }
 }
 
@@ -2959,16 +2955,19 @@ pub mod tests {
 
     #[cfg(feature = "transport-quic")]
     #[test]
-    fn an_undone_subscribe_restores_every_subscription_flow() {
+    fn a_dropped_subscribe_keeps_its_subscription_flows() {
         let flows = flows_with_a_and_b_on(Some(FlowId::client(3)));
         let undo = subscribe_undo(&flows, &["a", "c"], Some(FlowId::client(9)));
         drop(undo);
         let flows = flows.lock();
         assert_eq!(
             flows.get("a").map(|record| record.flow_id),
-            Some(Some(FlowId::client(3)))
+            Some(Some(FlowId::client(9)))
         );
-        assert_eq!(flows.get("c").map(|record| record.flow_id), None);
+        assert_eq!(
+            flows.get("c").map(|record| record.flow_id),
+            Some(Some(FlowId::client(9)))
+        );
     }
 
     #[cfg(feature = "transport-quic")]
@@ -2984,11 +2983,11 @@ pub mod tests {
 
     #[cfg(feature = "transport-quic")]
     #[test]
-    fn an_undone_subscribe_leaves_a_later_subscribe_of_the_same_filter_and_flow() {
+    fn a_refused_subscribe_leaves_a_later_subscribe_of_the_same_filter_and_flow() {
         let flows = flows_with_a_and_b_on(Some(FlowId::client(3)));
-        let earlier = subscribe_undo(&flows, &["a"], None);
+        let mut earlier = subscribe_undo(&flows, &["a"], None);
         subscribe_undo(&flows, &["a"], None).keep();
-        drop(earlier);
+        earlier.restore_refused_flows(|_| true);
         assert_eq!(
             flows.lock().get("a").map(|record| record.flow_id),
             Some(None)
@@ -2997,12 +2996,12 @@ pub mod tests {
 
     #[cfg(feature = "transport-quic")]
     #[test]
-    fn an_undone_subscribe_from_a_forgotten_session_leaves_the_new_records() {
+    fn a_refused_subscribe_from_a_forgotten_session_leaves_the_new_records() {
         let flows = flows_with_a_and_b_on(None);
-        let earlier = subscribe_undo(&flows, &["a"], Some(FlowId::client(1)));
+        let mut earlier = subscribe_undo(&flows, &["a"], Some(FlowId::client(1)));
         flows.lock().records.clear();
         subscribe_undo(&flows, &["a"], Some(FlowId::client(1))).keep();
-        drop(earlier);
+        earlier.restore_refused_flows(|_| true);
         let flows = flows.lock();
         assert_eq!(
             flows.get("a").map(|record| record.flow_id),

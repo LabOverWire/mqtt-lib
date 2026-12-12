@@ -817,3 +817,57 @@ async fn a_subscribe_refused_after_a_clean_start_leaves_the_new_sessions_record(
 async fn a_subscribe_refused_before_a_clean_start_leaves_the_new_sessions_record() {
     assert_eq!(subscribe_refused_across_a_clean_start(true).await, 0);
 }
+
+async fn subscribe_then_unsubscribe(drop_before_suback: bool) -> (usize, usize) {
+    let (shutdown, addr, router) = start_broker().await;
+    let url = format!("quic://{addr}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_header_client(&id, StreamStrategy::DataPerTopic).await;
+    Box::pin(client.connect_with_options(&url, options(&id, true)))
+        .await
+        .expect("connect");
+
+    let mut subscribe = Box::pin(client.subscribe("drop/x", |_| {}));
+    let mut acknowledged = false;
+    for _ in 0..20 {
+        if ready_after_one_poll(&mut subscribe).await {
+            acknowledged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if router.subscription_count_for_client(&id).await >= 1 {
+            break;
+        }
+    }
+    if drop_before_suback {
+        assert!(!acknowledged);
+        drop(subscribe);
+    } else if !acknowledged {
+        subscribe.await.expect("subscribe");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after_subscribe = router.subscription_count_for_client(&id).await;
+
+    client.unsubscribe("drop/x").await.ok();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after_unsubscribe = router.subscription_count_for_client(&id).await;
+    tracing::info!(
+        drop_before_suback,
+        after_subscribe,
+        after_unsubscribe,
+        "subscribe then unsubscribe"
+    );
+    client.disconnect().await.ok();
+    shutdown.shutdown();
+    (after_subscribe, after_unsubscribe)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscribe_dropped_before_its_suback_is_unsubscribed_on_its_flow() {
+    assert_eq!(subscribe_then_unsubscribe(true).await, (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledged_subscribe_is_unsubscribed_on_its_flow() {
+    assert_eq!(subscribe_then_unsubscribe(false).await, (1, 0));
+}
