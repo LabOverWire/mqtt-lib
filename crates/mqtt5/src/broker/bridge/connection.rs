@@ -884,6 +884,12 @@ impl BridgeConnection {
         }
 
         info!("Stopping bridge '{}'", self.config.name);
+        self.close().await;
+
+        Ok(())
+    }
+
+    pub(crate) async fn close(&self) {
         self.running.store(false, Ordering::Relaxed);
 
         self.stop_health_check().await;
@@ -899,8 +905,6 @@ impl BridgeConnection {
         self.link.send_replace(false);
         stats.connected_since = None;
         *self.current_broker.write().await = None;
-
-        Ok(())
     }
 
     async fn resolve(address: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
