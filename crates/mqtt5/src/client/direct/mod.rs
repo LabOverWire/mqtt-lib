@@ -153,13 +153,14 @@ impl SubscriptionFlowRecords {
         reason_codes: &[SubAckReasonCode],
     ) {
         let refused = |name: &str| {
-            recorded
+            let mut codes = recorded
                 .previous
                 .iter()
                 .zip(reason_codes)
-                .any(|((filter, _), reason_code)| {
-                    filter == name && reason_code.granted_qos().is_none()
-                })
+                .filter(|((filter, _), _)| filter == name)
+                .map(|(_, reason_code)| reason_code)
+                .peekable();
+            codes.peek().is_some() && codes.all(|reason_code| reason_code.granted_qos().is_none())
         };
         for (filter, previous) in &recorded.previous {
             let still_recorded = self
@@ -2968,6 +2969,90 @@ pub mod tests {
         let flows: SubscriptionFlows = Arc::new(Mutex::new(SubscriptionFlowRecords::default()));
         flows.lock().record(&filters(&["a", "b"]), flow_id);
         flows
+    }
+
+    #[cfg(feature = "transport-quic")]
+    #[test]
+    fn a_repeated_filter_granted_then_refused_keeps_the_granted_flow() {
+        let flows = flows_with_a_and_b_on(None);
+        pending_subscribe(&flows, &["a", "a"], Some(FlowId::client(9))).acknowledge(suback(&[
+            SubAckReasonCode::GrantedQoS1,
+            SubAckReasonCode::QuotaExceeded,
+        ]));
+        assert_eq!(
+            flows.lock().get("a").map(|record| record.flow_id),
+            Some(Some(FlowId::client(9)))
+        );
+    }
+
+    #[cfg(feature = "transport-quic")]
+    #[test]
+    fn a_repeated_filter_refused_then_granted_keeps_the_granted_flow() {
+        let flows = flows_with_a_and_b_on(None);
+        pending_subscribe(&flows, &["a", "a"], Some(FlowId::client(9))).acknowledge(suback(&[
+            SubAckReasonCode::QuotaExceeded,
+            SubAckReasonCode::GrantedQoS1,
+        ]));
+        assert_eq!(
+            flows.lock().get("a").map(|record| record.flow_id),
+            Some(Some(FlowId::client(9)))
+        );
+    }
+
+    #[cfg(feature = "transport-quic")]
+    #[test]
+    fn a_repeated_filter_refused_every_time_gets_its_previous_flow_back() {
+        let flows = flows_with_a_and_b_on(Some(FlowId::client(3)));
+        pending_subscribe(&flows, &["a", "a"], Some(FlowId::client(9))).acknowledge(suback(&[
+            SubAckReasonCode::QuotaExceeded,
+            SubAckReasonCode::QuotaExceeded,
+        ]));
+        assert_eq!(
+            flows.lock().get("a").map(|record| record.flow_id),
+            Some(Some(FlowId::client(3)))
+        );
+    }
+
+    #[cfg(feature = "transport-quic")]
+    #[test]
+    fn a_short_suback_restores_only_the_filters_it_refuses() {
+        let flows = flows_with_a_and_b_on(Some(FlowId::client(3)));
+        pending_subscribe(&flows, &["a", "b"], Some(FlowId::client(9)))
+            .acknowledge(suback(&[SubAckReasonCode::QuotaExceeded]));
+        let flows = flows.lock();
+        assert_eq!(
+            flows.get("a").map(|record| record.flow_id),
+            Some(Some(FlowId::client(3)))
+        );
+        assert_eq!(
+            flows.get("b").map(|record| record.flow_id),
+            Some(Some(FlowId::client(9)))
+        );
+    }
+
+    #[cfg(feature = "transport-quic")]
+    #[test]
+    fn a_long_suback_ignores_its_extra_reason_codes() {
+        let flows = flows_with_a_and_b_on(Some(FlowId::client(3)));
+        pending_subscribe(&flows, &["a"], Some(FlowId::client(9))).acknowledge(suback(&[
+            SubAckReasonCode::GrantedQoS1,
+            SubAckReasonCode::QuotaExceeded,
+        ]));
+        assert_eq!(
+            flows.lock().get("a").map(|record| record.flow_id),
+            Some(Some(FlowId::client(9)))
+        );
+    }
+
+    #[cfg(feature = "transport-quic")]
+    #[test]
+    fn an_empty_suback_keeps_the_new_records() {
+        let flows = flows_with_a_and_b_on(Some(FlowId::client(3)));
+        pending_subscribe(&flows, &["a"], Some(FlowId::client(9))).acknowledge(suback(&[]));
+        assert_eq!(
+            flows.lock().get("a").map(|record| record.flow_id),
+            Some(Some(FlowId::client(9)))
+        );
     }
 
     #[cfg(feature = "transport-quic")]
