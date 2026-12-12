@@ -274,3 +274,19 @@ async fn cancelled_remove_that_lands_later_is_dropped_from_cache() {
     assert_eq!(c, s, "after a cancelled remove_retained that landed later the cache holds {c:?} and the backend holds {s:?}");
     assert!(storage.get_retained(TOPIC).await.is_none());
 }
+
+#[tokio::test]
+async fn cancelled_store_that_lands_later_is_served_by_get_retained() {
+    let (storage, inner, ctl) = setup();
+    storage.store_retained(TOPIC, msg(b"v1")).await.unwrap();
+    ctl.detach_store.store(true, Ordering::SeqCst);
+    {
+        let mut fut = pin!(storage.store_retained(TOPIC, msg(b"v2")));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+    }
+    ctl.landed.notified().await;
+    let served = storage.get_retained(TOPIC).await.map(|m| m.payload);
+    assert_eq!(stored(&inner).await, vec![b"v2".to_vec()]);
+    assert_eq!(served, Some(b"v2".to_vec()));
+}
