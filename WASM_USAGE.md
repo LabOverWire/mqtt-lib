@@ -1056,7 +1056,7 @@ CRA doesn't support WASM easily. Either:
 1. **MIME Types**: Server must serve `.wasm` files with `application/wasm`
 2. **CORS**: If WASM and HTML on different domains, configure CORS
 3. **HTTPS**: Production should use `wss://` (encrypted WebSocket)
-4. **Bundle Size**: `mqtt5_bg.wasm` is ~90KB (optimized)
+4. **Bundle Size**: `mqtt5_wasm_bg.wasm` built with `CARGO_PROFILE_RELEASE_OPT_LEVEL=z` is about 0.9 MB with `--features client` (about 250 KB gzipped) and 1.6 MB with `client,broker,codec`; serve it compressed
 5. **Caching**: Set long cache headers for `.wasm` files (they're versioned)
 
 ## Troubleshooting
