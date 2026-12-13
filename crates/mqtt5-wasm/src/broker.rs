@@ -3931,43 +3931,102 @@ mod tests {
         drop(accepted);
     }
 
-    fn max_clients_broker(max_clients: u32) -> WasmBroker {
+    fn max_clients_config(max_clients: u32) -> WasmBrokerConfig {
         let mut config = WasmBrokerConfig::new();
         config.set_allow_anonymous(true);
         config.set_max_clients(max_clients);
-        WasmBroker::with_config(config).unwrap()
+        config
     }
 
-    async fn second_connack(max_clients: u32) -> (Vec<u8>, (usize, usize)) {
-        let broker = max_clients_broker(max_clients);
-        let first = connected(&broker, connect_options("max-clients-first", true, 0)).await;
-        let second = start_connect(&broker, connect_options("max-clients-second", true, 0));
-        let connack = second.wait_for(4).await;
-        let expected = usize::min(2, max_clients as usize);
-        let counts = connections_reach(&broker, expected).await;
-        drop(first);
-        (connack, counts)
+    fn max_clients_broker(max_clients: u32) -> WasmBroker {
+        WasmBroker::with_config(max_clients_config(max_clients)).unwrap()
+    }
+
+    async fn refused_port(broker: &WasmBroker, client_id: &str) -> (bool, Vec<u8>) {
+        let client = Client::open(broker.create_client_port().unwrap());
+        let closed = Rc::new(std::cell::Cell::new(false));
+        let closed_in = Rc::clone(&closed);
+        let on_close = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+            closed_in.set(true);
+        });
+        client
+            .port
+            .add_event_listener_with_callback("close", on_close.as_ref().unchecked_ref())
+            .unwrap();
+        on_close.forget();
+        client.send(&ConnectPacket::new(connect_options(client_id, true, 0)));
+        for _ in 0..300 {
+            if closed.get() {
+                break;
+            }
+            sleep(10).await;
+        }
+        (closed.get(), client.received())
     }
 
     #[wasm_bindgen_test]
-    async fn max_clients_one_refuses_a_second_client_without_connack() {
-        let (connack, counts) = second_connack(1).await;
+    async fn max_clients_one_closes_a_second_client_port_without_connack() {
+        let broker = max_clients_broker(1);
+        let first = connected(&broker, connect_options("max-clients-first", true, 0)).await;
+        let (closed, received) = refused_port(&broker, "max-clients-second").await;
+        assert!(closed, "the refused client port was not closed");
         assert!(
-            connack.is_empty(),
-            "second client with maxClients 1 got: {connack:?}"
+            received.is_empty(),
+            "refused client with maxClients 1 got: {received:?}"
         );
-        assert_eq!(counts, (1, 1));
+        assert_eq!(connections_reach(&broker, 1).await, (1, 1));
+        drop(first);
     }
 
     #[wasm_bindgen_test]
     async fn max_clients_two_accepts_a_second_client() {
-        let (connack, counts) = second_connack(2).await;
-        assert_eq!(
-            connack.get(3),
-            Some(&0x00),
-            "second CONNACK with maxClients 2: {connack:?}"
+        let broker = max_clients_broker(2);
+        let first = connected(&broker, connect_options("max-clients-first", true, 0)).await;
+        let second = connected(&broker, connect_options("max-clients-second", true, 0)).await;
+        assert_eq!(connections_reach(&broker, 2).await, (2, 2));
+        drop((first, second));
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_zero_closes_every_client_port() {
+        let broker = max_clients_broker(0);
+        let (closed, received) = refused_port(&broker, "max-clients-zero").await;
+        assert!(closed, "the client port was not closed with maxClients 0");
+        assert!(
+            received.is_empty(),
+            "client with maxClients 0 got: {received:?}"
         );
-        assert_eq!(counts, (2, 2));
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_raised_at_runtime_admits_another_client() {
+        let broker = max_clients_broker(1);
+        let first = connected(&broker, connect_options("max-clients-raise-1", true, 0)).await;
+        broker.update_config(max_clients_config(2)).unwrap();
+        let second = connected(&broker, connect_options("max-clients-raise-2", true, 0)).await;
+        let (closed, received) = refused_port(&broker, "max-clients-raise-3").await;
+        assert!(
+            closed,
+            "a third client port was not closed with maxClients 2"
+        );
+        assert!(received.is_empty(), "third client got: {received:?}");
+        drop((first, second));
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_lowered_at_runtime_refuses_a_new_client() {
+        let broker = max_clients_broker(3);
+        let first = connected(&broker, connect_options("max-clients-lower-1", true, 0)).await;
+        let second = connected(&broker, connect_options("max-clients-lower-2", true, 0)).await;
+        broker.update_config(max_clients_config(2)).unwrap();
+        let (closed, received) = refused_port(&broker, "max-clients-lower-3").await;
+        assert!(
+            closed,
+            "a third client port was not closed with maxClients 2"
+        );
+        assert!(received.is_empty(), "third client got: {received:?}");
+        assert_eq!(connections_reach(&broker, 2).await, (2, 2));
+        drop((first, second));
     }
 
     #[wasm_bindgen_test]
