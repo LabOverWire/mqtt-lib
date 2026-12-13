@@ -2,7 +2,7 @@
 
 use mqtt5::broker::auth::Identity;
 use mqtt5::broker::auth::{AuthProvider, AuthResult, EnhancedAuthResult, EnhancedAuthStatus};
-use mqtt5::broker::config::BrokerConfig;
+use mqtt5::broker::config::{BrokerConfig, StorageBackend, StorageConfig};
 use mqtt5::broker::MqttBroker;
 use mqtt5::ConnectOptions;
 use mqtt5_protocol::packet::auth::AuthPacket;
@@ -95,8 +95,13 @@ async fn send<P: MqttPacket>(stream: &mut TcpStream, p: &P) {
 
 #[tokio::test]
 async fn a_reauthentication_started_again_during_one_starts_over() {
-    let config =
-        BrokerConfig::default().with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap());
+    let config = BrokerConfig::default()
+        .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .with_storage(StorageConfig {
+            backend: StorageBackend::Memory,
+            enable_persistence: false,
+            ..Default::default()
+        });
     let mut broker = MqttBroker::with_config(config)
         .await
         .unwrap()
@@ -116,13 +121,13 @@ async fn a_reauthentication_started_again_during_one_starts_over() {
     );
     send(&mut s, &connect).await;
     let (connack, _) = frames(&mut s, 300).await;
-    assert_eq!(connack[0], 0x20);
+    assert_eq!(connack.first(), Some(&0x20));
     let reauth = AuthPacket::re_authenticate("M".to_string(), Some(b"x".to_vec())).unwrap();
     send(&mut s, &reauth).await;
     let (first, _) = frames(&mut s, 300).await;
-    assert_eq!(first[..3], [0xF0, 0x06, 0x18]);
+    assert_eq!(first.get(..3), Some(&[0xF0, 0x06, 0x18][..]));
     send(&mut s, &reauth).await;
     let (second, closed) = frames(&mut s, 500).await;
-    assert_eq!(second[..3], [0xF0, 0x06, 0x18]);
+    assert_eq!(second.get(..3), Some(&[0xF0, 0x06, 0x18][..]));
     assert!(!closed);
 }
