@@ -463,3 +463,82 @@ async fn panicking_backend_store_returns_error_and_keeps_cache() {
     storage.store_retained(TOPIC, msg(b"v3")).await.unwrap();
     assert_eq!(cached(&storage).await, vec![b"v3".to_vec()]);
 }
+
+const ORDER_ROUNDS: usize = 300;
+
+async fn memory_storage_holds(storage: &Storage<MemoryBackend>) -> bool {
+    !storage.get_retained_matching(TOPIC).await.is_empty()
+}
+
+async fn joined_store_then_remove_rounds() -> usize {
+    let mut inverted = 0;
+    for _ in 0..ORDER_ROUNDS {
+        let storage = Storage::new(MemoryBackend::new());
+        let (stored, removed) = tokio::join!(
+            storage.store_retained(TOPIC, msg(b"v")),
+            storage.remove_retained(TOPIC)
+        );
+        stored.unwrap();
+        removed.unwrap();
+        inverted += usize::from(memory_storage_holds(&storage).await);
+    }
+    inverted
+}
+
+async fn dropped_store_then_awaited_remove_rounds() -> usize {
+    let mut inverted = 0;
+    for _ in 0..ORDER_ROUNDS {
+        let storage = Storage::new(MemoryBackend::new());
+        {
+            let mut store = pin!(storage.store_retained(TOPIC, msg(b"v")));
+            let mut cx = Context::from_waker(Waker::noop());
+            let _ = store.as_mut().poll(&mut cx);
+        }
+        storage.remove_retained(TOPIC).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        inverted += usize::from(memory_storage_holds(&storage).await);
+    }
+    inverted
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joined_store_then_remove_ends_removed() {
+    let inverted = tokio::spawn(joined_store_then_remove_rounds())
+        .await
+        .unwrap();
+    assert_eq!(
+        inverted, 0,
+        "join!(store, remove) left the message stored in {inverted}/{ORDER_ROUNDS} rounds"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_store_then_awaited_remove_ends_removed() {
+    let inverted = tokio::spawn(dropped_store_then_awaited_remove_rounds())
+        .await
+        .unwrap();
+    assert_eq!(inverted, 0, "a dropped store then an awaited remove left the message stored in {inverted}/{ORDER_ROUNDS} rounds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_dropped_while_waiting_for_the_write_lock_is_not_applied() {
+    let (storage, inner, ctl) = setup();
+    storage.store_retained(TOPIC, msg(b"v1")).await.unwrap();
+    ctl.pause_store.store(true, Ordering::SeqCst);
+    let writer = Arc::clone(&storage);
+    let holder = tokio::spawn(async move { writer.store_retained(TOPIC, msg(b"v2")).await });
+    ctl.paused.notified().await;
+    ctl.pause_store.store(false, Ordering::SeqCst);
+    poll_once_and_drop(storage.remove_retained(TOPIC));
+    ctl.resume.notify_one();
+    holder.await.unwrap().unwrap();
+    storage
+        .store_retained(
+            "barrier",
+            RetainedMessage::new(PublishPacket::new("barrier", &b"b"[..], QoS::AtMostOnce)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached(&storage).await, vec![b"v2".to_vec()]);
+    assert_eq!(stored(&inner).await, vec![b"v2".to_vec()]);
+}

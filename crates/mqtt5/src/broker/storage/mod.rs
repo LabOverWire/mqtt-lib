@@ -662,10 +662,9 @@ impl<B: StorageBackend + 'static> Storage<B> {
     pub async fn store_retained(&self, topic: &str, message: RetainedMessage) -> Result<()> {
         let backend = Arc::clone(&self.backend);
         let cache = Arc::clone(&self.retained_cache);
-        let writes = Arc::clone(&self.retained_writes);
+        let write = Arc::clone(&self.retained_writes).lock_owned().await;
         let topic = topic.to_string();
         Self::run_retained_write(tokio::spawn(async move {
-            let write = writes.lock_owned().await;
             backend
                 .store_retained_message(&topic, message.clone())
                 .await?;
@@ -728,10 +727,9 @@ impl<B: StorageBackend + 'static> Storage<B> {
     pub async fn remove_retained(&self, topic: &str) -> Result<()> {
         let backend = Arc::clone(&self.backend);
         let cache = Arc::clone(&self.retained_cache);
-        let writes = Arc::clone(&self.retained_writes);
+        let write = Arc::clone(&self.retained_writes).lock_owned().await;
         let topic = topic.to_string();
         Self::run_retained_write(tokio::spawn(async move {
-            let write = writes.lock_owned().await;
             backend.remove_retained_message(&topic).await?;
             cache.write().await.remove(&topic);
             drop(write);
