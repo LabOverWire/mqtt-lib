@@ -871,3 +871,65 @@ async fn a_subscribe_dropped_before_its_suback_is_unsubscribed_on_its_flow() {
 async fn an_acknowledged_subscribe_is_unsubscribed_on_its_flow() {
     assert_eq!(subscribe_then_unsubscribe(false).await, (1, 0));
 }
+
+async fn refused_over_tcp_then_unsubscribed_over_quic(drop_before_suback: bool) -> (usize, usize) {
+    let (shutdown, quic, tcp, router) = launch_limited_broker(1000, 1).await;
+    let quic_url = format!("quic://{quic}");
+    let tcp_url = format!("mqtt://{tcp}");
+    let id = format!("resume-{}", Ulid::new());
+    let client = flow_header_client(&id, StreamStrategy::DataPerTopic).await;
+    Box::pin(client.connect_with_options(&quic_url, options(&id, true)))
+        .await
+        .expect("quic connect");
+    client.subscribe("keep/x", |_| {}).await.expect("subscribe");
+    client.disconnect().await.expect("disconnect");
+
+    let resumed = Box::pin(client.connect_with_options(&tcp_url, options(&id, false)))
+        .await
+        .expect("tcp resume");
+    assert!(resumed.session_present);
+    let mut again = Box::pin(client.subscribe("keep/x", |_| {}));
+    assert!(!ready_after_one_poll(&mut again).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    if drop_before_suback {
+        drop(again);
+    } else {
+        assert!(again.await.is_err());
+    }
+    let after_tcp = router.subscription_count_for_client(&id).await;
+    client.disconnect().await.expect("disconnect 2");
+
+    let resumed = Box::pin(client.connect_with_options(&quic_url, options(&id, false)))
+        .await
+        .expect("quic resume");
+    assert!(resumed.session_present);
+    client.unsubscribe("keep/x").await.ok();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let left = router.subscription_count_for_client(&id).await;
+    tracing::info!(
+        drop_before_suback,
+        after_tcp,
+        left,
+        "refused over tcp, unsubscribed over quic"
+    );
+    client.disconnect().await.ok();
+    shutdown.shutdown();
+    (after_tcp, left)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_subscribe_dropped_before_its_suback_leaves_the_flow_subscription_unsubscribable()
+{
+    assert_eq!(
+        refused_over_tcp_then_unsubscribed_over_quic(true).await,
+        (1, 0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_awaited_refused_subscribe_leaves_the_flow_subscription_unsubscribable() {
+    assert_eq!(
+        refused_over_tcp_then_unsubscribed_over_quic(false).await,
+        (1, 0)
+    );
+}
