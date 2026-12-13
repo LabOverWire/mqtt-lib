@@ -296,10 +296,11 @@ impl Default for WasmBrokerConfig {
 fn resource_limits_from(config: &BrokerConfig) -> ResourceLimits {
     ResourceLimits {
         max_connections: config.max_clients,
+        max_connections_per_ip: config.max_clients,
         max_message_rate_per_client: config.max_message_rate_per_client,
         max_bandwidth_per_client: config.max_bandwidth_per_client,
+        max_connection_rate: 10_000,
         rate_limit_window: Duration::from_secs(1),
-        ..Default::default()
     }
 }
 
@@ -3928,5 +3929,136 @@ mod tests {
         let accepted = connected(&broker, connect_options("rate-accepted", true, 0)).await;
         assert_eq!(connections_reach(&broker, 1).await, (1, 1));
         drop(accepted);
+    }
+
+    fn max_clients_config(max_clients: u32) -> WasmBrokerConfig {
+        let mut config = WasmBrokerConfig::new();
+        config.set_allow_anonymous(true);
+        config.set_max_clients(max_clients);
+        config
+    }
+
+    fn max_clients_broker(max_clients: u32) -> WasmBroker {
+        WasmBroker::with_config(max_clients_config(max_clients)).unwrap()
+    }
+
+    async fn refused_port(broker: &WasmBroker, client_id: &str) -> (bool, Vec<u8>) {
+        let client = Client::open(broker.create_client_port().unwrap());
+        let closed = Rc::new(std::cell::Cell::new(false));
+        let closed_in = Rc::clone(&closed);
+        let on_close = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+            closed_in.set(true);
+        });
+        client
+            .port
+            .add_event_listener_with_callback("close", on_close.as_ref().unchecked_ref())
+            .unwrap();
+        on_close.forget();
+        client.send(&ConnectPacket::new(connect_options(client_id, true, 0)));
+        for _ in 0..300 {
+            if closed.get() {
+                break;
+            }
+            sleep(10).await;
+        }
+        (closed.get(), client.received())
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_one_closes_a_second_client_port_without_connack() {
+        let broker = max_clients_broker(1);
+        let first = connected(&broker, connect_options("max-clients-first", true, 0)).await;
+        let (closed, received) = refused_port(&broker, "max-clients-second").await;
+        assert!(closed, "the refused client port was not closed");
+        assert!(
+            received.is_empty(),
+            "refused client with maxClients 1 got: {received:?}"
+        );
+        assert_eq!(connections_reach(&broker, 1).await, (1, 1));
+        drop(first);
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_two_accepts_a_second_client() {
+        let broker = max_clients_broker(2);
+        let first = connected(&broker, connect_options("max-clients-first", true, 0)).await;
+        let second = connected(&broker, connect_options("max-clients-second", true, 0)).await;
+        assert_eq!(connections_reach(&broker, 2).await, (2, 2));
+        drop((first, second));
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_zero_closes_every_client_port() {
+        let broker = max_clients_broker(0);
+        let (closed, received) = refused_port(&broker, "max-clients-zero").await;
+        assert!(closed, "the client port was not closed with maxClients 0");
+        assert!(
+            received.is_empty(),
+            "client with maxClients 0 got: {received:?}"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_raised_at_runtime_admits_another_client() {
+        let broker = max_clients_broker(1);
+        let first = connected(&broker, connect_options("max-clients-raise-1", true, 0)).await;
+        broker.update_config(max_clients_config(2)).unwrap();
+        let second = connected(&broker, connect_options("max-clients-raise-2", true, 0)).await;
+        let (closed, received) = refused_port(&broker, "max-clients-raise-3").await;
+        assert!(
+            closed,
+            "a third client port was not closed with maxClients 2"
+        );
+        assert!(received.is_empty(), "third client got: {received:?}");
+        drop((first, second));
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_lowered_at_runtime_refuses_a_new_client() {
+        let broker = max_clients_broker(3);
+        let first = connected(&broker, connect_options("max-clients-lower-1", true, 0)).await;
+        let second = connected(&broker, connect_options("max-clients-lower-2", true, 0)).await;
+        broker.update_config(max_clients_config(2)).unwrap();
+        let (closed, received) = refused_port(&broker, "max-clients-lower-3").await;
+        assert!(
+            closed,
+            "a third client port was not closed with maxClients 2"
+        );
+        assert!(received.is_empty(), "third client got: {received:?}");
+        assert_eq!(connections_reach(&broker, 2).await, (2, 2));
+        drop((first, second));
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_slot_is_freed_when_a_client_disconnects() {
+        let broker = max_clients_broker(1);
+        let first = connected(&broker, connect_options("max-clients-leaving", true, 0)).await;
+        first.send(&DisconnectPacket::new(ReasonCode::Success));
+        first.port.close();
+        assert_eq!(connections_reach(&broker, 0).await, (0, 0));
+        let second = start_connect(&broker, connect_options("max-clients-joining", true, 0));
+        let connack = second.wait_for(4).await;
+        assert_eq!(
+            connack.get(3),
+            Some(&0x00),
+            "CONNACK after the first client left: {connack:?}"
+        );
+        assert_eq!(connections_reach(&broker, 1).await, (1, 1));
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_is_not_capped_by_the_per_address_limit() {
+        let broker = max_clients_broker(102);
+        let mut clients = Vec::new();
+        for index in 0..101 {
+            clients.push(
+                connected(
+                    &broker,
+                    connect_options(&format!("max-clients-{index}"), true, 0),
+                )
+                .await,
+            );
+        }
+        assert_eq!(connections_reach(&broker, 101).await, (101, 101));
     }
 }
