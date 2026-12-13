@@ -25,7 +25,7 @@ use rand::RngExt;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
@@ -703,7 +703,7 @@ pub struct BridgeConnection {
     failing_back: AtomicBool,
     /// Failbacks in a row that ended on a backup again, each doubling the wait before the next
     failed_failbacks: AtomicU32,
-    configuration_error_in_round: AtomicBool,
+    error_precedence: Mutex<ErrorPrecedence>,
     /// Message counters for stats
     messages_sent: Arc<AtomicU64>,
     messages_received: Arc<AtomicU64>,
@@ -725,6 +725,45 @@ pub struct BridgeConnection {
     session_present: AtomicBool,
     server_disconnect: Arc<Mutex<Option<ReasonCode>>>,
     watching_disconnects: AtomicBool,
+}
+
+#[derive(Default)]
+struct ErrorPrecedence {
+    configuration_error_shown: bool,
+    configuration_error_in_round: bool,
+    hidden_error: Option<String>,
+}
+
+impl ErrorPrecedence {
+    fn start_round(&mut self) {
+        self.configuration_error_in_round = false;
+    }
+
+    fn configuration_error(&mut self, error: String) -> Option<String> {
+        if self.configuration_error_in_round {
+            return None;
+        }
+        self.configuration_error_in_round = true;
+        self.configuration_error_shown = true;
+        self.hidden_error = None;
+        Some(error)
+    }
+
+    fn network_error(&mut self, error: String) -> Option<String> {
+        if self.configuration_error_shown {
+            self.hidden_error = Some(error);
+            return None;
+        }
+        Some(error)
+    }
+
+    fn finish_failed_round(&mut self) -> Option<String> {
+        if self.configuration_error_in_round || !self.configuration_error_shown {
+            return None;
+        }
+        self.configuration_error_shown = false;
+        self.hidden_error.take()
+    }
 }
 
 impl Drop for BridgeConnection {
@@ -759,7 +798,7 @@ impl BridgeConnection {
             failback: Arc::new(Notify::new()),
             failing_back: AtomicBool::new(false),
             failed_failbacks: AtomicU32::new(0),
-            configuration_error_in_round: AtomicBool::new(false),
+            error_precedence: Mutex::new(ErrorPrecedence::default()),
             messages_sent: Arc::new(AtomicU64::new(0)),
             messages_received: Arc::new(AtomicU64::new(0)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
@@ -1289,8 +1328,7 @@ impl BridgeConnection {
         options: &ConnectOptions,
     ) -> Result<(ConnectedBroker, Vec<BridgeProtocol>)> {
         let max_retries = self.config.connection_retries.max(1);
-        self.configuration_error_in_round
-            .store(false, Ordering::Relaxed);
+        self.error_precedence().start_round();
 
         for attempt in 1..=max_retries {
             if let Ok(broker) = self
@@ -1329,6 +1367,11 @@ impl BridgeConnection {
                     .collect();
                 return Ok((broker, tried));
             }
+        }
+
+        let unhidden = self.error_precedence().finish_failed_round();
+        if let Some(error) = unhidden {
+            self.stats.write().await.last_error = Some(error);
         }
 
         Err(BridgeError::ConnectionFailed(format!(
@@ -2042,6 +2085,7 @@ impl BridgeConnection {
         stats.connected = true;
         stats.connected_since = Some(Instant::now());
         stats.last_error = None;
+        *self.error_precedence() = ErrorPrecedence::default();
         stats.current_broker = Some(address.to_string());
         stats.on_primary = matches!(broker, ConnectedBroker::Primary);
 
@@ -2050,19 +2094,29 @@ impl BridgeConnection {
 
     /// Updates stats when an error occurs
     async fn update_error_stats(&self, error: String) {
+        let shown = self.error_precedence().network_error(error);
+        self.record_error(shown).await;
+    }
+
+    async fn update_configuration_error_stats(&self, error: String) {
+        let shown = self.error_precedence().configuration_error(error);
+        self.record_error(shown).await;
+    }
+
+    async fn record_error(&self, shown: Option<String>) {
         let mut stats = self.stats.write().await;
         stats.connected = false;
         self.link.send_replace(false);
         stats.connected_since = None;
-        if !self.configuration_error_in_round.load(Ordering::Relaxed) {
+        if let Some(error) = shown {
             stats.last_error = Some(error);
         }
     }
 
-    async fn update_configuration_error_stats(&self, error: String) {
-        self.update_error_stats(error).await;
-        self.configuration_error_in_round
-            .store(true, Ordering::Relaxed);
+    fn error_precedence(&self) -> MutexGuard<'_, ErrorPrecedence> {
+        self.error_precedence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Gets current statistics
