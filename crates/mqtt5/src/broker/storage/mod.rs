@@ -37,8 +37,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use tokio::sync::RwLock;
+use std::sync::Arc;
+use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
 
 /// MQTT v5 publish properties extracted from a `PublishPacket` for storage.
@@ -615,50 +615,13 @@ pub trait StorageBackend: Send + Sync {
     }
 }
 
-struct PendingRetainedWrite<'a> {
-    unsettled: &'a Mutex<HashSet<String>>,
-    topic: &'a str,
-    finished: bool,
-}
-
-impl<'a> PendingRetainedWrite<'a> {
-    fn new(unsettled: &'a Mutex<HashSet<String>>, topic: &'a str) -> Self {
-        Self {
-            unsettled,
-            topic,
-            finished: false,
-        }
-    }
-
-    fn finish(mut self, applied: bool) {
-        self.finished = true;
-        if applied {
-            self.unsettled
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(self.topic);
-        }
-    }
-}
-
-impl Drop for PendingRetainedWrite<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.unsettled
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(self.topic.to_string());
-        }
-    }
-}
-
 /// In-memory storage for fast access with persistent backing
 pub struct Storage<B: StorageBackend> {
     /// Persistent storage backend
     backend: Arc<B>,
     /// In-memory retained messages cache
     retained_cache: Arc<RwLock<HashMap<String, RetainedMessage>>>,
-    unsettled_retained: Mutex<HashSet<String>>,
+    retained_writes: Arc<Mutex<()>>,
     /// In-memory sessions cache
     sessions_cache: Arc<RwLock<HashMap<String, ClientSession>>>,
     /// Sessions that need to be flushed to backend (write-behind)
@@ -673,7 +636,7 @@ impl<B: StorageBackend + 'static> Storage<B> {
         Self {
             backend: Arc::new(backend),
             retained_cache: Arc::new(RwLock::new(HashMap::new())),
-            unsettled_retained: Mutex::new(HashSet::new()),
+            retained_writes: Arc::new(Mutex::new(())),
             sessions_cache: Arc::new(RwLock::new(HashMap::new())),
             dirty_sessions: Arc::new(RwLock::new(HashSet::new())),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -685,12 +648,10 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails to load retained messages.
     pub async fn initialize(&self) -> Result<()> {
-        let mut cache = self.retained_cache.write().await;
+        let writes = self.retained_writes.lock().await;
         let retained_messages = self.backend.get_all_retained_messages().await?;
-        for (topic, msg) in retained_messages {
-            cache.insert(topic, msg);
-        }
-
+        self.retained_cache.write().await.extend(retained_messages);
+        drop(writes);
         Ok(())
     }
 
@@ -699,21 +660,30 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails to persist the message.
     pub async fn store_retained(&self, topic: &str, message: RetainedMessage) -> Result<()> {
-        let mut cache = self.retained_cache.write().await;
-        let pending = PendingRetainedWrite::new(&self.unsettled_retained, topic);
-        let stored = self
-            .backend
-            .store_retained_message(topic, message.clone())
-            .await;
-        pending.finish(stored.is_ok());
-        stored?;
-        cache.insert(topic.to_string(), message);
-        Ok(())
+        let backend = Arc::clone(&self.backend);
+        let cache = Arc::clone(&self.retained_cache);
+        let writes = Arc::clone(&self.retained_writes);
+        let topic = topic.to_string();
+        Self::run_retained_write(tokio::spawn(async move {
+            let write = writes.lock_owned().await;
+            backend
+                .store_retained_message(&topic, message.clone())
+                .await?;
+            cache.write().await.insert(topic, message);
+            drop(write);
+            Ok(())
+        }))
+        .await
+    }
+
+    async fn run_retained_write(task: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+        task.await.map_err(|e| {
+            crate::error::MqttError::Io(format!("Retained message write task failed: {e}"))
+        })?
     }
 
     /// Get retained message
     pub async fn get_retained(&self, topic: &str) -> Option<RetainedMessage> {
-        self.settle_cancelled_retained().await;
         let cache_result = self.retained_cache.read().await.get(topic).cloned();
 
         if let Some(msg) = cache_result {
@@ -731,19 +701,24 @@ impl<B: StorageBackend + 'static> Storage<B> {
             return None;
         }
 
-        let mut cache = self.retained_cache.write().await;
-        if let Some(current) = cache.get(topic) {
+        let writes = self.retained_writes.lock().await;
+        if let Some(current) = self.retained_cache.read().await.get(topic) {
             return Some(current)
                 .filter(|current| !current.is_expired())
                 .cloned();
         }
-        match self.backend.get_retained_message(topic).await {
+        let loaded = match self.backend.get_retained_message(topic).await {
             Ok(Some(msg)) if !msg.is_expired() => {
-                cache.insert(topic.to_string(), msg.clone());
+                self.retained_cache
+                    .write()
+                    .await
+                    .insert(topic.to_string(), msg.clone());
                 Some(msg)
             }
             _ => None,
-        }
+        };
+        drop(writes);
+        loaded
     }
 
     /// Remove retained message.
@@ -751,39 +726,18 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails to remove the message.
     pub async fn remove_retained(&self, topic: &str) -> Result<()> {
-        let mut cache = self.retained_cache.write().await;
-        let pending = PendingRetainedWrite::new(&self.unsettled_retained, topic);
-        let removed = self.backend.remove_retained_message(topic).await;
-        pending.finish(removed.is_ok());
-        removed?;
-        cache.remove(topic);
-        Ok(())
-    }
-
-    async fn settle_cancelled_retained(&self) {
-        if self.unsettled_topics().is_empty() {
-            return;
-        }
-        let mut cache = self.retained_cache.write().await;
-        let topics = self.unsettled_topics().clone();
-        for topic in topics {
-            match self.backend.get_retained_message(&topic).await {
-                Ok(stored) => {
-                    match stored.filter(|message| !message.is_expired()) {
-                        Some(message) => cache.insert(topic.clone(), message),
-                        None => cache.remove(&topic),
-                    };
-                    self.unsettled_topics().remove(&topic);
-                }
-                Err(e) => warn!("Failed to reload retained message for {topic}: {e}"),
-            }
-        }
-    }
-
-    fn unsettled_topics(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
-        self.unsettled_retained
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let backend = Arc::clone(&self.backend);
+        let cache = Arc::clone(&self.retained_cache);
+        let writes = Arc::clone(&self.retained_writes);
+        let topic = topic.to_string();
+        Self::run_retained_write(tokio::spawn(async move {
+            let write = writes.lock_owned().await;
+            backend.remove_retained_message(&topic).await?;
+            cache.write().await.remove(&topic);
+            drop(write);
+            Ok(())
+        }))
+        .await
     }
 
     /// Get retained messages matching topic filter
@@ -793,7 +747,6 @@ impl<B: StorageBackend + 'static> Storage<B> {
     ) -> Vec<(String, RetainedMessage)> {
         use crate::validation::topic_matches_filter;
 
-        self.settle_cancelled_retained().await;
         self.retained_cache
             .read()
             .await
