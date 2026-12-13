@@ -729,7 +729,8 @@ pub struct BridgeConnection {
 
 #[derive(Default)]
 struct ErrorPrecedence {
-    configuration_error_shown: bool,
+    attempting: BridgeProtocol,
+    configuration_error_from: Option<BridgeProtocol>,
     configuration_error_in_round: bool,
     hidden_error: Option<String>,
 }
@@ -739,30 +740,41 @@ impl ErrorPrecedence {
         self.configuration_error_in_round = false;
     }
 
+    fn attempt(&mut self, protocol: BridgeProtocol) {
+        self.attempting = protocol;
+    }
+
     fn configuration_error(&mut self, error: String) -> Option<String> {
         if self.configuration_error_in_round {
             return None;
         }
         self.configuration_error_in_round = true;
-        self.configuration_error_shown = true;
+        self.configuration_error_from = Some(self.attempting);
         self.hidden_error = None;
         Some(error)
     }
 
     fn network_error(&mut self, error: String) -> Option<String> {
-        if self.configuration_error_shown {
-            self.hidden_error = Some(error);
-            return None;
+        match self.configuration_error_from {
+            Some(from) if self.configuration_error_in_round || from != self.attempting => {
+                self.hidden_error = Some(error);
+                None
+            }
+            _ => {
+                self.configuration_error_from = None;
+                self.hidden_error = None;
+                Some(error)
+            }
         }
-        Some(error)
     }
 
     fn finish_failed_round(&mut self) -> Option<String> {
-        if self.configuration_error_in_round || !self.configuration_error_shown {
+        if self.configuration_error_in_round {
             return None;
         }
-        self.configuration_error_shown = false;
-        self.hidden_error.take()
+        self.configuration_error_from
+            .take()
+            .and_then(|_| self.hidden_error.take())
     }
 }
 
@@ -1308,6 +1320,7 @@ impl BridgeConnection {
         protocol: BridgeProtocol,
         options: &ConnectOptions,
     ) -> Result<ConnectedBroker> {
+        self.error_precedence().attempt(protocol);
         match protocol {
             BridgeProtocol::Tcp => {
                 if self.config.use_tls {
