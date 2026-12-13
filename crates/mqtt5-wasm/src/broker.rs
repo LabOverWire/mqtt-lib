@@ -296,10 +296,11 @@ impl Default for WasmBrokerConfig {
 fn resource_limits_from(config: &BrokerConfig) -> ResourceLimits {
     ResourceLimits {
         max_connections: config.max_clients,
+        max_connections_per_ip: config.max_clients,
         max_message_rate_per_client: config.max_message_rate_per_client,
         max_bandwidth_per_client: config.max_bandwidth_per_client,
+        max_connection_rate: 10_000,
         rate_limit_window: Duration::from_secs(1),
-        ..Default::default()
     }
 }
 
@@ -3928,5 +3929,77 @@ mod tests {
         let accepted = connected(&broker, connect_options("rate-accepted", true, 0)).await;
         assert_eq!(connections_reach(&broker, 1).await, (1, 1));
         drop(accepted);
+    }
+
+    fn max_clients_broker(max_clients: u32) -> WasmBroker {
+        let mut config = WasmBrokerConfig::new();
+        config.set_allow_anonymous(true);
+        config.set_max_clients(max_clients);
+        WasmBroker::with_config(config).unwrap()
+    }
+
+    async fn second_connack(max_clients: u32) -> (Vec<u8>, (usize, usize)) {
+        let broker = max_clients_broker(max_clients);
+        let first = connected(&broker, connect_options("max-clients-first", true, 0)).await;
+        let second = start_connect(&broker, connect_options("max-clients-second", true, 0));
+        let connack = second.wait_for(4).await;
+        let expected = usize::min(2, max_clients as usize);
+        let counts = connections_reach(&broker, expected).await;
+        drop(first);
+        (connack, counts)
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_one_refuses_a_second_client_without_connack() {
+        let (connack, counts) = second_connack(1).await;
+        assert!(
+            connack.is_empty(),
+            "second client with maxClients 1 got: {connack:?}"
+        );
+        assert_eq!(counts, (1, 1));
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_two_accepts_a_second_client() {
+        let (connack, counts) = second_connack(2).await;
+        assert_eq!(
+            connack.get(3),
+            Some(&0x00),
+            "second CONNACK with maxClients 2: {connack:?}"
+        );
+        assert_eq!(counts, (2, 2));
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_slot_is_freed_when_a_client_disconnects() {
+        let broker = max_clients_broker(1);
+        let first = connected(&broker, connect_options("max-clients-leaving", true, 0)).await;
+        first.send(&DisconnectPacket::new(ReasonCode::Success));
+        first.port.close();
+        assert_eq!(connections_reach(&broker, 0).await, (0, 0));
+        let second = start_connect(&broker, connect_options("max-clients-joining", true, 0));
+        let connack = second.wait_for(4).await;
+        assert_eq!(
+            connack.get(3),
+            Some(&0x00),
+            "CONNACK after the first client left: {connack:?}"
+        );
+        assert_eq!(connections_reach(&broker, 1).await, (1, 1));
+    }
+
+    #[wasm_bindgen_test]
+    async fn max_clients_is_not_capped_by_the_per_address_limit() {
+        let broker = max_clients_broker(102);
+        let mut clients = Vec::new();
+        for index in 0..101 {
+            clients.push(
+                connected(
+                    &broker,
+                    connect_options(&format!("max-clients-{index}"), true, 0),
+                )
+                .await,
+            );
+        }
+        assert_eq!(connections_reach(&broker, 101).await, (101, 101));
     }
 }
