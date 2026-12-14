@@ -814,6 +814,7 @@ impl ClientHandler {
     #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
     async fn write_publish_bytes(&mut self, topic: &str, qos: QoS) -> Result<()> {
         use crate::broker::config::ServerDeliveryStrategy;
+        use crate::broker::server_stream_manager::Delivery;
 
         if let Some(conn) = self.quic_connection.clone() {
             if self.pending_target_flow.is_none()
@@ -826,13 +827,21 @@ impl ClientHandler {
                 None => self.build_server_stream_manager(conn),
             };
             let manager = self.server_stream_manager.insert(manager);
-            match self.pending_target_flow {
+            let delivery = match self.pending_target_flow {
                 Some(flow_id) => {
                     manager
                         .write_publish_to_flow(flow_id, &self.write_buffer)
-                        .await
+                        .await?
                 }
-                None => manager.write_publish(topic, &self.write_buffer, qos).await,
+                None => {
+                    manager
+                        .write_publish(topic, &self.write_buffer, qos)
+                        .await?
+                }
+            };
+            match delivery {
+                Delivery::Sent => Ok(()),
+                Delivery::UseControlStream => self.transport.write(&self.write_buffer).await,
             }
         } else {
             self.transport.write(&self.write_buffer).await

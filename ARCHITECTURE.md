@@ -232,7 +232,9 @@ graph LR
 
 ### Stream Strategies
 
-Three strategies control how MQTT packets map to QUIC streams. **ControlOnly** uses a single bidirectional stream (traditional MQTT behavior). **DataPerPublish** opens a new stream per QoS 1/2 publish for maximum parallelism. **DataPerTopic** pools streams by topic with LRU caching for topic isolation without per-message overhead. `DataPerSubscription` is deprecated (architecturally identical to `DataPerTopic`).
+Three strategies control how MQTT packets map to QUIC streams. **ControlOnly** uses a single bidirectional stream (traditional MQTT behavior). **DataPerPublish** opens a new stream per QoS 1/2 publish for maximum parallelism. **DataPerTopic** gives each of the first 100 topics its own stream and shares those streams among later topics by hash, using the control stream when the peer's stream limit allows no new one, for topic isolation without per-message overhead. `DataPerSubscription` is deprecated (architecturally identical to `DataPerTopic`).
+
+The broker's `ServerDeliveryStrategy::PerTopic` gives each of the first 100 topics on a connection its own server stream for the life of the connection and shares those streams among later topics by hash. A topic or flow whose stream the subscriber's limit does not allow is sent on the control stream.
 
 ### Connection Migration
 
