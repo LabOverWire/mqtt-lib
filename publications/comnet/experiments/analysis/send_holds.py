@@ -83,11 +83,11 @@ def data_sends(packets, port):
     )
 
 
-def clock_lag(arrivals, send_times):
-    after = np.searchsorted(send_times, arrivals - LAG_SEARCH_NS)
+def clock_lag(arrivals, send_times, search_ns=LAG_SEARCH_NS):
+    after = np.searchsorted(send_times, arrivals - search_ns)
     after = after[after < len(send_times)]
     lags = send_times[after] - arrivals[: len(after)]
-    return int(np.median(lags[np.abs(lags) <= LAG_SEARCH_NS]))
+    return int(np.median(lags[np.abs(lags) <= search_ns]))
 
 
 def send_holds(arrivals, send_times, send_sizes):
