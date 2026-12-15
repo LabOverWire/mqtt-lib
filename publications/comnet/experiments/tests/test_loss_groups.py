@@ -24,3 +24,9 @@ def test_topics_delayed_in_one_burst_form_one_group():
 
 def test_no_delay_gives_no_group():
     assert loss_groups.spiking_topics_by_burst(trace(set()), 4) == {}
+
+
+def test_bursts_queued_behind_a_delayed_burst_are_not_counted_again():
+    delayed = {(60, 0), (60, 1), (61, 0), (61, 1), (62, 1), (70, 3)}
+    bursts = loss_groups.spiking_topics_by_burst(trace(delayed), 4)
+    assert loss_groups.first_bursts(bursts) == {60: {0, 1}, 70: {3}}

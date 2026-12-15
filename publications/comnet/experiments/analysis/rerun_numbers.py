@@ -42,6 +42,7 @@ SECTIONS = [
             "holemqx",
             "holpayload",
             "holpackets",
+            "payloadpackets",
             "payload",
         ],
     ),

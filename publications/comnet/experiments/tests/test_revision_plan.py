@@ -24,6 +24,7 @@ ROWS_PER_GROUP = {
     "holemqx": 100,
     "holpayload": 240,
     "holpackets": 27,
+    "payloadpackets": 21,
     "tput": 175,
     "tputmethod": 150,
     "tputwindow": 180,
@@ -34,6 +35,7 @@ DEFAULT_RUNS = {phase: 5 for phase in ROWS_PER_GROUP} | {
     "holsweep": 4,
     "limits": 4,
     "holpackets": 3,
+    "payloadpackets": 3,
 }
 EXPERIMENT_DIRS = {
     "holref": "02j_holref_g1",
@@ -42,6 +44,7 @@ EXPERIMENT_DIRS = {
     "holemqx": "02m_holemqx_g1",
     "holpayload": "02n_holpayload_g1",
     "holpackets": "02o_holpackets_g1",
+    "payloadpackets": "02p_payloadpackets_g1",
     "tput": "03k_tput_g1",
     "tputmethod": "03l_tputmethod_g1",
     "tputwindow": "03m_tputwindow_g1",
@@ -120,11 +123,17 @@ def test_default_plan_has_expected_rows_and_each_cell_once_per_run(phase):
     assert len(rows) == ROWS_PER_GROUP[phase]
     assert [row["order"] for row in rows] == list(range(1, len(rows) + 1))
     per_cell = Counter(cell_of(row) for row in rows)
-    assert set(per_cell.values()) == {runs}
-    assert len(per_cell) * runs == len(rows)
+    repeats = {
+        str(size): count for size, count in PLAN.PHASE_REPEATS.get(phase, {}).items()
+    }
+    assert all(
+        count == runs * repeats.get(key[CELL_KEYS.index("payload")], 1)
+        for key, count in per_cell.items()
+    )
     per_run = Counter((cell_of(row), row["run"]) for row in rows)
     assert set(per_run.values()) == {1}
-    assert {row["run"] for row in rows} == set(range(1, runs + 1))
+    most_runs = runs * max(repeats.values(), default=1)
+    assert {row["run"] for row in rows} == set(range(1, most_runs + 1))
 
 
 @pytest.mark.parametrize("phase", sorted(ROWS_PER_GROUP))
@@ -144,7 +153,8 @@ def test_groups_share_content_and_differ_in_order(phase):
 def test_runs_override_scales_every_cell(phase):
     rows = PLAN.build(phase, 2, 1, 2)
     assert len(rows) * DEFAULT_RUNS[phase] == ROWS_PER_GROUP[phase] * 2
-    assert set(Counter(cell_of(row) for row in rows).values()) == {2}
+    counts = set(Counter(cell_of(row) for row in rows).values())
+    assert counts == ({2, 10} if phase == "payloadpackets" else {2})
 
 
 def test_existing_fixed_run_plans_keep_their_size():
@@ -765,6 +775,19 @@ def test_only_tputmethod_and_payload_leave_the_router_mode():
             assert modes == {"legacy", "tbf", "single"}
         else:
             assert modes == {"router"}
+
+
+def test_payloadpackets_runs_4kb_five_times_as_often():
+    rows = PLAN.build("payloadpackets", 1, 1)
+    runs = {}
+    for row in rows:
+        runs.setdefault(row["payload"], []).append(row["run"])
+    assert {size: sorted(numbers) for size, numbers in runs.items()} == {
+        64: [1, 2, 3],
+        1024: [1, 2, 3],
+        4096: list(range(1, 16)),
+    }
+    assert {row["config"] for row in rows} == {"quic-ptopic"}
 
 
 def test_dry_run_holpayload_keeps_the_byte_rate(tmp_path):

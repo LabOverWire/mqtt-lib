@@ -11,7 +11,7 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 source "$(dirname "${BASH_SOURCE[0]}")/common_parallel.sh"
 
-: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|holpackets|tput|tputmethod|tputwindow|limits|connlat}"
+: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|tput|tputmethod|tputwindow|limits|connlat}"
 : "${ROUTER_IP:?Set ROUTER_IP in group${GROUP}.env}"
 : "${ROUTER_HOP_US:?Set ROUTER_HOP_US (measured router one-way delay, microseconds) in group${GROUP}.env}"
 : "${PUB_INTERNAL_IP:?Set PUB_INTERNAL_IP in group${GROUP}.env}"
@@ -26,7 +26,13 @@ RESULTS_DIR="${ROOT_DIR}/results-v5"
 PLAN_RUNS=""
 param_phase() {
     case "$1" in
-        holref|holsweep|holrto|holemqx|holpayload|holpackets|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
+        holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+capture_phase() {
+    case "$1" in
+        holpackets|payloadpackets) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -58,6 +64,7 @@ case "$PHASE" in
     holemqx) EXPERIMENT="02m_holemqx_g${GROUP}" ;;
     holpayload) EXPERIMENT="02n_holpayload_g${GROUP}" ;;
     holpackets) EXPERIMENT="02o_holpackets_g${GROUP}" ;;
+    payloadpackets) EXPERIMENT="02p_payloadpackets_g${GROUP}" ;;
     tput) EXPERIMENT="03k_tput_g${GROUP}" ;;
     tputmethod) EXPERIMENT="03l_tputmethod_g${GROUP}" ;;
     tputwindow) EXPERIMENT="03m_tputwindow_g${GROUP}" ;;
@@ -636,7 +643,7 @@ run_line() {
         broker_kind="emqx"
         broker_flags="emqx"
     fi
-    if [[ "$config" == quic-* ]] && { [ "$phase" = "holref" ] || [ "$phase" = "limits" ] || [ "$phase" = "holpackets" ]; }; then
+    if [[ "$config" == quic-* ]] && { [ "$phase" = "holref" ] || [ "$phase" = "limits" ] || capture_phase "$phase"; }; then
         quic_stats=1
     fi
     if [ "$phase" = "holrto" ]; then
@@ -721,7 +728,7 @@ run_line() {
     if [ "$tcp_info" = "1" ]; then
         start_sampler
     fi
-    if [ "$phase" = "holpackets" ]; then
+    if capture_phase "$phase"; then
         start_captures || echo "WARN: packet capture start failed ${label}" >&2
     fi
 

@@ -62,6 +62,10 @@ def spiking_topics_by_burst(rows, topics):
     return bursts
 
 
+def first_bursts(bursts):
+    return {seq: topics for seq, topics in bursts.items() if seq - 1 not in bursts}
+
+
 def group_sizes(bursts):
     return collections.Counter(len(topics) for topics in bursts.values())
 
@@ -79,21 +83,28 @@ def read_rows(path):
         ]
 
 
+def shares(sizes):
+    total = sum(sizes.values())
+    return {str(size): sizes[size] / total for size in sorted(sizes)}
+
+
 def summarise(results: Path):
     out = {}
     for name, (pattern, topics) in CASES.items():
         sizes = collections.Counter()
+        first_sizes = collections.Counter()
         runs = 0
         for path in sorted(glob.glob(str(results / f"{pattern}_messages.csv"))):
-            sizes += group_sizes(spiking_topics_by_burst(read_rows(path), topics))
+            bursts = spiking_topics_by_burst(read_rows(path), topics)
+            sizes += group_sizes(bursts)
+            first_sizes += group_sizes(first_bursts(bursts))
             runs += 1
-        total = sum(sizes.values())
         out[name] = {
             "runs": runs,
-            "bursts_with_a_spike": total,
-            "share_by_topics_delayed": {
-                str(size): sizes[size] / total for size in sorted(sizes)
-            },
+            "bursts_with_a_spike": sum(sizes.values()),
+            "share_by_topics_delayed": shares(sizes),
+            "first_bursts": sum(first_sizes.values()),
+            "share_of_first_bursts_by_topics_delayed": shares(first_sizes),
         }
     return out
 

@@ -71,6 +71,7 @@ CONN_CONFIGS = ["conn-tcp", "conn-tls", "conn-quic"]
 CONN_DELAYS_MS = [0, 25, 50, 100, 200]
 HOL_PACKET_CONFIGS = ["quic-ctl", "quic-ptopic", "quic-ppub"]
 HOL_PACKET_RATES = [125, 500, 1000]
+PAYLOAD_PACKET_REPEATS = {64: 1, 1024: 1, 4096: 5}
 PARAM_PHASES = [
     "holref",
     "holsweep",
@@ -78,6 +79,7 @@ PARAM_PHASES = [
     "holemqx",
     "holpayload",
     "holpackets",
+    "payloadpackets",
     "tput",
     "tputmethod",
     "tputwindow",
@@ -96,6 +98,7 @@ DEFAULT_RUNS = {
     "holemqx": 5,
     "holpayload": 5,
     "holpackets": 3,
+    "payloadpackets": 3,
     "tput": 5,
     "tputmethod": 5,
     "tputwindow": 5,
@@ -312,9 +315,10 @@ def cell(mode, config, loss, workload="tput", payload="", **params):
     }
 
 
-def randomized(phase, cells, rng, runs):
+def randomized(phase, cells, rng, runs, repeats=None):
+    repeats = repeats or {}
     rows = []
-    for run in range(1, runs + 1):
+    for block_index in range(runs):
         block = [
             {
                 **row(phase, entry["mode"], entry["config"], entry["loss"], run),
@@ -323,6 +327,8 @@ def randomized(phase, cells, rng, runs):
                 "params": entry["params"],
             }
             for entry in cells
+            for count in [repeats.get(entry["payload"], 1)]
+            for run in range(block_index * count + 1, (block_index + 1) * count + 1)
         ]
         rng.shuffle(block)
         rows += block
@@ -375,6 +381,13 @@ def holpackets_cells():
         cell("router", config, 1, "hol", topics=8, holrate=rate)
         for rate in HOL_PACKET_RATES
         for config in HOL_PACKET_CONFIGS
+    ]
+
+
+def payloadpackets_cells():
+    return [
+        cell("router", "quic-ptopic", 1, "hol", payload=size)
+        for size in PAYLOAD_PACKET_REPEATS
     ]
 
 
@@ -489,12 +502,16 @@ PARAM_CELLS = {
     "holemqx": holemqx_cells,
     "holpayload": holpayload_cells,
     "holpackets": holpackets_cells,
+    "payloadpackets": payloadpackets_cells,
     "tput": tput_cells,
     "tputmethod": tputmethod_cells,
     "tputwindow": tputwindow_cells,
     "limits": limits_cells,
     "connlat": connlat_cells,
 }
+
+
+PHASE_REPEATS = {"payloadpackets": PAYLOAD_PACKET_REPEATS}
 
 
 def default_runs(phase):
@@ -523,7 +540,7 @@ def build(phase, group, block, runs=None):
     }
     for name, cells in PARAM_CELLS.items():
         builders[name] = lambda name=name, cells=cells: randomized(
-            name, cells(), rng, runs
+            name, cells(), rng, runs, PHASE_REPEATS.get(name)
         )
     rows = builders[phase]()
     for index, entry in enumerate(rows, start=1):
