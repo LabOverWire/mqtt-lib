@@ -355,7 +355,7 @@ We publish across several topics at once on one connection and observe each topi
 \begin{figure*}[t]
 \centering
 \includegraphics[width=\textwidth]{Figure_4}
-\caption{Number of other topics delayed together with a delayed topic, beyond chance: (a)~versus topic count at 500\,msg/s and 1\% loss; (b)~versus offered rate at 8 topics and 1\% loss; (c)~versus loss in the reference case. The dashed line is the number that follows for per-topic streams if each loss delays exactly the topics in the lost packet, from packet captures (three runs per case). The dotted line marks all other topics. The 2000\,msg/s cases overload the connection and are not shown. Means with 95\% confidence intervals over 12 runs per case (15 in the reference case).}
+\caption{Number of other topics delayed together with a delayed topic, beyond chance: (a)~versus topic count at 500\,msg/s and 1\% loss; (b)~versus offered rate at 8 topics and 1\% loss; (c)~versus loss in the reference case. The dashed line is the number that follows for per-topic streams if each loss delays exactly the topics in the lost packet, from packet captures (three runs per case). The dotted line is the maximum, reached when every delay hits all the other topics: 7 with 8 topics, and 31 with 32, beyond the axis of~(a). The 2000\,msg/s cases overload the connection and are not shown. Means with 95\% confidence intervals over 12 runs per case (15 in the reference case).}
 \label{fig:hol-excess}
 \end{figure*}
 

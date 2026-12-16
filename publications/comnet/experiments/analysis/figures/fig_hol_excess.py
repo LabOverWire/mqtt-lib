@@ -21,9 +21,14 @@ TOPICS = [2, 4, 8, 16, 32]
 RATES = [125, 250, 500, 1000]
 LOSSES = [1, 2, 5]
 Y_LABEL = "Other topics delayed\nwith a delayed topic"
-ALL_OTHERS_STYLE = {"color": "0.45", "linestyle": ":", "linewidth": 1.0, "zorder": 1}
+MAXIMUM_STYLE = {"color": "0.45", "linestyle": ":", "linewidth": 1.4, "zorder": 1}
 
 CONTENTS_LABEL = "Per-topic, from lost packets' contents"
+MAXIMUM_LABEL = "Maximum (all other topics)"
+LEGEND_ORDER = [TRANSPORT_LABELS[style_key] for _, style_key in HOL_ARMS] + [
+    CONTENTS_LABEL,
+    MAXIMUM_LABEL,
+]
 
 
 def cell(data, config, topics, rate, loss):
@@ -79,30 +84,25 @@ def plot_contents(ax, data, points):
     )
 
 
-def all_others(ax, counts, label_at):
-    ax.plot(range(len(counts)), [count - 1 for count in counts], **ALL_OTHERS_STYLE)
-    ax.annotate(
-        "all others",
-        (label_at, counts[label_at] - 1),
-        xytext=(-4, 4),
-        textcoords="offset points",
-        ha="right",
-        fontsize=8,
-        style="italic",
-        color="0.4",
+def plot_maximum(ax, counts):
+    ax.plot(
+        range(len(counts)),
+        [count - 1 for count in counts],
+        label=MAXIMUM_LABEL,
+        **MAXIMUM_STYLE,
     )
 
 
 def draw(data, output_dir: Path):
     apply_style()
-    fig, (ax_topics, ax_rate, ax_loss) = plt.subplots(1, 3, figsize=(7.0, 2.6))
+    fig, (ax_topics, ax_rate, ax_loss) = plt.subplots(1, 3, figsize=(7.0, 2.8))
     by_topics = [(topics, REFERENCE_RATE, LOSS) for topics in TOPICS]
     by_rate = [(REFERENCE_TOPICS, rate, LOSS) for rate in RATES]
     by_loss = [(REFERENCE_TOPICS, REFERENCE_RATE, loss) for loss in LOSSES]
 
     plot_series(ax_topics, data, "K", by_topics)
     plot_contents(ax_topics, data, by_topics)
-    all_others(ax_topics, TOPICS, 3)
+    plot_maximum(ax_topics, TOPICS)
     ax_topics.set_xlabel(f"(a)  Topics\n{REFERENCE_RATE} msg/s, {LOSS}% loss")
     ax_topics.set_ylabel(Y_LABEL)
     ax_topics.set_xticklabels([str(t) for t in TOPICS])
@@ -110,7 +110,7 @@ def draw(data, output_dir: Path):
 
     plot_series(ax_rate, data, "K", by_rate)
     plot_contents(ax_rate, data, by_rate)
-    all_others(ax_rate, [REFERENCE_TOPICS] * len(RATES), 1)
+    plot_maximum(ax_rate, [REFERENCE_TOPICS] * len(RATES))
     ax_rate.set_xlabel(
         f"(b)  Offered rate (msg/s)\n{REFERENCE_TOPICS} topics, {LOSS}% loss"
     )
@@ -119,7 +119,7 @@ def draw(data, output_dir: Path):
 
     plot_series(ax_loss, data, "K", by_loss)
     plot_contents(ax_loss, data, by_loss)
-    all_others(ax_loss, [REFERENCE_TOPICS] * len(LOSSES), 1)
+    plot_maximum(ax_loss, [REFERENCE_TOPICS] * len(LOSSES))
     ax_loss.set_xlabel(
         f"(c)  Packet loss (%)\n{REFERENCE_TOPICS} topics, {REFERENCE_RATE} msg/s"
     )
@@ -127,19 +127,19 @@ def draw(data, output_dir: Path):
     ax_loss.set_ylim(0, 8)
 
     entries = list(zip(*ax_topics.get_legend_handles_labels()))
-    entries.sort(key=lambda entry: entry[1] == CONTENTS_LABEL)
+    entries.sort(key=lambda entry: LEGEND_ORDER.index(entry[1]))
     handles, labels = zip(*entries)
     fig.legend(
         handles,
         labels,
         loc="upper center",
-        ncol=len(labels),
-        fontsize=7.5,
+        ncol=3,
+        fontsize=8,
         columnspacing=1.2,
         handletextpad=0.5,
         frameon=False,
     )
-    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    fig.tight_layout(rect=(0, 0, 1, 0.87))
     save_figure(fig, output_dir, "fig_hol_excess")
 
 
