@@ -82,6 +82,7 @@ SWEEP_PACKET_CELLS = [
     (8, 500, 2),
     (8, 500, 5),
 ]
+PUBLISH_JITTERS_US = [0, 250, 1000, 4000, 16000]
 PARAM_PHASES = [
     "holref",
     "holsweep",
@@ -91,6 +92,7 @@ PARAM_PHASES = [
     "holpackets",
     "payloadpackets",
     "sweeppackets",
+    "holjitter",
     "tput",
     "tputmethod",
     "tputwindow",
@@ -111,6 +113,7 @@ DEFAULT_RUNS = {
     "holpackets": 3,
     "payloadpackets": 3,
     "sweeppackets": 3,
+    "holjitter": 4,
     "tput": 5,
     "tputmethod": 5,
     "tputwindow": 5,
@@ -410,6 +413,14 @@ def sweeppackets_cells():
     ]
 
 
+def holjitter_cells():
+    return [
+        cell("router", config, 1, "hol", jitter=jitter)
+        for jitter in PUBLISH_JITTERS_US
+        for config in HOL_CONFIGS
+    ]
+
+
 def tput_cells():
     return [cell("router", config, loss) for loss in LOSSES for config in SWEEP_CONFIGS]
 
@@ -523,6 +534,7 @@ PARAM_CELLS = {
     "holpackets": holpackets_cells,
     "payloadpackets": payloadpackets_cells,
     "sweeppackets": sweeppackets_cells,
+    "holjitter": holjitter_cells,
     "tput": tput_cells,
     "tputmethod": tputmethod_cells,
     "tputwindow": tputwindow_cells,

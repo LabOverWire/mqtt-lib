@@ -26,6 +26,7 @@ ROWS_PER_GROUP = {
     "holpackets": 27,
     "payloadpackets": 21,
     "sweeppackets": 24,
+    "holjitter": 80,
     "tput": 175,
     "tputmethod": 150,
     "tputwindow": 180,
@@ -38,6 +39,7 @@ DEFAULT_RUNS = {phase: 5 for phase in ROWS_PER_GROUP} | {
     "holpackets": 3,
     "payloadpackets": 3,
     "sweeppackets": 3,
+    "holjitter": 4,
 }
 EXPERIMENT_DIRS = {
     "holref": "02j_holref_g1",
@@ -48,6 +50,7 @@ EXPERIMENT_DIRS = {
     "holpackets": "02o_holpackets_g1",
     "payloadpackets": "02p_payloadpackets_g1",
     "sweeppackets": "02q_sweeppackets_g1",
+    "holjitter": "02r_holjitter_g1",
     "tput": "03k_tput_g1",
     "tputmethod": "03l_tputmethod_g1",
     "tputwindow": "03m_tputwindow_g1",

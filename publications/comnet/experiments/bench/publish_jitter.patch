@@ -1,0 +1,179 @@
+diff --git a/crates/mqtt5/tests/cli_bench_hol.rs b/crates/mqtt5/tests/cli_bench_hol.rs
+index 0faa8e96..372912e0 100644
+--- a/crates/mqtt5/tests/cli_bench_hol.rs
++++ b/crates/mqtt5/tests/cli_bench_hol.rs
+@@ -240,3 +240,63 @@ async fn unpaced_qos2_publishes_keep_each_topics_order() {
+         "{out_of_order} of {traced} messages arrived after a later message on their topic"
+     );
+ }
++
++async fn publish_offsets_us(jitter: &[&str]) -> Vec<Vec<u64>> {
++    const INTERVAL_NS: u64 = 10_000_000;
++    let (broker, _) = recording_broker().await;
++    let trace_dir = tempfile::tempdir().unwrap();
++    let trace_path = trace_dir.path().to_str().unwrap();
++    let mut extra = vec!["--trace-dir", trace_path];
++    extra.extend_from_slice(jitter);
++    run_hol_at(broker.address(), "2", "400", &extra).await;
++
++    let (_, rows) = trace_rows(trace_dir.path());
++    (0..4)
++        .map(|topic| {
++            let schedule: Vec<u64> = rows
++                .iter()
++                .filter(|row| row[0] == topic)
++                .map(|row| row[2] - row[1] * INTERVAL_NS)
++                .collect();
++            assert!(schedule.len() > 100, "topic {topic}: {}", schedule.len());
++            let first = *schedule.iter().min().unwrap();
++            schedule.iter().map(|at| (at - first) / 1000).collect()
++        })
++        .collect()
++}
++
++#[tokio::test]
++async fn hol_publish_jitter_spreads_each_message_within_its_bound() {
++    for offsets in publish_offsets_us(&["--hol-publish-jitter-us", "5000"]).await {
++        let latest = *offsets.iter().max().unwrap();
++        assert!((4000..=5000).contains(&latest), "latest offset {latest} us");
++        let late_half = offsets.iter().filter(|&&offset| offset > 2500).count();
++        let share = late_half * 100 / offsets.len();
++        assert!((30..=70).contains(&share), "{share}% in the later half");
++    }
++}
++
++#[tokio::test]
++async fn hol_publishes_keep_the_schedule_without_jitter() {
++    for offsets in publish_offsets_us(&[]).await {
++        assert!(offsets.iter().all(|&offset| offset == 0), "{offsets:?}");
++    }
++}
++
++#[tokio::test]
++async fn hol_publish_jitter_beyond_the_topic_interval_is_refused() {
++    let result = run_cli_command(&[
++        "bench",
++        "--mode",
++        "hol-blocking",
++        "--topics",
++        "4",
++        "--rate",
++        "400",
++        "--hol-publish-jitter-us",
++        "10001",
++    ])
++    .await;
++    assert!(!result.success);
++    assert!(result.stderr.contains("cannot exceed the interval"));
++}
+diff --git a/crates/mqttv5-cli/src/commands/bench_cmd.rs b/crates/mqttv5-cli/src/commands/bench_cmd.rs
+index 217dde51..dd8d0553 100644
+--- a/crates/mqttv5-cli/src/commands/bench_cmd.rs
++++ b/crates/mqttv5-cli/src/commands/bench_cmd.rs
+@@ -168,6 +168,13 @@ pub struct BenchCommand {
+     )]
+     pub rate: u64,
+ 
++    #[arg(
++        long,
++        default_value = "0",
++        help = "HOL mode: send each message a random time between 0 and this many microseconds after its scheduled instant, drawn independently for every message. Needs --rate, and cannot exceed the interval between two messages of one topic"
++    )]
++    pub hol_publish_jitter_us: u64,
++
+     #[arg(
+         long,
+         default_value = "32",
+@@ -371,6 +378,8 @@ struct BenchConfig {
+     hol_wildcard: bool,
+     #[serde(skip_serializing_if = "std::ops::Not::not")]
+     hol_subscription_streams: bool,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    hol_publish_jitter_us: Option<u64>,
+     payload_format: String,
+     actual_payload_bytes: usize,
+ }
+@@ -490,6 +499,16 @@ struct BenchOutput {
+ pub async fn execute(cmd: BenchCommand, verbose: bool, debug: bool) -> Result<()> {
+     crate::init_basic_tracing(verbose, debug);
+ 
++    if cmd.hol_publish_jitter_us > 0 {
++        if !matches!(cmd.mode, BenchMode::HolBlocking) {
++            anyhow::bail!("--hol-publish-jitter-us needs --mode hol-blocking");
++        }
++        if per_topic_interval_us(&cmd).is_none_or(|interval| cmd.hol_publish_jitter_us > interval) {
++            anyhow::bail!(
++                "--hol-publish-jitter-us needs --rate and cannot exceed the interval between two messages of one topic"
++            );
++        }
++    }
+     if cmd.hol_subscription_streams && !matches!(cmd.mode, BenchMode::HolBlocking) {
+         anyhow::bail!("--hol-subscription-streams needs --mode hol-blocking");
+     }
+@@ -560,11 +579,16 @@ fn bench_config(cmd: &BenchCommand, url: &str) -> BenchConfig {
+         hol_sub_connections: cmd.sub_connections,
+         hol_wildcard: cmd.hol_wildcard,
+         hol_subscription_streams: cmd.hol_subscription_streams,
++        hol_publish_jitter_us: (cmd.hol_publish_jitter_us > 0).then_some(cmd.hol_publish_jitter_us),
+         payload_format: format_name(cmd.payload_format),
+         actual_payload_bytes: sample.len(),
+     }
+ }
+ 
++fn per_topic_interval_us(cmd: &BenchCommand) -> Option<u64> {
++    (1_000_000u64 * (resolved_topics(cmd) as u64)).checked_div(cmd.rate)
++}
++
+ fn base_client_id(cmd: &BenchCommand, prefix: &str) -> String {
+     cmd.client_id
+         .clone()
+@@ -1892,8 +1916,7 @@ async fn run_hol_blocking(cmd: BenchCommand) -> Result<()> {
+     let (mut stream_subscribers, stats_connection) =
+         start_hol_subscribers(&cmd, &base_id, &url, &sub_clients, &recorder).await?;
+ 
+-    #[allow(clippy::cast_possible_truncation)]
+-    let per_topic_interval_us = (1_000_000u64 * (num_topics as u64)).checked_div(cmd.rate);
++    let per_topic_interval_us = per_topic_interval_us(&cmd);
+     let rate_label = if cmd.rate > 0 {
+         format!("{} msg/s", cmd.rate)
+     } else {
+@@ -1907,6 +1930,7 @@ async fn run_hol_blocking(cmd: BenchCommand) -> Result<()> {
+         format,
+         payload_size,
+         per_topic_interval_us,
++        jitter_us: cmd.hol_publish_jitter_us,
+         qos: cmd.qos,
+         inflight: cmd.inflight,
+     };
+@@ -2092,6 +2116,7 @@ struct HolPublishConfig {
+     format: PayloadFormat,
+     payload_size: usize,
+     per_topic_interval_us: Option<u64>,
++    jitter_us: u64,
+     qos: QoS,
+     inflight: usize,
+ }
+@@ -2124,6 +2149,7 @@ fn spawn_hol_publishers(
+         let format = cfg.format;
+         let payload_size = cfg.payload_size;
+         let per_topic_interval_us = cfg.per_topic_interval_us;
++        let jitter_us = cfg.jitter_us;
+         let qos = cfg.qos;
+         let sem = Arc::new(tokio::sync::Semaphore::new(cfg.inflight.max(1)));
+ 
+@@ -2132,10 +2158,13 @@ fn spawn_hol_publishers(
+             let mut seq = 0u32;
+             let epoch_wall = nanos_as_u64();
+             let start = Instant::now();
+-            let mut next = start;
++            let mut scheduled = start;
+             while running.load(Ordering::Relaxed) {
++                let mut next = scheduled;
+                 if let Some(interval) = per_topic_interval_us {
+-                    next += Duration::from_micros(interval);
++                    scheduled += Duration::from_micros(interval);
++                    next =
++                        scheduled + Duration::from_micros(rand::rng().random_range(0..=jitter_us));
+                     sleep_until_precise(next).await;
+                 }
+                 let stamp = || {

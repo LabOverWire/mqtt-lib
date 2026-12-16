@@ -11,7 +11,7 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 source "$(dirname "${BASH_SOURCE[0]}")/common_parallel.sh"
 
-: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|tput|tputmethod|tputwindow|limits|connlat}"
+: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|holjitter|tput|tputmethod|tputwindow|limits|connlat}"
 : "${ROUTER_IP:?Set ROUTER_IP in group${GROUP}.env}"
 : "${ROUTER_HOP_US:?Set ROUTER_HOP_US (measured router one-way delay, microseconds) in group${GROUP}.env}"
 : "${PUB_INTERNAL_IP:?Set PUB_INTERNAL_IP in group${GROUP}.env}"
@@ -26,13 +26,13 @@ RESULTS_DIR="${ROOT_DIR}/results-v5"
 PLAN_RUNS=""
 param_phase() {
     case "$1" in
-        holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
+        holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|holjitter|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
         *) return 1 ;;
     esac
 }
 capture_phase() {
     case "$1" in
-        holpackets|payloadpackets|sweeppackets) return 0 ;;
+        holpackets|payloadpackets|sweeppackets|holjitter) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -66,6 +66,7 @@ case "$PHASE" in
     holpackets) EXPERIMENT="02o_holpackets_g${GROUP}" ;;
     payloadpackets) EXPERIMENT="02p_payloadpackets_g${GROUP}" ;;
     sweeppackets) EXPERIMENT="02q_sweeppackets_g${GROUP}" ;;
+    holjitter) EXPERIMENT="02r_holjitter_g${GROUP}" ;;
     tput) EXPERIMENT="03k_tput_g${GROUP}" ;;
     tputmethod) EXPERIMENT="03l_tputmethod_g${GROUP}" ;;
     tputwindow) EXPERIMENT="03m_tputwindow_g${GROUP}" ;;
@@ -109,6 +110,14 @@ PAYLOAD_BYTES_PER_SEC=$((500 * 256))
 HOL_TOPICS=8
 HOL_ARGS="--mode hol-blocking --topics ${HOL_TOPICS} --duration 60 --warmup 5 --payload-size 256 --rate 500 --trace-dir /tmp/hol-traces"
 HOL_QOS1_INFLIGHT=32
+HOL_BENCH="mqttv5"
+if [ "$PHASE" = "holjitter" ]; then
+    HOL_BENCH="mqttv5-publish-jitter"
+    if [ "$DRY_RUN" = "1" ]; then
+        JITTER_CLIENT_SHA="${JITTER_CLIENT_SHA:-dry-run}"
+    fi
+    : "${JITTER_CLIENT_SHA:?Set JITTER_CLIENT_SHA to the sha256 of the mqttv5-publish-jitter build installed on pub}"
+fi
 QUIC_URL="--url quic://${BROKER_IP}:14567 ${CA}"
 
 declare -A CLIENT_ARGS=(
@@ -247,13 +256,20 @@ binary_check() {
     done
 }
 
+jitter_client_check() {
+    local sha
+    sha=$(ssh_pub "sha256sum \$(command -v ${HOL_BENCH}) | cut -d' ' -f1" < /dev/null) || return 1
+    echo "${HOL_BENCH} ${sha}"
+    [ "$sha" = "$JITTER_CLIENT_SHA" ]
+}
+
 parse_params() {
     PARAM=()
     local pair pairs
     IFS=';' read -ra pairs <<< "$1"
     for pair in "${pairs[@]}"; do
         case "${pair%%=*}" in
-            qos|topics|holrate|rto|streams|window|delay|inflight)
+            qos|topics|holrate|rto|streams|window|delay|inflight|jitter)
                 PARAM[${pair%%=*}]="${pair#*=}"
                 ;;
             *)
@@ -381,6 +397,9 @@ preflight() {
     preflight_step "$report" "local changes" git -C "$ROOT_DIR" status --short -- netem monitor parallel analysis
     preflight_step "$report" "manifest header" manifest_check
     preflight_step "$report" "binary" binary_check
+    if [ "$PHASE" = "holjitter" ]; then
+        preflight_step "$report" "jitter client" jitter_client_check
+    fi
     preflight_step "$report" "leftover probes" stop_leftover_probes
     preflight_step "$report" "broker" host_report ssh_broker
     preflight_step "$report" "pub" host_report ssh_pub
@@ -541,7 +560,7 @@ cleanup() {
 
 run_hol() {
     local label="$1" bench_args="$2"
-    ssh_pub "rm -rf /tmp/hol-traces; ulimit -n 65536; mqttv5 bench ${bench_args}" \
+    ssh_pub "rm -rf /tmp/hol-traces; ulimit -n 65536; ${HOL_BENCH} bench ${bench_args}" \
         > "${OUTPUT_DIR}/${label}.json" 2>/dev/null || true
     warn_if_empty "${OUTPUT_DIR}/${label}.json"
     local csv
@@ -622,6 +641,9 @@ run_line() {
     fi
     if [ -n "${PARAM[holrate]:-}" ]; then
         bench_args="${bench_args/--rate 500/--rate ${PARAM[holrate]}}"
+    fi
+    if [ -n "${PARAM[jitter]:-}" ]; then
+        bench_args="${bench_args} --hol-publish-jitter-us ${PARAM[jitter]}"
     fi
     if [ -n "${PARAM[qos]:-}" ]; then
         if [ "$workload" != "hol" ]; then
@@ -729,7 +751,7 @@ run_line() {
     if [ "$tcp_info" = "1" ]; then
         start_sampler
     fi
-    if capture_phase "$phase"; then
+    if capture_phase "$phase" && [[ "$config" == quic-* ]]; then
         start_captures || echo "WARN: packet capture start failed ${label}" >&2
     fi
 
