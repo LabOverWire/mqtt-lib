@@ -72,6 +72,16 @@ CONN_DELAYS_MS = [0, 25, 50, 100, 200]
 HOL_PACKET_CONFIGS = ["quic-ctl", "quic-ptopic", "quic-ppub"]
 HOL_PACKET_RATES = [125, 500, 1000]
 PAYLOAD_PACKET_REPEATS = {64: 1, 1024: 1, 4096: 5}
+SWEEP_PACKET_CELLS = [
+    (2, 500, 1),
+    (4, 500, 1),
+    (16, 500, 1),
+    (32, 500, 1),
+    (32, 500, 5),
+    (8, 250, 1),
+    (8, 500, 2),
+    (8, 500, 5),
+]
 PARAM_PHASES = [
     "holref",
     "holsweep",
@@ -80,6 +90,7 @@ PARAM_PHASES = [
     "holpayload",
     "holpackets",
     "payloadpackets",
+    "sweeppackets",
     "tput",
     "tputmethod",
     "tputwindow",
@@ -99,6 +110,7 @@ DEFAULT_RUNS = {
     "holpayload": 5,
     "holpackets": 3,
     "payloadpackets": 3,
+    "sweeppackets": 3,
     "tput": 5,
     "tputmethod": 5,
     "tputwindow": 5,
@@ -391,6 +403,13 @@ def payloadpackets_cells():
     ]
 
 
+def sweeppackets_cells():
+    return [
+        cell("router", "quic-ptopic", loss, "hol", topics=topics, holrate=rate)
+        for topics, rate, loss in SWEEP_PACKET_CELLS
+    ]
+
+
 def tput_cells():
     return [cell("router", config, loss) for loss in LOSSES for config in SWEEP_CONFIGS]
 
@@ -503,6 +522,7 @@ PARAM_CELLS = {
     "holpayload": holpayload_cells,
     "holpackets": holpackets_cells,
     "payloadpackets": payloadpackets_cells,
+    "sweeppackets": sweeppackets_cells,
     "tput": tput_cells,
     "tputmethod": tputmethod_cells,
     "tputwindow": tputwindow_cells,

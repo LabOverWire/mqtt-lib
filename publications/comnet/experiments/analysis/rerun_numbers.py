@@ -43,6 +43,7 @@ SECTIONS = [
             "holpayload",
             "holpackets",
             "payloadpackets",
+            "sweeppackets",
             "payload",
         ],
     ),

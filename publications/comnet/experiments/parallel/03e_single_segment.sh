@@ -11,7 +11,7 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 source "$(dirname "${BASH_SOURCE[0]}")/common_parallel.sh"
 
-: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|tput|tputmethod|tputwindow|limits|connlat}"
+: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|tput|tputmethod|tputwindow|limits|connlat}"
 : "${ROUTER_IP:?Set ROUTER_IP in group${GROUP}.env}"
 : "${ROUTER_HOP_US:?Set ROUTER_HOP_US (measured router one-way delay, microseconds) in group${GROUP}.env}"
 : "${PUB_INTERNAL_IP:?Set PUB_INTERNAL_IP in group${GROUP}.env}"
@@ -26,13 +26,13 @@ RESULTS_DIR="${ROOT_DIR}/results-v5"
 PLAN_RUNS=""
 param_phase() {
     case "$1" in
-        holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
+        holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
         *) return 1 ;;
     esac
 }
 capture_phase() {
     case "$1" in
-        holpackets|payloadpackets) return 0 ;;
+        holpackets|payloadpackets|sweeppackets) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -65,6 +65,7 @@ case "$PHASE" in
     holpayload) EXPERIMENT="02n_holpayload_g${GROUP}" ;;
     holpackets) EXPERIMENT="02o_holpackets_g${GROUP}" ;;
     payloadpackets) EXPERIMENT="02p_payloadpackets_g${GROUP}" ;;
+    sweeppackets) EXPERIMENT="02q_sweeppackets_g${GROUP}" ;;
     tput) EXPERIMENT="03k_tput_g${GROUP}" ;;
     tputmethod) EXPERIMENT="03l_tputmethod_g${GROUP}" ;;
     tputwindow) EXPERIMENT="03m_tputwindow_g${GROUP}" ;;

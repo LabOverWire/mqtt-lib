@@ -25,6 +25,7 @@ ROWS_PER_GROUP = {
     "holpayload": 240,
     "holpackets": 27,
     "payloadpackets": 21,
+    "sweeppackets": 24,
     "tput": 175,
     "tputmethod": 150,
     "tputwindow": 180,
@@ -36,6 +37,7 @@ DEFAULT_RUNS = {phase: 5 for phase in ROWS_PER_GROUP} | {
     "limits": 4,
     "holpackets": 3,
     "payloadpackets": 3,
+    "sweeppackets": 3,
 }
 EXPERIMENT_DIRS = {
     "holref": "02j_holref_g1",
@@ -45,6 +47,7 @@ EXPERIMENT_DIRS = {
     "holpayload": "02n_holpayload_g1",
     "holpackets": "02o_holpackets_g1",
     "payloadpackets": "02p_payloadpackets_g1",
+    "sweeppackets": "02q_sweeppackets_g1",
     "tput": "03k_tput_g1",
     "tputmethod": "03l_tputmethod_g1",
     "tputwindow": "03m_tputwindow_g1",
@@ -775,6 +778,22 @@ def test_only_tputmethod_and_payload_leave_the_router_mode():
             assert modes == {"legacy", "tbf", "single"}
         else:
             assert modes == {"router"}
+
+
+def test_sweeppackets_cells_repeat_measured_per_topic_cases():
+    measured = {
+        (config, loss, params) for _, _, config, loss, _, _, params in cells("holsweep")
+    }
+    captured = {
+        (config, loss, params)
+        for _, _, config, loss, _, _, params in cells("sweeppackets")
+    }
+    reference = {
+        ("quic-ptopic", "2", "topics=8;holrate=500"),
+        ("quic-ptopic", "5", "topics=8;holrate=500"),
+    }
+    assert len(captured) == 8
+    assert captured - measured == reference
 
 
 def test_payloadpackets_runs_4kb_five_times_as_often():
