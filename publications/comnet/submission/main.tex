@@ -295,7 +295,7 @@ OS & Ubuntu 24.04 LTS, kernel 6.17.0-1008-gcp \\
 One-way delay & 0--200\,ms swept (Exp 1), 25\,ms (Exp 2, 4; also 10 and 50\,ms in Exp 4), 10\,ms (Exp 3); broker to client only \\
 Network emulation & \texttt{tc-netem} on the forwarding VM, Bernoulli loss per packet, broker to client only (Section~\ref{sec:loss-method}); Exp 3 also compares loss applied on the broker \\
 QUIC library & Quinn 0.11 (Rust) \\
-QUIC packet size & At most 1420 bytes of UDP payload, found by the library's path MTU discovery \\
+QUIC packet size & At most 1420 bytes, found by the library's path MTU discovery \\
 TLS & rustls 0.23 on both peers, which negotiate TLS~1.3 \\
 Congestion control & CUBIC (both QUIC and TCP) \\
 Implementation & \texttt{mqtt5} 0.51.1 in every run (Section~\ref{sec:bench-infra}) \\
@@ -314,6 +314,8 @@ Broker subscriber queue & 10{,}000 messages per subscriber; QoS~0 messages are d
 \end{table*}
 
 Table~\ref{tab:params} summarizes the common parameters. Unless stated otherwise, every configuration runs on three identical groups of VMs, and each group executes its cases in an independently randomized order, so a slow period on one group does not fall on one arm. We call one combination of an arm and its conditions a \emph{case}. Cases that we compare with each other are run side by side, alternating in random order, and we call such a set of runs a \emph{series}. Delivered throughput is the mean of the subscribers' per-second rate with the first and last 10\% of the samples dropped as ramp-up and drain. The publish rate of Experiment~4 is the number of messages the publisher wrote divided by the measurement time. Experiment~2 uses a publisher and a subscriber on the same client VM, which removes network variability between the two; the other experiments use separate VMs. No run was excluded from any result.
+
+The network path limits the size of a QUIC packet, and with it how many messages one lost packet can carry. The VMs use the provider's default maximum transmission unit (MTU) of 1460 bytes~\cite{gcpmtu}, which leaves 1432 bytes for a QUIC packet after the IP and UDP headers. QUIC finds the usable size by sending larger and larger probe packets~\cite{rfc9000}. Quinn's binary search stops when the next step would be smaller than 20 bytes, and in our packet captures it goes from 1200 through 1326 and 1389 to 1420 bytes, the largest QUIC packet we observe.
 
 \textbf{Statistical reporting.} Unless a caption states otherwise, each plotted point aggregates 15 independent runs. Latency comparisons report the median over runs of the per-run value and test differences with a two-sided Mann--Whitney $U$ test on the per-run values. Throughput plots show the mean with its 95\% confidence interval, the Student~$t$ interval $\bar{x}\pm t_{0.975,\,n-1}\,s/\sqrt{n}$. The ratio of two transports' throughput falls carries a 95\% bootstrap interval, resampled within each group. Some cases were measured in several series. We compare cases within one series, except in two estimates that we mark, and when a number we quote was measured in several series we give the range of its values. We test the differences between three series of the same case with a Kruskal--Wallis test (Section~\ref{sec:threats}).
 
@@ -357,7 +359,7 @@ We publish across several topics at once on one connection and observe each topi
 \label{fig:hol-excess}
 \end{figure*}
 
-\emph{Per-topic.} With per-topic streams a lost packet delays the topics whose data it carried. A QUIC packet carries frames of several streams, and each of those streams has to wait for the retransmission. The number of topics this can reach is set by two sizes. With its headers a 256-byte message takes about 329 bytes, and a packet holds at most 1420, so a full packet carries four messages and the start of a fifth. One loss can therefore delay a topic together with at most four others.
+\emph{Per-topic.} With per-topic streams a lost packet delays the topics whose data it carried. A QUIC packet carries frames of several streams, and each of those streams has to wait for the retransmission. The number of topics this can reach is set by two sizes. In the captures each 256-byte message adds about 329 bytes to a packet, headers included, and a packet on our path holds at most 1420 bytes (Section~\ref{sec:exp-setup}), so a full packet carries four messages and the start of a fifth. One loss, under those conditions, can delay a topic together with at most four others.
 
 The packet captures test this rule in every per-topic case of Fig.~\ref{fig:hol-excess}. They identify each lost packet, and its size tells how many topics it carried. If a loss delays exactly the topics in its packet, the contents of the lost packets alone give the number of co-delayed topics: for each topic in a lost packet we count the others in the same packet, and average over all of them. The dashed line in Fig.~\ref{fig:hol-excess} shows this number. At 1\% and 2\% loss it is within 0.3 topics of the measured one in eight of the nine cases, and 0.7 below it with 16 topics. The rule also holds loss by loss. In these nine cases 3083 lost packets were the only loss in their burst, and 90\% of them delayed exactly as many topics as they carried, where we count a topic as delayed if its message arrives more than 12.5\,ms, half the path delay, above the topic's median.
 
