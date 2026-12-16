@@ -21,6 +21,24 @@ CASES = {
     1024: "02p_payloadpackets_g*/payloadpackets_router_quic-ptopic_p1024_loss1pct_run*",
     4096: "02p_payloadpackets_g*/payloadpackets_router_quic-ptopic_p4096_loss1pct_run*",
 }
+WORKLOAD_PAYLOAD = 256
+CAPTURES = (
+    "02o_holpackets_g*/holpackets_router_quic-ptopic_{cell}_run*",
+    "02q_sweeppackets_g*/sweeppackets_router_quic-ptopic_{cell}_run*",
+)
+WORKLOADS = [
+    (2, 500, 1),
+    (4, 500, 1),
+    (8, 500, 1),
+    (16, 500, 1),
+    (32, 500, 1),
+    (8, 125, 1),
+    (8, 250, 1),
+    (8, 1000, 1),
+    (8, 500, 2),
+    (8, 500, 5),
+    (32, 500, 5),
+]
 PACKET_OVERHEAD = 26
 MESSAGE_OVERHEAD = 72
 ROUNDING = 0.13
@@ -28,6 +46,7 @@ FULL_PACKETS = (1414, 1420)
 CRITERION_MS = excess.NETEM_ONE_WAY_DELAY_US / 2000
 
 Packet = collections.namedtuple("Packet", "time source destination size start")
+RunLosses = collections.namedtuple("RunLosses", "sent lost by_burst")
 
 
 def read_packets(path):
@@ -91,7 +110,7 @@ def topics_above_median(rows, criterion_ms):
     return bursts
 
 
-def single_losses(label):
+def run_losses(label):
     router = read_packets(f"{label}_router.pcap")
     broker = collections.Counter(p.source for p in router).most_common(1)[0][0]
     port = collections.Counter(
@@ -112,12 +131,107 @@ def single_losses(label):
     lag = send_holds.clock_lag(published, times, search)
     arrivals = published + lag - send_holds.LEAD_NS
     by_burst = collections.defaultdict(list)
-    for index in lost_packets(sent, received):
+    lost = lost_packets(sent, received)
+    for index in lost:
         packet = sent[index]
         burst = int(np.searchsorted(arrivals, packet.time, side="right")) - 1
         if packet.size > send_holds.ACK_ONLY_BYTES and burst >= excess.SW:
             by_burst[sequences[burst]].append(packet.size)
+    return RunLosses(len(sent), len(lost), dict(by_burst))
+
+
+def single_losses(by_burst):
     return {seq: sizes[0] for seq, sizes in by_burst.items() if len(sizes) == 1}
+
+
+def others_delayed_per_topic(losses_by_topics):
+    delayed = sum(topics * losses for topics, losses in losses_by_topics.items())
+    if delayed == 0:
+        return None
+    return (
+        sum(
+            topics * (topics - 1) * losses
+            for topics, losses in losses_by_topics.items()
+        )
+        / delayed
+    )
+
+
+def workload_labels(results, topics, rate, loss):
+    cell = f"topics{topics}_holrate{rate}_loss{loss}pct"
+    return sorted(
+        path[: -len("_router.pcap")]
+        for capture in CAPTURES
+        for path in glob.glob(str(results / f"{capture.format(cell=cell)}_router.pcap"))
+    )
+
+
+def held_bursts(label):
+    sequences, published = send_holds.burst_arrivals(f"{label}_messages.csv")
+    router = send_holds.read_pcap(f"{label}_router.pcap")
+    broker = collections.Counter(p[1] for p in router).most_common(1)[0][0]
+    times, sizes = send_holds.data_sends(
+        router, send_holds.delivery_port(router, broker)
+    )
+    arrivals = published + send_holds.clock_lag(published, times) - send_holds.LEAD_NS
+    holds, _ = send_holds.send_holds(arrivals, times, sizes)
+    return dict(zip(sequences, holds >= send_holds.HOLD_NS))
+
+
+def summarise_workload(labels, topics):
+    contents = collections.Counter()
+    all_contents = collections.Counter()
+    delayed_topics = collections.Counter()
+    losses_per_burst = collections.Counter()
+    matches = collections.defaultdict(list)
+    held_share = []
+    sent = 0
+    lost = 0
+    for label in labels:
+        losses = run_losses(label)
+        sent += losses.sent
+        lost += losses.lost
+        held = held_bursts(label)
+        held_share += held.values()
+        above = topics_above_median(
+            loss_groups.read_rows(f"{label}_messages.csv"), CRITERION_MS
+        )
+        for sizes in losses.by_burst.values():
+            losses_per_burst[len(sizes)] += 1
+            carried = sum(topics_in_packet(size, WORKLOAD_PAYLOAD) for size in sizes)
+            all_contents[min(topics, carried)] += 1
+        for sequence, size in single_losses(losses.by_burst).items():
+            carried = min(topics, topics_in_packet(size, WORKLOAD_PAYLOAD))
+            delayed = len(above.get(sequence, ()))
+            contents[carried] += 1
+            delayed_topics[delayed] += 1
+            matches[bool(held[sequence])].append(delayed == carried)
+    every = matches[False] + matches[True]
+    return {
+        "runs": len(labels),
+        "packets_sent": sent,
+        "packets_lost": lost,
+        "single_losses": len(every),
+        "share_delaying_exactly_those": float(np.mean(every)),
+        "share_delaying_exactly_those_when_sent_on_arrival": float(
+            np.mean(matches[False])
+        ),
+        "share_of_bursts_held": float(np.mean(held_share)),
+        "losses_by_topics_in_packet": dict(sorted(contents.items())),
+        "losses_by_topics_delayed": dict(sorted(delayed_topics.items())),
+        "losses_per_burst": dict(sorted(losses_per_burst.items())),
+        "others_from_contents": others_delayed_per_topic(contents),
+        "others_from_contents_with_every_loss": others_delayed_per_topic(all_contents),
+    }
+
+
+def workloads(results: Path):
+    return {
+        workload: summarise_workload(labels, workload[0])
+        for workload in WORKLOADS
+        for labels in [workload_labels(results, *workload)]
+        if labels
+    }
 
 
 def nested(counts):
@@ -127,7 +241,7 @@ def nested(counts):
     }
 
 
-def summarise(results: Path):
+def payloads(results: Path):
     out = {}
     for payload, pattern in CASES.items():
         by_content = collections.defaultdict(collections.Counter)
@@ -141,7 +255,7 @@ def summarise(results: Path):
             rows = loss_groups.read_rows(f"{label}_messages.csv")
             spikes = loss_groups.spiking_topics_by_burst(rows, TOPICS)
             above = topics_above_median(rows, CRITERION_MS)
-            for sequence, size in single_losses(label).items():
+            for sequence, size in single_losses(run_losses(label).by_burst).items():
                 delayed = len(above.get(sequence, ()))
                 kind = "full" if size in FULL_PACKETS else "partial"
                 by_content[topics_in_packet(size, payload)][delayed] += 1
@@ -164,4 +278,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--results", type=Path, required=True)
     arguments = parser.parse_args()
-    json.dump(summarise(arguments.results), sys.stdout, indent=1)
+    summary = {
+        "workloads": {
+            f"{topics} topics, {rate} msg/s, {loss}% loss": entry
+            for (topics, rate, loss), entry in workloads(arguments.results).items()
+        },
+        "payloads": payloads(arguments.results),
+    }
+    json.dump(summary, sys.stdout, indent=1)

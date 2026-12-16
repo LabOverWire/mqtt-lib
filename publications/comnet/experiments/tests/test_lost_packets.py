@@ -75,3 +75,32 @@ def test_packet_size_is_the_length_on_the_wire(tmp_path):
     assert lost_packets.read_packets(path) == [
         lost_packets.Packet(5_000_000_007, 14567, 40000, 1420, b"ciphertext")
     ]
+
+
+def test_a_delayed_topic_is_weighted_by_the_topics_in_its_packet():
+    assert lost_packets.others_delayed_per_topic({1: 4}) == 0
+    assert lost_packets.others_delayed_per_topic({5: 2}) == 4
+    assert lost_packets.others_delayed_per_topic({1: 3, 3: 1}) == 1
+
+
+def test_no_losses_give_no_number_of_others():
+    assert lost_packets.others_delayed_per_topic({}) is None
+
+
+def test_bursts_that_lost_several_packets_are_not_single_losses():
+    assert lost_packets.single_losses({60: [1420], 61: [1420, 355]}) == {60: 1420}
+
+
+def test_workload_labels_match_one_case_only(tmp_path):
+    directory = tmp_path / "02q_sweeppackets_g1"
+    directory.mkdir()
+    prefix = "sweeppackets_router_quic-ptopic"
+    for cell in (
+        "topics32_holrate500_loss1pct",
+        "topics32_holrate500_loss5pct",
+        "topics2_holrate500_loss1pct",
+    ):
+        (directory / f"{prefix}_{cell}_run1_router.pcap").touch()
+    assert lost_packets.workload_labels(tmp_path, 32, 500, 5) == [
+        str(directory / f"{prefix}_topics32_holrate500_loss5pct_run1")
+    ]

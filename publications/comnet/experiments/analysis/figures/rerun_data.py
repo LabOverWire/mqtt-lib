@@ -8,6 +8,9 @@ FIGURES = Path(__file__).resolve().parent
 sys.path.insert(0, str(FIGURES.parent))
 
 rerun_numbers = importlib.import_module("rerun_numbers")
+lost_packets = importlib.import_module("lost_packets")
+
+CAPTURE_PHASES = {"holpackets", "sweeppackets"}
 
 HOL_ARMS = [
     ("tcp", "tcp"),
@@ -32,7 +35,10 @@ def parse_args():
 def load(results, phases, jobs):
     if not results.is_dir():
         raise MissingData(f"results directory not found: {results}")
-    return rerun_numbers.collect(results, jobs, phases)["phases"]
+    data = rerun_numbers.collect(results, jobs, phases)["phases"]
+    if CAPTURE_PHASES <= set(phases):
+        data["lost_packets"] = lost_packets.workloads(results)
+    return data
 
 
 def good_runs(cell):
