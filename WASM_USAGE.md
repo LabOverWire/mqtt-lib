@@ -8,9 +8,9 @@ When you build the WASM package, you get these files in `pkg/`:
 
 ```mermaid
 graph TD
-    pkg["pkg/"] --> js["mqtt5.js<br/>JavaScript bindings (import this)"]
-    pkg --> wasm["mqtt5_bg.wasm<br/>Compiled Rust code"]
-    pkg --> dts["mqtt5.d.ts<br/>TypeScript definitions"]
+    pkg["pkg/"] --> js["mqtt5_wasm.js<br/>JavaScript bindings (import this)"]
+    pkg --> wasm["mqtt5_wasm_bg.wasm<br/>Compiled Rust code"]
+    pkg --> dts["mqtt5_wasm.d.ts<br/>TypeScript definitions"]
     pkg --> pjson["package.json<br/>npm package metadata"]
 ```
 
@@ -1058,7 +1058,7 @@ CRA doesn't support WASM easily. Either:
 1. **MIME Types**: Server must serve `.wasm` files with `application/wasm`
 2. **CORS**: If WASM and HTML on different domains, configure CORS
 3. **HTTPS**: Production should use `wss://` (encrypted WebSocket)
-4. **Bundle Size**: `mqtt5_bg.wasm` is ~90KB (optimized)
+4. **Bundle Size**: `mqtt5_wasm_bg.wasm` built with `CARGO_PROFILE_RELEASE_OPT_LEVEL=z` is about 360 KB with `--features client` (about 125 KB gzipped) and about 960 KB with `client,broker,codec` (about 330 KB gzipped); serve it compressed
 5. **Caching**: Set long cache headers for `.wasm` files (they're versioned)
 
 ## Troubleshooting
@@ -1066,7 +1066,7 @@ CRA doesn't support WASM easily. Either:
 **"Failed to fetch WASM"**
 - Ensure web server is running (not `file://`)
 - Check browser console for 404 errors
-- Verify `mqtt5_bg.wasm` exists in same directory as `mqtt5.js`
+- Verify `mqtt5_wasm_bg.wasm` exists in same directory as `mqtt5_wasm.js`
 
 **"Cannot read properties of undefined"**
 - Did you call `await init()` before creating client?
