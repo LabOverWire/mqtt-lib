@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`BridgeStats::last_error` keeps a fallback protocol's configuration error across connection rounds** (#488). When the primary protocol failed with a network error and a fallback (such as QUIC or TLS with a `ca_file` that does not load) failed with a configuration error, each new round's first primary error replaced the configuration error, so `last_error` showed the primary's connection error through the primary retries and their `first_retry_delay` waits. The configuration error now stays until the bridge connects, or until the protocol that produced it fails in a later round with another error, which is then shown at once (so a fixed `ca_file`, on the primary or a fallback, stops being reported on that protocol's first attempt in a later round), or a round ends without a configuration error. The first configuration error in a round is still kept over later ones in that round.
+
+## [mqtt5 0.56.0] - 2026-12-14
+
 ### Breaking
 
 - **A bridge that sets only one of `client_cert_file` and `client_key_file` is refused** (#425). `BridgeConfig::validate()` refuses it for every protocol, so such a bridge fails at broker startup and in `add_bridge` and `reload_bridge` with a configuration error. Before, a TLS bridge with only one of the two connected without a client certificate, and a QUIC bridge was refused only when it connected.
@@ -30,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`BridgeStats::last_error` keeps a fallback protocol's configuration error across connection rounds** (#488). When the primary protocol failed with a network error and a fallback (such as QUIC or TLS with a `ca_file` that does not load) failed with a configuration error, each new round's first primary error replaced the configuration error, so `last_error` showed the primary's connection error through the primary retries and their `first_retry_delay` waits. The configuration error now stays until the bridge connects, or until the protocol that produced it fails in a later round with another error, which is then shown at once (so a fixed `ca_file`, on the primary or a fallback, stops being reported on that protocol's first attempt in a later round), or a round ends without a configuration error. The first configuration error in a round is still kept over later ones in that round.
+- **A subscriber on QUIC `PerTopic` delivery keeps receiving past 100 topics.** The broker closed one server stream and then waited to open another, which a subscriber that had granted 100 streams did not allow, so the connection stalled and was dropped. The first 100 topics now each keep a stream for the life of the connection, later topics share those streams by topic hash, and a topic or flow whose stream the subscriber does not allow is sent on the control stream. The broker no longer closes a topic stream after 300 seconds idle or to make room for another topic.
 - **The `mqtt5-wasm` broker refuses a client beyond `maxClients`** (#393). The setting was copied into the resource limits, but no client port was checked against them, so every client was accepted. A new client port is now checked before its CONNECT is read, and when `maxClients` clients are connected the broker closes it without a CONNACK, as the native broker closes a connection it refuses. A client that disconnects frees its place. Every wasm client counts as the same address, so the per-address limit is set to `maxClients` instead of the `ResourceLimits` default of 100, and the connection rate limit is 10000 per second, as on the native broker.
 - **A SUBSCRIBE refused in its SUBACK leaves the filter's earlier QUIC flow record in place even when the `subscribe` future was dropped before the SUBACK** (#498). In a session where the client records the QUIC flow of each SUBSCRIBE (flow headers on), the earlier record of a refused filter was put back only inside the `subscribe` future, so a future dropped before its SUBACK kept the refused SUBSCRIBE's record, on any transport, and a later UNSUBSCRIBE of that filter after a QUIC resume went to the wrong flow, was answered No Subscription Existed, and left the subscription in place. The client now applies the SUBACK's reason codes to the flow records when the SUBACK arrives, whether or not the future is still waiting for it. A filter repeated in one SUBSCRIBE keeps the new record when any of its entries was granted, since a refused entry does not remove the subscription an earlier entry made (MQTT 5 3.8.4).
 - **A bridge dropped without being stopped closes its remote connection** (#493). Dropping a `BridgeManager` without calling `stop_all` aborted the bridge tasks but left each bridge's client connected to the remote broker, sending keepalives with nothing left to use it. A bridge dropped before it was stopped, including one whose `remove_bridge`, `reload_bridge` or `stop_all` was cancelled before the bridge's `stop()` returned, is now stopped in a task spawned on the runtime the bridge ran on, which disconnects its client.
@@ -59,6 +65,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **With `StreamStrategy::DataPerTopic`, publishing to more distinct topics than the broker's stream limit no longer stalls** (#338). When the limit blocks a new topic stream, the client sends that topic's packets on the control stream instead of waiting, and keeps sending them there for the rest of the connection (see #475 below). SUBSCRIBE and UNSUBSCRIBE with flow headers fall back the same way.
 - **With `StreamStrategy::DataPerTopic`, a topic's messages keep their order when the client publishes to more than 100 topics** (#475). The client evicted the least recently used of its 100 cached topic streams to make room for a new topic, so a busy topic could be evicted and its next packets sent on a new stream or the control stream, which the broker reads in another task, and they could overtake packets still being read on the old stream. A topic now keeps one route for the whole connection: the first 100 topics each get their own stream (or the control stream when the broker's stream limit blocks one), and every later topic shares one of those 100 routes, picked by a hash of the topic. The filter of a single-filter `subscribe` counts as a topic and takes one of the 100 while any is free, wildcard filters included. `QuicStreamManager::get_flow_id_for_topic` returns a flow only for a topic with a route of its own, and `None` for a topic on a shared route. Topic streams are no longer evicted or closed after 300 s idle, and a publish to a new topic no longer waits for a cached stream to drain. A route is replaced only when its stream has failed or its flow is discarded. Topics past the first 100 share a stream, so a large message on one of them holds up the others on that stream.
 - **With `StreamStrategy::DataPerTopic` and flow headers, a subscription made with `subscribe` keeps delivering** (#476). A single-filter SUBSCRIBE goes on its topic's flow, and the broker removes a flow's subscriptions when the flow's stream ends with FIN (MQoQ §9.13). The client finished that stream when the topic was evicted from the 100-entry stream cache or had been idle for 300 s, so the subscription stopped delivering without an error. Topic streams now stay open for the connection, so the subscription lasts until it is unsubscribed. A SUBSCRIBE goes on a topic flow only while the filter has a route of its own (one of the first 100), and on the control stream otherwise, so the UNSUBSCRIBE for it goes on the same flow; a filter past the first 100 no longer shares another topic's flow. Within a connection only: after a session resume, flow ids start again from 1, see #481.
+
+## [mqttv5-cli 0.29.19] - 2026-12-14
+
+### Changed
+
+- Requires mqtt5 0.56. See mqtt5 0.56.0.
+
+## [mqtt5-wasm 2.1.16] - 2026-12-14
+
+### Changed
+
+- Requires mqtt5 0.56. See mqtt5 0.56.0.
 
 ## [mqtt5 0.55.0] - 2026-12-01
 
