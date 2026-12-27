@@ -48,6 +48,35 @@ pub(super) const HANDOFF_BOUND: Duration = Duration::from_secs(30);
 
 const SHUTDOWN_WRITE_GRACE: Duration = Duration::from_secs(1);
 
+pub(super) const WRITE_BATCH_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Default)]
+pub(super) struct WriteBatch {
+    pub(super) bytes: BytesMut,
+    pub(super) publishes: usize,
+    pub(super) payload_bytes: usize,
+}
+
+impl WriteBatch {
+    pub(super) fn has_room_for(&self, encoded_len: usize) -> bool {
+        self.bytes.is_empty() || self.bytes.len() + encoded_len <= WRITE_BATCH_BYTES
+    }
+
+    pub(super) fn push(&mut self, encoded: &[u8], payload_len: usize) {
+        self.bytes.extend_from_slice(encoded);
+        self.publishes += 1;
+        self.payload_bytes += payload_len;
+    }
+
+    pub(super) fn take_counts(&mut self) -> (usize, usize) {
+        self.bytes.clear();
+        (
+            std::mem::take(&mut self.publishes),
+            std::mem::take(&mut self.payload_bytes),
+        )
+    }
+}
+
 async fn shutdown_signalled(shutdown_rx: Option<&mut broadcast::Receiver<()>>) {
     match shutdown_rx {
         Some(shutdown_rx) => {
@@ -208,6 +237,7 @@ pub struct ClientHandler {
     pub(super) outbound_inflight: HashMap<u16, RoutableMessage>,
     pub(super) protocol_version: u8,
     pub(super) write_buffer: BytesMut,
+    pub(super) write_batch: WriteBatch,
     pub(super) read_buffer: BytesMut,
     pub(super) read_share: Option<ReadShare>,
     pub(super) skip_bridge_forwarding: bool,
@@ -331,6 +361,7 @@ impl ClientHandler {
             outbound_inflight: HashMap::new(),
             protocol_version: 5,
             write_buffer: BytesMut::with_capacity(4096),
+            write_batch: WriteBatch::default(),
             read_buffer: BytesMut::with_capacity(4096),
             read_share: None,
             skip_bridge_forwarding: false,
@@ -1359,6 +1390,7 @@ impl ClientHandler {
                 Err(_) => break,
             }
         }
+        self.flush_write_batch().await?;
         if lane == Lane::Qos1 && self.qos1_rx.is_empty() {
             if let Some(queue) = &self.queue {
                 if queue.count() > 0 {

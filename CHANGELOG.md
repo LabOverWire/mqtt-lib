@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`BrokerStats::publishes_sent`** (#230) records several PUBLISH packets sent in one write, adding their count to `publish_sent` and `messages_sent` and their payload bytes to `bytes_sent`, as that many `publish_sent` calls would.
+
+### Changed
+
+- **The broker writes the PUBLISH packets of one delivery batch to the client in a single write** (#230). Each delivered PUBLISH was its own write and flush, so a backlog cost one `sendto` and one TCP segment per message. When a connection's writer wakes it now encodes the messages it drains in that batch (at most `drain_batch` messages, and at most 64 KiB unless a single packet is larger) into one buffer and writes and flushes it once. It never waits for more messages, so a lone message is written at once as before, and every message keeps its packet identifier, inflight record, Receive Maximum and Maximum Packet Size checks, and publish statistics. Over WebSocket a batch is one binary frame holding several MQTT packets, which MQTT 5 allows. QUIC connections keep one write per message, because their delivery strategy can choose a different stream for each message and quinn already packs stream writes into packets.
+
 ## [mqtt5 0.56.0] - 2026-12-14
 
 ### Breaking

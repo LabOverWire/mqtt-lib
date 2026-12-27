@@ -94,6 +94,14 @@ impl BrokerStats {
         self.message_sent(bytes);
     }
 
+    pub fn publishes_sent(&self, publishes: usize, bytes: usize) {
+        self.publish_sent
+            .fetch_add(publishes as u64, Ordering::Relaxed);
+        self.messages_sent
+            .fetch_add(publishes as u64, Ordering::Relaxed);
+        self.bytes_sent.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
     /// Record message received
     pub fn message_received(&self, bytes: usize) {
         self.messages_received.fetch_add(1, Ordering::Relaxed);
