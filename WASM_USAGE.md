@@ -368,6 +368,8 @@ const port = broker.createClientPort();
 // Returns: MessagePort for client to connect via connectMessagePort()
 ```
 
+When `maxClients` clients are connected, the broker closes a new client port without sending a CONNACK, as the native broker closes a connection it refuses. A client that disconnects frees its place. Every client port counts as the same address, so the native per-address connection limit does not apply.
+
 #### User Management
 
 ```javascript
