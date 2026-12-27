@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The workspace release profile optimizes for speed (`opt-level = 3`) instead of size (`"z"`)** (#233), so the `mqttv5` release binaries and the Docker image are built for speed. In the measurements in #233 this lowered broker CPU by 10 to 20% at the same load and raised the fan-out ceiling from 258K to 296K deliveries/s; the stripped Linux binary grows from 8.5 MB to 13.4 MB. The wasm builds in `release.yml`, `cargo make wasm-build`, `examples/build.sh` and the `wasm-pack build` commands in `WASM_USAGE.md` and the examples set `CARGO_PROFILE_RELEASE_OPT_LEVEL=z`, so the npm package stays size-optimized; a wasm build with plain `--release` grows from 1.64 MB to 1.88 MB.
+- **The workspace release profile optimizes for speed (`opt-level = 3`) instead of size (`"z"`)** (#233), so the `mqttv5` release binaries and the Docker image are built for speed. In the measurements in #233 this lowered broker CPU by 10 to 20% at the same load and raised the fan-out ceiling from 258K to 296K deliveries/s; the stripped Linux binary grows from 8.5 MB to 13.4 MB. The wasm builds in `release.yml`, `cargo make wasm-build`, `examples/build.sh` and the `wasm-pack build` commands in `WASM_USAGE.md` and the codec-compression and google-jwt-auth examples set `CARGO_PROFILE_RELEASE_OPT_LEVEL=z`, so the npm package stays size-optimized; a wasm build with plain `--release` grows from 1.64 MB to 1.88 MB.
 
 ### Fixed
 
