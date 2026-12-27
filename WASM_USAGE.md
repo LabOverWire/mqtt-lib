@@ -23,13 +23,13 @@ You only need to import `mqtt5.js` - it automatically loads the WASM file.
 curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
 
 # Build client only
-wasm-pack build crates/mqtt5-wasm --target web --features client
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z wasm-pack build crates/mqtt5-wasm --target web --features client
 
 # Build client + in-tab broker
-wasm-pack build crates/mqtt5-wasm --target web --features client,broker
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z wasm-pack build crates/mqtt5-wasm --target web --features client,broker
 
 # Build client + broker + payload compression codecs
-wasm-pack build crates/mqtt5-wasm --target web --features client,broker,codec
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z wasm-pack build crates/mqtt5-wasm --target web --features client,broker,codec
 
 # Output is in crates/mqtt5-wasm/pkg/
 ```

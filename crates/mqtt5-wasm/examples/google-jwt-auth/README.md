@@ -37,7 +37,7 @@ The script will:
 
 ```bash
 cd crates/mqtt5-wasm
-wasm-pack build --target web --out-dir examples/google-jwt-auth/pkg
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z wasm-pack build --target web --out-dir examples/google-jwt-auth/pkg
 ```
 
 ### 2. Start the MQTT Broker
