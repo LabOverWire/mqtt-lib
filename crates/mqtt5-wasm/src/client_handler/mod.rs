@@ -308,6 +308,12 @@ impl WasmClientHandler {
         use crate::transport::message_port::{MessagePortReader, MessagePortWriter};
         use std::sync::{atomic::AtomicBool, Arc};
 
+        if !self.resource_monitor.can_accept_connection(CLIENT_IP).await {
+            warn!("Client port refused: resource limits exceeded");
+            port.close();
+            return Ok(());
+        }
+
         let connected = Arc::new(AtomicBool::new(true));
 
         let reader = MessagePortReader::new(msg_rx, Arc::clone(&connected));
