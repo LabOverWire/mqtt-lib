@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`BridgeStats::last_error` keeps a fallback protocol's configuration error across connection rounds** (#488). When the primary protocol failed with a network error and a fallback (such as QUIC or TLS with a `ca_file` that does not load) failed with a configuration error, each new round's first primary error replaced the configuration error, so `last_error` showed the primary's connection error through the primary retries and their `first_retry_delay` waits. The configuration error now stays until the bridge connects, or until the protocol that produced it fails in a later round with another error, which is then shown at once (so a fixed `ca_file`, on the primary or a fallback, stops being reported on that protocol's first attempt in a later round), or a round ends without a configuration error. The first configuration error in a round is still kept over later ones in that round.
+
 ## [mqtt5 0.56.0] - 2026-12-14
 
 ### Breaking
