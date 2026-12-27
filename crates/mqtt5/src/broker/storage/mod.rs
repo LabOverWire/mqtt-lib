@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
 
 /// MQTT v5 publish properties extracted from a `PublishPacket` for storage.
@@ -621,6 +621,7 @@ pub struct Storage<B: StorageBackend> {
     backend: Arc<B>,
     /// In-memory retained messages cache
     retained_cache: Arc<RwLock<HashMap<String, RetainedMessage>>>,
+    retained_writes: Arc<Mutex<()>>,
     /// In-memory sessions cache
     sessions_cache: Arc<RwLock<HashMap<String, ClientSession>>>,
     /// Sessions that need to be flushed to backend (write-behind)
@@ -635,6 +636,7 @@ impl<B: StorageBackend + 'static> Storage<B> {
         Self {
             backend: Arc::new(backend),
             retained_cache: Arc::new(RwLock::new(HashMap::new())),
+            retained_writes: Arc::new(Mutex::new(())),
             sessions_cache: Arc::new(RwLock::new(HashMap::new())),
             dirty_sessions: Arc::new(RwLock::new(HashSet::new())),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -646,12 +648,10 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails to load retained messages.
     pub async fn initialize(&self) -> Result<()> {
-        let mut cache = self.retained_cache.write().await;
+        let writes = self.retained_writes.lock().await;
         let retained_messages = self.backend.get_all_retained_messages().await?;
-        for (topic, msg) in retained_messages {
-            cache.insert(topic, msg);
-        }
-
+        self.retained_cache.write().await.extend(retained_messages);
+        drop(writes);
         Ok(())
     }
 
@@ -660,16 +660,25 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails to persist the message.
     pub async fn store_retained(&self, topic: &str, message: RetainedMessage) -> Result<()> {
-        let mut cache = self.retained_cache.write().await;
-        let previous = cache.insert(topic.to_string(), message.clone());
-        let stored = self.backend.store_retained_message(topic, message).await;
-        if stored.is_err() {
-            match previous {
-                Some(previous) => cache.insert(topic.to_string(), previous),
-                None => cache.remove(topic),
-            };
-        }
-        stored
+        let backend = Arc::clone(&self.backend);
+        let cache = Arc::clone(&self.retained_cache);
+        let write = Arc::clone(&self.retained_writes).lock_owned().await;
+        let topic = topic.to_string();
+        Self::run_retained_write(tokio::spawn(async move {
+            backend
+                .store_retained_message(&topic, message.clone())
+                .await?;
+            cache.write().await.insert(topic, message);
+            drop(write);
+            Ok(())
+        }))
+        .await
+    }
+
+    async fn run_retained_write(task: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+        task.await.map_err(|e| {
+            crate::error::MqttError::Io(format!("Retained message write task failed: {e}"))
+        })?
     }
 
     /// Get retained message
@@ -691,19 +700,24 @@ impl<B: StorageBackend + 'static> Storage<B> {
             return None;
         }
 
-        let mut cache = self.retained_cache.write().await;
-        if let Some(current) = cache.get(topic) {
+        let writes = self.retained_writes.lock().await;
+        if let Some(current) = self.retained_cache.read().await.get(topic) {
             return Some(current)
                 .filter(|current| !current.is_expired())
                 .cloned();
         }
-        match self.backend.get_retained_message(topic).await {
+        let loaded = match self.backend.get_retained_message(topic).await {
             Ok(Some(msg)) if !msg.is_expired() => {
-                cache.insert(topic.to_string(), msg.clone());
+                self.retained_cache
+                    .write()
+                    .await
+                    .insert(topic.to_string(), msg.clone());
                 Some(msg)
             }
             _ => None,
-        }
+        };
+        drop(writes);
+        loaded
     }
 
     /// Remove retained message.
@@ -711,13 +725,17 @@ impl<B: StorageBackend + 'static> Storage<B> {
     /// # Errors
     /// Returns an error if the backend fails to remove the message.
     pub async fn remove_retained(&self, topic: &str) -> Result<()> {
-        let mut cache = self.retained_cache.write().await;
-        let previous = cache.remove(topic);
-        let removed = self.backend.remove_retained_message(topic).await;
-        if let (Err(_), Some(previous)) = (&removed, previous) {
-            cache.insert(topic.to_string(), previous);
-        }
-        removed
+        let backend = Arc::clone(&self.backend);
+        let cache = Arc::clone(&self.retained_cache);
+        let write = Arc::clone(&self.retained_writes).lock_owned().await;
+        let topic = topic.to_string();
+        Self::run_retained_write(tokio::spawn(async move {
+            backend.remove_retained_message(&topic).await?;
+            cache.write().await.remove(&topic);
+            drop(write);
+            Ok(())
+        }))
+        .await
     }
 
     /// Get retained messages matching topic filter
