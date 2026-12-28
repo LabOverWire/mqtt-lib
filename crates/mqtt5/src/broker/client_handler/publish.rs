@@ -673,9 +673,8 @@ impl ClientHandler {
         }
 
         let payload_size = publish.payload.len();
-        let topic_name = publish.topic_name.clone();
         tracing::debug!(
-            topic = %topic_name,
+            topic = %publish.topic_name,
             qos = ?publish.qos,
             retain = publish.retain,
             payload_len = payload_size,
@@ -683,6 +682,11 @@ impl ClientHandler {
             "Sending PUBLISH to client"
         );
         let qos = publish.qos;
+        #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
+        let quic_route = self
+            .quic_connection
+            .clone()
+            .map(|conn| (conn, publish.topic_name.clone()));
         self.write_buffer.clear();
         let packet = Packet::Publish(publish);
         encode_packet_to_buffer(&packet, &mut self.write_buffer)?;
@@ -724,7 +728,7 @@ impl ClientHandler {
             }
         }
         #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
-        if let Some(conn) = self.quic_connection.clone() {
+        if let Some((conn, topic_name)) = quic_route {
             return self
                 .write_quic_publish(conn, &topic_name, qos, payload_size)
                 .await;

@@ -2000,6 +2000,7 @@ impl MessageRouter {
             let mut plans = self
                 .plan_share_groups(&share_groups, publish, &clients, publishing_client_id)
                 .await;
+            plans.reserve(regular_subs.len());
             for sub in &regular_subs {
                 if let Some(plan) = self
                     .plan_delivery(sub, publish, &clients, publishing_client_id)
