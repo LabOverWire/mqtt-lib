@@ -33,13 +33,15 @@ use crate::transport::packet_io::{
 };
 use crate::transport::PacketIo;
 use bytes::{Bytes, BytesMut};
+use futures::task::AtomicWaker;
 use mqtt5_protocol::KeepaliveConfig;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio::time::error::Elapsed;
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::{debug, info, warn};
 
@@ -47,6 +49,35 @@ use tracing::{debug, info, warn};
 pub(super) const HANDOFF_BOUND: Duration = Duration::from_secs(30);
 
 const SHUTDOWN_WRITE_GRACE: Duration = Duration::from_secs(1);
+
+pub(super) const WRITE_BATCH_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Default)]
+pub(super) struct WriteBatch {
+    pub(super) bytes: BytesMut,
+    pub(super) publishes: usize,
+    pub(super) payload_bytes: usize,
+}
+
+impl WriteBatch {
+    pub(super) fn has_room_for(&self, encoded_len: usize) -> bool {
+        self.bytes.len() + encoded_len <= WRITE_BATCH_BYTES
+    }
+
+    pub(super) fn push(&mut self, encoded: &[u8], payload_len: usize) {
+        self.bytes.extend_from_slice(encoded);
+        self.publishes += 1;
+        self.payload_bytes += payload_len;
+    }
+
+    pub(super) fn take_counts(&mut self) -> (usize, usize) {
+        self.bytes.clear();
+        (
+            std::mem::take(&mut self.publishes),
+            std::mem::take(&mut self.payload_bytes),
+        )
+    }
+}
 
 async fn shutdown_signalled(shutdown_rx: Option<&mut broadcast::Receiver<()>>) {
     match shutdown_rx {
@@ -57,25 +88,90 @@ async fn shutdown_signalled(shutdown_rx: Option<&mut broadcast::Receiver<()>>) {
     }
 }
 
-pub(super) async fn write_until_deadline(
+struct WriteWakeups {
+    task: AtomicWaker,
+    woken: AtomicBool,
+}
+
+impl Wake for WriteWakeups {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+        self.task.wake();
+    }
+}
+
+async fn until_write_stalls<F: Future>(write: F, write_timeout: Duration) -> Option<F::Output> {
+    tokio::pin!(write);
+    let wakeups = Arc::new(WriteWakeups {
+        task: AtomicWaker::new(),
+        woken: AtomicBool::new(true),
+    });
+    let write_waker = Waker::from(Arc::clone(&wakeups));
+    let idle = tokio::time::sleep(write_timeout);
+    tokio::pin!(idle);
+    std::future::poll_fn(|cx| {
+        wakeups.task.register(cx.waker());
+        if wakeups.woken.swap(false, Ordering::AcqRel) {
+            if let Poll::Ready(output) = write.as_mut().poll(&mut Context::from_waker(&write_waker))
+            {
+                return Poll::Ready(Some(output));
+            }
+            idle.as_mut().reset(Instant::now() + write_timeout);
+        }
+        idle.as_mut().poll(cx).map(|()| None)
+    })
+    .await
+}
+
+type TakeoverReceived = std::result::Result<TakeoverNotice, oneshot::error::RecvError>;
+
+async fn takeover_received(
+    disconnect_rx: Option<&mut oneshot::Receiver<TakeoverNotice>>,
+) -> TakeoverReceived {
+    match disconnect_rx {
+        Some(disconnect_rx) => disconnect_rx.await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) enum Written {
+    Finished(Result<()>),
+    Stalled,
+    TakenOver(TakeoverReceived),
+}
+
+impl From<Option<Result<()>>> for Written {
+    fn from(written: Option<Result<()>>) -> Self {
+        written.map_or(Self::Stalled, Self::Finished)
+    }
+}
+
+pub(super) async fn write_until_stalled(
     write: impl Future<Output = Result<()>>,
-    write_deadline: Instant,
+    write_timeout: Duration,
     shutdown_deadline: Option<Instant>,
     shutdown_rx: Option<&mut broadcast::Receiver<()>>,
-) -> (std::result::Result<Result<()>, Elapsed>, Option<Instant>) {
+    disconnect_rx: Option<&mut oneshot::Receiver<TakeoverNotice>>,
+) -> (Written, Option<Instant>) {
+    let write = until_write_stalls(write, write_timeout);
     tokio::pin!(write);
     if let Some(shutdown_deadline) = shutdown_deadline {
-        let written = timeout_at(write_deadline.min(shutdown_deadline), write).await;
-        return (written, Some(shutdown_deadline));
+        let written = timeout_at(shutdown_deadline, write).await.ok().flatten();
+        return (written.into(), Some(shutdown_deadline));
     }
     tokio::select! {
         biased;
-        written = timeout_at(write_deadline, &mut write) => (written, None),
+        written = &mut write => (written.into(), None),
         () = shutdown_signalled(shutdown_rx) => {
             let shutdown_deadline = Instant::now() + SHUTDOWN_WRITE_GRACE;
-            let written = timeout_at(write_deadline.min(shutdown_deadline), write).await;
-            (written, Some(shutdown_deadline))
+            let written = timeout_at(shutdown_deadline, write).await.ok().flatten();
+            (written.into(), Some(shutdown_deadline))
         }
+        received = takeover_received(disconnect_rx) => (Written::TakenOver(received), None),
     }
 }
 
@@ -178,6 +274,7 @@ pub struct ClientHandler {
     pub(super) counted_as_connected: bool,
     pub(super) released_rx: Option<oneshot::Receiver<()>>,
     pub(super) disconnect_rx: Option<oneshot::Receiver<TakeoverNotice>>,
+    interrupted_takeover: Option<TakeoverReceived>,
     pub(super) handoff_deadline: Option<Instant>,
     pub(super) handoff_waived: bool,
     pub(super) handoff_baseline: usize,
@@ -208,6 +305,7 @@ pub struct ClientHandler {
     pub(super) outbound_inflight: HashMap<u16, RoutableMessage>,
     pub(super) protocol_version: u8,
     pub(super) write_buffer: BytesMut,
+    pub(super) write_batch: WriteBatch,
     pub(super) read_buffer: BytesMut,
     pub(super) read_share: Option<ReadShare>,
     pub(super) skip_bridge_forwarding: bool,
@@ -301,6 +399,7 @@ impl ClientHandler {
             counted_as_connected: false,
             released_rx: None,
             disconnect_rx: None,
+            interrupted_takeover: None,
             handoff_deadline: None,
             handoff_waived: false,
             handoff_baseline: 0,
@@ -331,6 +430,7 @@ impl ClientHandler {
             outbound_inflight: HashMap::new(),
             protocol_version: 5,
             write_buffer: BytesMut::with_capacity(4096),
+            write_batch: WriteBatch::default(),
             read_buffer: BytesMut::with_capacity(4096),
             read_share: None,
             skip_bridge_forwarding: false,
@@ -428,9 +528,9 @@ impl ClientHandler {
     /// Panics if `client_id` is None after successful connection
     pub async fn run(mut self) -> Result<()> {
         let handshake = self.perform_connect_handshake().await;
-        let (Some(client_id), Some(mut disconnect_rx), Some(queue)) = (
+        let (Some(client_id), true, Some(queue)) = (
             self.client_id.clone().filter(|_| self.generation != 0),
-            self.disconnect_rx.take(),
+            self.disconnect_rx.is_some(),
             self.queue.clone(),
         ) else {
             return handshake.map(|_| ());
@@ -447,7 +547,7 @@ impl ClientHandler {
 
         self.fire_connect_event(&client_id).await;
 
-        let (result, exit) = match self.serve(&mut disconnect_rx).await {
+        let (result, exit) = match self.serve().await {
             Ok(exit) => (Ok(()), exit),
             Err(e) => (Err(e), LoopExit::Closed),
         };
@@ -473,7 +573,11 @@ impl ClientHandler {
                     armed_will
                 }
                 (Release::Displaced, armed_will) => {
-                    if let Ok(notice) = disconnect_rx.try_recv() {
+                    if let Some(notice) = self
+                        .disconnect_rx
+                        .as_mut()
+                        .and_then(|disconnect_rx| disconnect_rx.try_recv().ok())
+                    {
                         queue.finish_drain();
                         let TakeoverNotice {
                             released, guard, ..
@@ -526,14 +630,11 @@ impl ClientHandler {
         (release, armed_will)
     }
 
-    async fn serve(
-        &mut self,
-        disconnect_rx: &mut oneshot::Receiver<TakeoverNotice>,
-    ) -> Result<LoopExit> {
+    async fn serve(&mut self) -> Result<LoopExit> {
         if self.released_rx.is_none() {
             self.bind().await?;
         }
-        self.handle_packets(disconnect_rx).await
+        self.handle_packets().await
     }
 
     async fn bind(&mut self) -> Result<()> {
@@ -854,20 +955,41 @@ impl ClientHandler {
             }
         }
         let write_timeout = self.write_timeout();
-        let write_deadline = Instant::now() + write_timeout;
         let packet_name = packet.packet_type_name();
-        let (written, shutdown_deadline) = write_until_deadline(
+        let (written, shutdown_deadline) = write_until_stalled(
             self.transport.write_packet(packet),
-            write_deadline,
+            write_timeout,
             self.shutdown_deadline,
             self.shutdown_rx.as_mut(),
+            self.disconnect_rx.as_mut(),
         )
         .await;
         self.shutdown_deadline = shutdown_deadline;
-        written.map_err(|_| self.write_stalled(packet_name, write_timeout))?
+        self.written(written, packet_name, write_timeout)
     }
 
-    pub(super) fn write_stalled(&self, packet: &str, write_timeout: Duration) -> MqttError {
+    pub(super) fn written(
+        &mut self,
+        written: Written,
+        packet: &str,
+        write_timeout: Duration,
+    ) -> Result<()> {
+        match written {
+            Written::Finished(result) => result,
+            Written::Stalled => Err(self.write_stalled(packet, write_timeout)),
+            Written::TakenOver(received) => {
+                debug!(
+                    packet,
+                    "Session taken over during a transport write; abandoning the write"
+                );
+                self.disconnect_rx = None;
+                self.interrupted_takeover = Some(received);
+                Err(MqttError::ServerDisconnect(ReasonCode::SessionTakenOver))
+            }
+        }
+    }
+
+    fn write_stalled(&self, packet: &str, write_timeout: Duration) -> MqttError {
         if self.shutdown_deadline.is_some() {
             warn!(
                 packet,
@@ -988,7 +1110,8 @@ impl ClientHandler {
         }
     }
 
-    /// Time one delivery batch may occupy the task before the socket is serviced again.
+    /// Time after which a delivery batch takes no more messages, so the socket is serviced
+    /// again once the messages already taken are written.
     pub(super) fn batch_time_budget(&self) -> Duration {
         if self.keep_alive.is_zero() {
             ROUTE_BUDGET_MAX
@@ -1141,15 +1264,31 @@ impl ClientHandler {
         (delivering, window_open)
     }
 
-    async fn handle_packets(
-        &mut self,
-        disconnect_rx: &mut oneshot::Receiver<TakeoverNotice>,
-    ) -> Result<LoopExit> {
+    fn takeover_exit(received: TakeoverReceived) -> LoopExit {
+        if let Ok(notice) = received {
+            LoopExit::TakenOver(notice)
+        } else {
+            debug!("Router dropped this connection's entry");
+            LoopExit::Closed
+        }
+    }
+
+    async fn handle_packets(&mut self) -> Result<LoopExit> {
+        let exit = self.packet_loop().await;
+        self.interrupted_takeover
+            .take()
+            .map_or(exit, |received| Ok(Self::takeover_exit(received)))
+    }
+
+    async fn packet_loop(&mut self) -> Result<LoopExit> {
         let max_size = self.max_packet_size();
         let read_limit = self.read_limit();
         let queue = self.queue.clone();
 
         loop {
+            if let Some(received) = self.interrupted_takeover.take() {
+                return Ok(Self::takeover_exit(received));
+            }
             if self.shutdown_deadline.is_some() {
                 self.send_shutting_down().await;
                 return Ok(LoopExit::Shutdown);
@@ -1228,13 +1367,12 @@ impl ClientHandler {
                     self.drain_backlog().await?;
                 }
 
-                notice = &mut *disconnect_rx => {
-                    let Ok(notice) = notice else {
-                        debug!("Router dropped this connection's entry");
-                        return Ok(LoopExit::Closed);
-                    };
-                    self.send_taken_over().await;
-                    return Ok(LoopExit::TakenOver(notice));
+                received = takeover_received(self.disconnect_rx.as_mut()) => {
+                    self.disconnect_rx = None;
+                    if received.is_ok() {
+                        self.send_taken_over().await;
+                    }
+                    return Ok(Self::takeover_exit(received));
                 }
 
                 () = shutdown_signalled(self.shutdown_rx.as_mut()) => {
@@ -1359,6 +1497,7 @@ impl ClientHandler {
                 Err(_) => break,
             }
         }
+        self.flush_write_batch().await?;
         if lane == Lane::Qos1 && self.qos1_rx.is_empty() {
             if let Some(queue) = &self.queue {
                 if queue.count() > 0 {
