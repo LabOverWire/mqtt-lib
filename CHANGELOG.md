@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The workspace release profile optimizes for speed (`opt-level = 3`) instead of size (`"z"`)** (#233), so the `mqttv5` release binaries and the Docker image are built for speed. In the measurements in #233 this lowered broker CPU by 10 to 20% at the same load and raised the fan-out ceiling from 258K to 296K deliveries/s; the stripped Linux binary grows from 8.5 MB to 13.4 MB. The wasm builds in `release.yml`, `cargo make wasm-build`, `examples/build.sh` and the `wasm-pack build` commands in `WASM_USAGE.md` and the codec-compression and google-jwt-auth examples set `CARGO_PROFILE_RELEASE_OPT_LEVEL=z`, so the npm package stays size-optimized; a wasm build with plain `--release` grows from 1.64 MB to 1.88 MB.
+
 ### Fixed
 
 - **A `Storage::store_retained` or `Storage::remove_retained` call dropped before it returns leaves the retained cache in agreement with the backend** (#489). Both changed the cache before awaiting the backend, so a dropped `store_retained` left the cache serving a message the backend never stored, and a dropped `remove_retained` left it without a message the backend still held. Each call now first takes a retained write lock and then runs in a spawned tokio task that holds the lock, calls the backend, and changes the cache only when the backend call succeeds. Once a call has the lock it runs to completion even if the caller is dropped; a call dropped while still waiting for the lock is not applied. Reads of cached topics no longer wait for a `store_retained` or `remove_retained` backend call in progress, and a failed backend call leaves the cache as it was instead of putting the previous entry back. Both methods now need a tokio runtime, and a backend call that panics is returned as an `Io` error with the cache unchanged. `RetainedMessages` forwards to these methods. The broker's own retained store was not affected.

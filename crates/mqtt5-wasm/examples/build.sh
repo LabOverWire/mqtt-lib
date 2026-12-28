@@ -4,7 +4,7 @@ set -e
 echo "Building WASM package..."
 cd "$(dirname "$0")/.."
 
-cargo build --target wasm32-unknown-unknown --release --features client,broker,codec
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo build --target wasm32-unknown-unknown --release --features client,broker,codec
 
 mkdir -p pkg
 wasm-bindgen --target web --out-dir pkg ../../target/wasm32-unknown-unknown/release/mqtt5_wasm.wasm

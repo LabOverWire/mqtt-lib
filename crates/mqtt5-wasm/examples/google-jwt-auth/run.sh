@@ -51,7 +51,7 @@ build_wasm() {
     else
         echo "Building mqtt5-wasm package..."
         cd "$REPO_ROOT/crates/mqtt5-wasm"
-        wasm-pack build --target web --out-dir "$pkg_dir"
+        CARGO_PROFILE_RELEASE_OPT_LEVEL=z wasm-pack build --target web --out-dir "$pkg_dir"
         echo "WASM package built successfully."
     fi
     echo ""
@@ -102,7 +102,7 @@ get_client_id() {
     echo "│ 4. Copy the Client ID                                           │"
     echo "└─────────────────────────────────────────────────────────────────┘"
     echo ""
-    read -p "Enter Google Client ID: " GOOGLE_CLIENT_ID
+    read -r -p "Enter Google Client ID: " GOOGLE_CLIENT_ID
 
     if [[ -z "$GOOGLE_CLIENT_ID" ]]; then
         echo "Error: Client ID is required"

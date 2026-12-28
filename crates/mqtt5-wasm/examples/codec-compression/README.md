@@ -27,7 +27,7 @@ Build the WASM package with the `codec` feature enabled:
 
 ```bash
 cd crates/mqtt5-wasm
-wasm-pack build --target web --features codec --out-dir examples/codec-compression/pkg
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z wasm-pack build --target web --out-dir examples/codec-compression/pkg --features codec
 ```
 
 ## Running
