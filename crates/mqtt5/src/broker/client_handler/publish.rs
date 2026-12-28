@@ -1309,7 +1309,7 @@ mod write_batch_tests {
         assert!(total > 30 * 1000, "only {total} bytes reached the consumer");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn consumer_that_stops_reading_is_disconnected_after_the_write_timeout() {
         let (server_io, client_io) = tokio::io::duplex(8 * 1024);
         let (mut handler, _stats, _shutdown_tx) = handler_on(server_io).await;
@@ -1326,7 +1326,7 @@ mod write_batch_tests {
             "expected a stalled-write timeout, got {result:?}"
         );
         assert!(
-            elapsed >= write_timeout && elapsed < write_timeout + Duration::from_millis(500),
+            elapsed >= write_timeout && elapsed <= write_timeout + Duration::from_millis(2),
             "disconnected after {elapsed:?}, write timeout is {write_timeout:?}"
         );
     }
