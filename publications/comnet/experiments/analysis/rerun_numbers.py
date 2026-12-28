@@ -44,6 +44,7 @@ SECTIONS = [
             "holpackets",
             "payloadpackets",
             "sweeppackets",
+            "holjitter",
             "payload",
         ],
     ),

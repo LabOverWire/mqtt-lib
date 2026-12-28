@@ -19,6 +19,7 @@ SCRIPTS = [
     "fig09_throughput_vs_loss.py",
     "fig_emqx_mapping.py",
     "fig_hol_excess.py",
+    "fig_hol_jitter.py",
     "fig_hol_qos1.py",
     "fig_payload_sweep.py",
     "fig_tcp_rto.py",
@@ -191,6 +192,6 @@ def test_generate_all_names_the_figures_waiting_on_data(tmp_path):
     done = run_figure("generate_all.py", tmp_path, tmp_path / "out")
     assert done.returncode == 0, done.stderr
     assert done.stdout.splitlines()[-1] == "Waiting on data: " + ", ".join(
-        f"Figure_{number}" for number in range(3, 12)
+        f"Figure_{number}" for number in range(3, 13)
     )
     assert not list((tmp_path / "out").glob("*.pdf"))

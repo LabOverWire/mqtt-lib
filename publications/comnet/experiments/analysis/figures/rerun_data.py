@@ -9,8 +9,10 @@ sys.path.insert(0, str(FIGURES.parent))
 
 rerun_numbers = importlib.import_module("rerun_numbers")
 lost_packets = importlib.import_module("lost_packets")
+hold_wait = importlib.import_module("hold_wait")
 
 CAPTURE_PHASES = {"holpackets", "sweeppackets"}
+JITTER_PHASE = "holjitter"
 
 HOL_ARMS = [
     ("tcp", "tcp"),
@@ -38,6 +40,8 @@ def load(results, phases, jobs):
     data = rerun_numbers.collect(results, jobs, phases)["phases"]
     if CAPTURE_PHASES <= set(phases):
         data["lost_packets"] = lost_packets.workloads(results)
+    if JITTER_PHASE in phases:
+        data["hold_wait"] = hold_wait.summarise(results, jobs)["cases"]
     return data
 
 
