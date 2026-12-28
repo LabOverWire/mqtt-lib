@@ -768,10 +768,11 @@ impl ClientHandler {
             write_timeout,
             self.shutdown_deadline,
             self.shutdown_rx.as_mut(),
+            self.disconnect_rx.as_mut(),
         )
         .await;
         self.shutdown_deadline = shutdown_deadline;
-        written.ok_or_else(|| self.write_stalled("PUBLISH", write_timeout))?
+        self.written(written, "PUBLISH", write_timeout)
     }
 
     /// Wakes this handler's drain; every trigger goes through the queue's Notify.
@@ -856,16 +857,19 @@ impl ClientHandler {
         let write_timeout = self.write_timeout();
         let shutdown_deadline = self.shutdown_deadline;
         let mut shutdown_rx = self.shutdown_rx.take();
+        let mut disconnect_rx = self.disconnect_rx.take();
         let (written, shutdown_deadline) = write_until_stalled(
             self.write_quic_publish_bytes(conn, topic, qos),
             write_timeout,
             shutdown_deadline,
             shutdown_rx.as_mut(),
+            disconnect_rx.as_mut(),
         )
         .await;
         self.shutdown_rx = shutdown_rx;
+        self.disconnect_rx = disconnect_rx;
         self.shutdown_deadline = shutdown_deadline;
-        written.ok_or_else(|| self.write_stalled("PUBLISH", write_timeout))??;
+        self.written(written, "PUBLISH", write_timeout)?;
         self.stats.publish_sent(payload_size);
         Ok(())
     }
@@ -976,11 +980,11 @@ impl ClientHandler {
 
 #[cfg(all(test, feature = "transport-websocket"))]
 mod write_batch_tests {
-    use super::super::{ClientHandler, Lane, WRITE_BATCH_BYTES};
+    use super::super::{ClientHandler, Lane, LoopExit, WRITE_BATCH_BYTES};
     use crate::broker::auth::AllowAllAuthProvider;
     use crate::broker::config::BrokerConfig;
     use crate::broker::resource_monitor::{ResourceLimits, ResourceMonitor};
-    use crate::broker::router::{MessageRouter, RoutableMessage};
+    use crate::broker::router::{DeliveryLanes, MessageRouter, RoutableMessage};
     use crate::broker::storage::{unix_millis_now, QueueLimits, QueueRegistry, QueuedMessage};
     use crate::broker::sys_topics::BrokerStats;
     use crate::broker::transport::BrokerTransport;
@@ -996,8 +1000,8 @@ mod write_batch_tests {
     use std::collections::HashSet;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, DuplexStream};
-    use tokio::sync::broadcast;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+    use tokio::sync::{broadcast, oneshot};
     use tokio::time::Instant;
     use tokio_tungstenite::tungstenite::protocol::Role;
     use tokio_tungstenite::tungstenite::Message;
@@ -1276,7 +1280,7 @@ mod write_batch_tests {
         handler.send_lane_batch(first, Lane::Qos0).await
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_consumer_that_keeps_reading_is_not_treated_as_stalled() {
         let (server_io, mut client_io) = tokio::io::duplex(8 * 1024);
         let (mut handler, _stats, _shutdown_tx) = handler_on(server_io).await;
@@ -1351,6 +1355,156 @@ mod write_batch_tests {
             handler.write_batch.bytes.capacity() <= 2 * WRITE_BATCH_BYTES,
             "batch buffer keeps {} bytes after one large packet",
             handler.write_batch.bytes.capacity()
+        );
+    }
+
+    const MASKED_PINGREQ: [u8; 8] = [0x82, 0x82, 0, 0, 0, 0, 0xC0, 0x00];
+
+    fn spawn_slow_reader(mut client_read: ReadHalf<DuplexStream>, read_chunk: usize) {
+        tokio::spawn(async move {
+            let mut chunk = vec![0u8; read_chunk];
+            while let Ok(1..) = client_read.read(&mut chunk).await {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+    }
+
+    fn spawn_pinger(mut client_write: WriteHalf<DuplexStream>, ping_every: Duration) {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(ping_every).await;
+                if client_write.write_all(&MASKED_PINGREQ).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    async fn serve_slow_consumer(
+        messages: usize,
+        payload_len: usize,
+        read_chunk: usize,
+        ping_every: Duration,
+    ) -> Option<crate::error::Result<LoopExit>> {
+        let (server_io, client_io) = tokio::io::duplex(1024);
+        let (mut handler, _stats, _shutdown_tx) = handler_on(server_io).await;
+        handler.keep_alive = Duration::from_secs(1);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        spawn_slow_reader(client_read, read_chunk);
+        spawn_pinger(client_write, ping_every);
+        for index in 0..messages {
+            handler
+                .qos0_tx
+                .try_send(routable(index, payload_len, QoS::AtMostOnce))
+                .expect("lane has room");
+        }
+        let (takeover_tx, takeover_rx) = oneshot::channel();
+        handler.disconnect_rx = Some(takeover_rx);
+        let outcome = tokio::time::timeout(Duration::from_secs(30), handler.handle_packets())
+            .await
+            .ok();
+        drop(takeover_tx);
+        outcome
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinging_client_survives_a_batch_flush_longer_than_the_keep_alive() {
+        let outcome = serve_slow_consumer(30, 1000, 256, Duration::from_millis(500)).await;
+        assert!(outcome.is_none(), "handler exited: {outcome:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinging_client_survives_a_large_packet_write_longer_than_the_keep_alive() {
+        let outcome = serve_slow_consumer(1, 100_000, 1024, Duration::from_millis(500)).await;
+        assert!(outcome.is_none(), "handler exited: {outcome:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_client_times_out_after_a_slow_batch_flush() {
+        let outcome = serve_slow_consumer(30, 1000, 256, Duration::from_secs(1000)).await;
+        assert!(
+            matches!(outcome, Some(Err(MqttError::KeepAliveTimeout))),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takeover_during_a_slow_consumer_write_ends_it_and_hands_off_unacked_messages() {
+        let (server_io, client_io) = tokio::io::duplex(1024);
+        let (mut handler, _stats, _shutdown_tx) = handler_on(server_io).await;
+        handler.keep_alive = Duration::from_secs(1);
+        handler.bound = true;
+        let (client_read, client_write) = tokio::io::split(client_io);
+        spawn_slow_reader(client_read, 256);
+        spawn_pinger(client_write, Duration::from_millis(500));
+        let router = Arc::clone(&handler.router);
+        let queue = router.queue_handle("batched");
+        let (takeover_tx, takeover_rx) = oneshot::channel();
+        router
+            .register_session_as(
+                1,
+                "batched".to_string(),
+                DeliveryLanes {
+                    qos1_tx: handler.qos1_tx.clone(),
+                    qos0_tx: handler.qos0_tx.clone(),
+                },
+                Arc::clone(&queue),
+                takeover_tx,
+                false,
+            )
+            .await;
+        handler.disconnect_rx = Some(takeover_rx);
+        handler.queue = Some(Arc::clone(&queue));
+        handler.handoff_baseline = queue.handoffs();
+        let messages = 30;
+        for index in 0..messages {
+            handler
+                .qos1_tx
+                .try_send(routable(index, 1000, QoS::AtLeastOnce))
+                .expect("lane has room");
+        }
+        let displacer_queue = Arc::clone(&queue);
+        let displacer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let (qos1_tx, _qos1_rx) = tokio::sync::mpsc::channel(8);
+            let (qos0_tx, _qos0_rx) = tokio::sync::mpsc::channel(8);
+            let (new_tx, _new_rx) = oneshot::channel();
+            let registration = router
+                .register_session_as(
+                    2,
+                    "batched".to_string(),
+                    DeliveryLanes { qos1_tx, qos0_tx },
+                    displacer_queue,
+                    new_tx,
+                    false,
+                )
+                .await;
+            let noticed_at = Instant::now();
+            let released = registration.released.expect("an older owner hands off");
+            let released = tokio::time::timeout(Duration::from_secs(60), released).await;
+            (noticed_at, released.is_ok_and(|released| released.is_ok()))
+        });
+
+        let exit = tokio::time::timeout(Duration::from_secs(60), handler.handle_packets())
+            .await
+            .expect("handler exits");
+        let exited_at = Instant::now();
+        let Ok(LoopExit::TakenOver(notice)) = exit else {
+            panic!("expected a takeover exit, got {exit:?}");
+        };
+        handler.hand_off(&queue, notice).await;
+        let (noticed_at, released) = displacer.await.expect("displacer finishes");
+
+        assert!(
+            exited_at - noticed_at < Duration::from_millis(100),
+            "the handler noticed the takeover {:?} after it was sent",
+            exited_at - noticed_at
+        );
+        assert!(released, "the new session saw the hand-off released");
+        assert_eq!(
+            queue.count(),
+            messages,
+            "every unacknowledged QoS 1 message goes back to the session queue"
         );
     }
 }
