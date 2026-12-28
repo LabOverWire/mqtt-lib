@@ -73,10 +73,8 @@ impl TryFrom<String> for MqttString {
     }
 }
 
-/// Encodes a UTF-8 string with a 2-byte length prefix (compatibility function)
-///
-/// This function provides compatibility with the old string module API.
-/// Prefer using `MqttString::create(string)?.to_be_bytes()` for new code.
+/// Encodes a UTF-8 string with a 2-byte length prefix directly into `buf`
+/// without allocating. Nothing is written when an error is returned.
 ///
 /// # Errors
 ///
