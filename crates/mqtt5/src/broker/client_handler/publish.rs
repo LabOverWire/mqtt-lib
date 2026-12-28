@@ -24,7 +24,7 @@ use crate::telemetry::propagation;
 
 use crate::broker::router::RoutableMessage;
 
-use super::{write_until_deadline, ClientHandler, InflightPublish};
+use super::{write_until_stalled, ClientHandler, InflightPublish, WRITE_BATCH_BYTES};
 
 fn acknowledged_packet_id(publish: &PublishPacket) -> Result<u16> {
     publish.packet_id.ok_or_else(|| {
@@ -736,6 +736,14 @@ impl ClientHandler {
         if !self.write_batch.has_room_for(self.write_buffer.len()) {
             self.flush_write_batch().await?;
         }
+        if self.write_buffer.len() > WRITE_BATCH_BYTES {
+            let encoded = std::mem::take(&mut self.write_buffer);
+            let written = self.write_publish_bytes(&encoded).await;
+            self.write_buffer = encoded;
+            written?;
+            self.stats.publish_sent(payload_size);
+            return Ok(());
+        }
         self.write_batch.push(&self.write_buffer, payload_size);
         Ok(())
     }
@@ -744,20 +752,26 @@ impl ClientHandler {
         if self.write_batch.bytes.is_empty() {
             return Ok(());
         }
+        let batch = std::mem::take(&mut self.write_batch.bytes);
+        let written = self.write_publish_bytes(&batch).await;
+        self.write_batch.bytes = batch;
+        let (publishes, payload_bytes) = self.write_batch.take_counts();
+        written?;
+        self.stats.publishes_sent(publishes, payload_bytes);
+        Ok(())
+    }
+
+    async fn write_publish_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         let write_timeout = self.write_timeout();
-        let write_deadline = tokio::time::Instant::now() + write_timeout;
-        let (written, shutdown_deadline) = write_until_deadline(
-            self.transport.write(&self.write_batch.bytes),
-            write_deadline,
+        let (written, shutdown_deadline) = write_until_stalled(
+            self.transport.write(bytes),
+            write_timeout,
             self.shutdown_deadline,
             self.shutdown_rx.as_mut(),
         )
         .await;
         self.shutdown_deadline = shutdown_deadline;
-        let (publishes, payload_bytes) = self.write_batch.take_counts();
-        written.map_err(|_| self.write_stalled("PUBLISH", write_timeout))??;
-        self.stats.publishes_sent(publishes, payload_bytes);
-        Ok(())
+        written.ok_or_else(|| self.write_stalled("PUBLISH", write_timeout))?
     }
 
     /// Wakes this handler's drain; every trigger goes through the queue's Notify.
@@ -840,25 +854,24 @@ impl ClientHandler {
         payload_size: usize,
     ) -> Result<()> {
         let write_timeout = self.write_timeout();
-        let write_deadline = tokio::time::Instant::now() + write_timeout;
         let shutdown_deadline = self.shutdown_deadline;
         let mut shutdown_rx = self.shutdown_rx.take();
-        let (written, shutdown_deadline) = write_until_deadline(
-            self.write_publish_bytes(conn, topic, qos),
-            write_deadline,
+        let (written, shutdown_deadline) = write_until_stalled(
+            self.write_quic_publish_bytes(conn, topic, qos),
+            write_timeout,
             shutdown_deadline,
             shutdown_rx.as_mut(),
         )
         .await;
         self.shutdown_rx = shutdown_rx;
         self.shutdown_deadline = shutdown_deadline;
-        written.map_err(|_| self.write_stalled("PUBLISH", write_timeout))??;
+        written.ok_or_else(|| self.write_stalled("PUBLISH", write_timeout))??;
         self.stats.publish_sent(payload_size);
         Ok(())
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "transport-quic"))]
-    async fn write_publish_bytes(
+    async fn write_quic_publish_bytes(
         &mut self,
         conn: Arc<quinn::Connection>,
         topic: &str,
@@ -972,6 +985,7 @@ mod write_batch_tests {
     use crate::broker::sys_topics::BrokerStats;
     use crate::broker::transport::BrokerTransport;
     use crate::broker::websocket_server::WebSocketStreamWrapper;
+    use crate::error::MqttError;
     use crate::packet::publish::PublishPacket;
     use crate::packet::Packet;
     use crate::time::Duration;
@@ -982,8 +996,9 @@ mod write_batch_tests {
     use std::collections::HashSet;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
-    use tokio::io::DuplexStream;
+    use tokio::io::{AsyncReadExt, DuplexStream};
     use tokio::sync::broadcast;
+    use tokio::time::Instant;
     use tokio_tungstenite::tungstenite::protocol::Role;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::WebSocketStream;
@@ -1003,8 +1018,15 @@ mod write_batch_tests {
         broadcast::Sender<()>,
     ) {
         let (server_io, client_io) = tokio::io::duplex(4 * 1024 * 1024);
-        let server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let (handler, stats, shutdown_tx) = handler_on(server_io).await;
+        (handler, client_ws, stats, shutdown_tx)
+    }
+
+    async fn handler_on(
+        server_io: DuplexStream,
+    ) -> (ClientHandler, Arc<BrokerStats>, broadcast::Sender<()>) {
+        let server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let stats = Arc::new(BrokerStats::new());
         let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
         let mut handler = ClientHandler::new(
@@ -1021,7 +1043,7 @@ mod write_batch_tests {
         handler.protocol_version = 5;
         handler.client_id = Some("batched".to_string());
         handler.window = 1000;
-        (handler, client_ws, stats, shutdown_tx)
+        (handler, stats, shutdown_tx)
     }
 
     fn routable(index: usize, payload_len: usize, qos: QoS) -> RoutableMessage {
@@ -1237,5 +1259,98 @@ mod write_batch_tests {
         assert_eq!(handler.outbound_inflight.len(), messages);
         assert_eq!(queue.count(), 0);
         assert!(!queue.draining(), "the drain finished after the write");
+    }
+
+    async fn send_qos0_backlog(
+        handler: &mut ClientHandler,
+        messages: usize,
+        payload_len: usize,
+    ) -> crate::error::Result<()> {
+        for index in 0..messages {
+            handler
+                .qos0_tx
+                .try_send(routable(index, payload_len, QoS::AtMostOnce))
+                .expect("lane has room");
+        }
+        let first = handler.qos0_rx.try_recv().expect("first queued");
+        handler.send_lane_batch(first, Lane::Qos0).await
+    }
+
+    #[tokio::test]
+    async fn slow_consumer_that_keeps_reading_is_not_treated_as_stalled() {
+        let (server_io, mut client_io) = tokio::io::duplex(8 * 1024);
+        let (mut handler, _stats, _shutdown_tx) = handler_on(server_io).await;
+        handler.keep_alive = Duration::from_secs(1);
+        let write_timeout = handler.write_timeout();
+        let reader = tokio::spawn(async move {
+            let mut chunk = [0u8; 1024];
+            let mut total = 0usize;
+            while let Ok(read @ 1..) = client_io.read(&mut chunk).await {
+                total += read;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            total
+        });
+
+        let started = Instant::now();
+        let result = send_qos0_backlog(&mut handler, 30, 1000).await;
+        let elapsed = started.elapsed();
+        drop(handler);
+        let total = reader.await.expect("reader finishes");
+
+        assert!(
+            elapsed > write_timeout,
+            "the backlog took {elapsed:?}, so the consumer never had to outlast {write_timeout:?}"
+        );
+        assert!(
+            result.is_ok(),
+            "a consumer reading 10 KB/s was cut off after {elapsed:?}: {result:?}"
+        );
+        assert!(total > 30 * 1000, "only {total} bytes reached the consumer");
+    }
+
+    #[tokio::test]
+    async fn consumer_that_stops_reading_is_disconnected_after_the_write_timeout() {
+        let (server_io, client_io) = tokio::io::duplex(8 * 1024);
+        let (mut handler, _stats, _shutdown_tx) = handler_on(server_io).await;
+        handler.keep_alive = Duration::from_secs(1);
+        let write_timeout = handler.write_timeout();
+
+        let started = Instant::now();
+        let result = send_qos0_backlog(&mut handler, 30, 1000).await;
+        let elapsed = started.elapsed();
+        drop(client_io);
+
+        assert!(
+            matches!(result, Err(MqttError::Timeout)),
+            "expected a stalled-write timeout, got {result:?}"
+        );
+        assert!(
+            elapsed >= write_timeout && elapsed < write_timeout + Duration::from_millis(500),
+            "disconnected after {elapsed:?}, write timeout is {write_timeout:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn packet_larger_than_the_batch_cap_does_not_grow_the_batch_buffer() {
+        let (mut handler, mut client_ws, stats, _shutdown_tx) = handler_with_peer().await;
+        let payload_len = 2 * 1024 * 1024;
+        let sent = tokio::spawn(async move {
+            handler
+                .send_lane_batch(routable(0, payload_len, QoS::AtMostOnce), Lane::Qos0)
+                .await
+                .expect("sent");
+            handler
+        });
+
+        let received = receive_publishes(&mut client_ws, 1).await;
+        let handler = sent.await.expect("sender finishes");
+        assert_eq!(received.publishes[0].payload.len(), payload_len);
+        assert_eq!(stats.publish_sent.load(Ordering::Relaxed), 1);
+        assert!(
+            handler.write_batch.bytes.capacity() <= 2 * WRITE_BATCH_BYTES,
+            "batch buffer keeps {} bytes after one large packet",
+            handler.write_batch.bytes.capacity()
+        );
     }
 }

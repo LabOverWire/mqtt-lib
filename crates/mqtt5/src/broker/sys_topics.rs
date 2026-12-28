@@ -94,7 +94,9 @@ impl BrokerStats {
         self.message_sent(bytes);
     }
 
-    pub fn publishes_sent(&self, publishes: usize, bytes: usize) {
+    /// Record several publish messages sent in one write
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn publishes_sent(&self, publishes: usize, bytes: usize) {
         self.publish_sent
             .fetch_add(publishes as u64, Ordering::Relaxed);
         self.messages_sent

@@ -33,13 +33,15 @@ use crate::transport::packet_io::{
 };
 use crate::transport::PacketIo;
 use bytes::{Bytes, BytesMut};
+use futures::task::AtomicWaker;
 use mqtt5_protocol::KeepaliveConfig;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio::time::error::Elapsed;
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::{debug, info, warn};
 
@@ -59,7 +61,7 @@ pub(super) struct WriteBatch {
 
 impl WriteBatch {
     pub(super) fn has_room_for(&self, encoded_len: usize) -> bool {
-        self.bytes.is_empty() || self.bytes.len() + encoded_len <= WRITE_BATCH_BYTES
+        self.bytes.len() + encoded_len <= WRITE_BATCH_BYTES
     }
 
     pub(super) fn push(&mut self, encoded: &[u8], payload_len: usize) {
@@ -86,23 +88,63 @@ async fn shutdown_signalled(shutdown_rx: Option<&mut broadcast::Receiver<()>>) {
     }
 }
 
-pub(super) async fn write_until_deadline(
+struct WriteWakeups {
+    task: AtomicWaker,
+    woken: AtomicBool,
+}
+
+impl Wake for WriteWakeups {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+        self.task.wake();
+    }
+}
+
+async fn until_write_stalls<F: Future>(write: F, write_timeout: Duration) -> Option<F::Output> {
+    tokio::pin!(write);
+    let wakeups = Arc::new(WriteWakeups {
+        task: AtomicWaker::new(),
+        woken: AtomicBool::new(true),
+    });
+    let write_waker = Waker::from(Arc::clone(&wakeups));
+    let idle = tokio::time::sleep(write_timeout);
+    tokio::pin!(idle);
+    std::future::poll_fn(|cx| {
+        wakeups.task.register(cx.waker());
+        if wakeups.woken.swap(false, Ordering::AcqRel) {
+            if let Poll::Ready(output) = write.as_mut().poll(&mut Context::from_waker(&write_waker))
+            {
+                return Poll::Ready(Some(output));
+            }
+            idle.as_mut().reset(Instant::now() + write_timeout);
+        }
+        idle.as_mut().poll(cx).map(|()| None)
+    })
+    .await
+}
+
+pub(super) async fn write_until_stalled(
     write: impl Future<Output = Result<()>>,
-    write_deadline: Instant,
+    write_timeout: Duration,
     shutdown_deadline: Option<Instant>,
     shutdown_rx: Option<&mut broadcast::Receiver<()>>,
-) -> (std::result::Result<Result<()>, Elapsed>, Option<Instant>) {
+) -> (Option<Result<()>>, Option<Instant>) {
+    let write = until_write_stalls(write, write_timeout);
     tokio::pin!(write);
     if let Some(shutdown_deadline) = shutdown_deadline {
-        let written = timeout_at(write_deadline.min(shutdown_deadline), write).await;
+        let written = timeout_at(shutdown_deadline, write).await.ok().flatten();
         return (written, Some(shutdown_deadline));
     }
     tokio::select! {
         biased;
-        written = timeout_at(write_deadline, &mut write) => (written, None),
+        written = &mut write => (written, None),
         () = shutdown_signalled(shutdown_rx) => {
             let shutdown_deadline = Instant::now() + SHUTDOWN_WRITE_GRACE;
-            let written = timeout_at(write_deadline.min(shutdown_deadline), write).await;
+            let written = timeout_at(shutdown_deadline, write).await.ok().flatten();
             (written, Some(shutdown_deadline))
         }
     }
@@ -885,17 +927,16 @@ impl ClientHandler {
             }
         }
         let write_timeout = self.write_timeout();
-        let write_deadline = Instant::now() + write_timeout;
         let packet_name = packet.packet_type_name();
-        let (written, shutdown_deadline) = write_until_deadline(
+        let (written, shutdown_deadline) = write_until_stalled(
             self.transport.write_packet(packet),
-            write_deadline,
+            write_timeout,
             self.shutdown_deadline,
             self.shutdown_rx.as_mut(),
         )
         .await;
         self.shutdown_deadline = shutdown_deadline;
-        written.map_err(|_| self.write_stalled(packet_name, write_timeout))?
+        written.ok_or_else(|| self.write_stalled(packet_name, write_timeout))?
     }
 
     pub(super) fn write_stalled(&self, packet: &str, write_timeout: Duration) -> MqttError {
