@@ -64,7 +64,7 @@ pub fn skip_if_missing(sut: &SutHandle, requirements: &[Requirement]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capabilities::Capabilities;
+    use crate::capabilities::{Capabilities, Support};
     use crate::sut::{SutDescriptor, SutHandle};
 
     fn external_sut(caps: Capabilities) -> SutHandle {
@@ -96,7 +96,7 @@ mod tests {
     #[test]
     fn skip_returns_first_unmet_requirement() {
         let caps = Capabilities {
-            shared_subscription_available: false,
+            shared_subscription_available: Support::Unsupported,
             ..Capabilities::default()
         };
         let sut = external_sut(caps);

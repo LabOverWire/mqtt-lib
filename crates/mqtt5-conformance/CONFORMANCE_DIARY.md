@@ -42,6 +42,14 @@
 
 ## Diary Entries
 
+### Capability flags as `Support` (2026-12-27)
+
+**Trigger**: #312, `#[allow(clippy::struct_excessive_bools)]` on `Capabilities` and `TransportSupport`.
+
+**Change**: the boolean capability fields are now `capabilities::Support` (`Supported` or `Unsupported`), deserialized from and serialized to `true` and `false`, so `sut.toml` descriptors and `profiles.toml` keep their keys and values. `Requirement::matches` compares against `Support::Supported`. `HookSupport` keeps its two bools.
+
+**Tests**: every fixture under `tests/fixtures`, `profiles_toml_parses_against_capabilities_schema`, `capabilities_deserialize_from_partial_toml` and `manifest_load` pass unchanged; the conformance CLI report still prints booleans.
+
 ### `mqtt5-wasm` client PUBREL resend order (2026-11-26)
 
 **Trigger**: #304, the open item from the 2026-11-04 entry. After a resume the wasm client resent PUBRELs in PUBLISH order: PUBRECs received as 3, 1, 2 with 1 completed were resent as PUBREL 2, 3.
