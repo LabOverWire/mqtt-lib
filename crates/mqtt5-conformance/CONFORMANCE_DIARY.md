@@ -48,7 +48,7 @@
 
 **Change**: the boolean capability fields are now `capabilities::Support` (`Supported` or `Unsupported`), deserialized from and serialized to `true` and `false`, so `sut.toml` descriptors and `profiles.toml` keep their keys and values. `Requirement::matches` compares against `Support::Supported`. `HookSupport` keeps its two bools.
 
-**Tests**: every fixture under `tests/fixtures`, `profiles_toml_parses_against_capabilities_schema`, `capabilities_deserialize_from_partial_toml` and `manifest_load` pass unchanged; the conformance CLI report still prints booleans.
+**Tests**: every fixture under `tests/fixtures` and `manifest_load` pass unchanged; `profiles_toml_parses_against_capabilities_schema` and `capabilities_deserialize_from_partial_toml` pass with their assertions moved to `Support`; the conformance CLI report still prints booleans.
 
 ### `mqtt5-wasm` client PUBREL resend order (2026-11-26)
 
