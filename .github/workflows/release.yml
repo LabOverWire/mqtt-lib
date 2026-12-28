@@ -96,7 +96,7 @@ jobs:
         env:
           VERSION: ${{ steps.npm-check.outputs.version }}
         run: |
-          cargo build --target wasm32-unknown-unknown --release -p mqtt5-wasm --features client,broker,codec
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo build --target wasm32-unknown-unknown --release -p mqtt5-wasm --features client,broker,codec
           bindgen_version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)
           test -n "$bindgen_version"
           cargo install wasm-bindgen-cli --version "$bindgen_version" --locked

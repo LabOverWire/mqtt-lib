@@ -23,7 +23,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-opt-level = "z"
+opt-level = 3
 
 [profile.dev]
 debug = true
