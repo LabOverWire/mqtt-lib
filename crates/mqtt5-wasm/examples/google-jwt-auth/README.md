@@ -95,7 +95,7 @@ await client.publish('test/hello', new TextEncoder().encode('Hello!'));
 
 | Feature | MQTT.js | mqtt5-wasm |
 |---------|---------|------------|
-| Size | ~50KB | ~200KB |
+| Size | ~50KB | ~360KB (~125KB gzipped) |
 | Protocol | Third-party implementation | Our Rust implementation |
 | API | Callback-based | Async/Promise |
 | MQTT v5 | Full support | Full support |
