@@ -1,4 +1,4 @@
-\begin{thebibliography}{30}
+\begin{thebibliography}{32}
 \expandafter\ifx\csname natexlab\endcsname\relax\def\natexlab#1{#1}\fi
 \providecommand{\url}[1]{\texttt{#1}}
 \providecommand{\href}[2]{#2}
@@ -28,6 +28,17 @@
 \newblock \bibinfo{title}{Experiment data for ``{Evaluating Stream Mapping
   Strategies for MQTT over QUIC}''}.
 \newblock \DOIprefix\doi{10.5281/zenodo.19098819}.
+%Type = Misc
+\bibitem[{Chiariotti et~al.(2020)Chiariotti, Deshpande, Giordani, Antonakoglou,
+  Zanella and Mahmoodi}]{chiariotti2020quicest}
+\bibinfo{author}{Chiariotti, F.}, \bibinfo{author}{Deshpande, A.A.},
+  \bibinfo{author}{Giordani, M.}, \bibinfo{author}{Antonakoglou, K.},
+  \bibinfo{author}{Zanella, A.}, \bibinfo{author}{Mahmoodi, T.},
+  \bibinfo{year}{2020}.
+\newblock \bibinfo{title}{{QUIC-EST}: A transmission scheme to maximize {VoI}
+  of multi-stream correlated data flows}.
+\newblock \bibinfo{howpublished}{arXiv:2010.03831}.
+\newblock \URLprefix \url{https://arxiv.org/abs/2010.03831}.
 %Type = Article
 \bibitem[{Chiu and Jain(1989)}]{chiu1989aimd}
 \bibinfo{author}{Chiu, D.M.}, \bibinfo{author}{Jain, R.}, \bibinfo{year}{1989}.
@@ -49,12 +60,19 @@
 \newblock \URLprefix
   \url{https://nanomq.io/docs/en/latest/bridges/quic-bridge.html}.
 %Type = Misc
-\bibitem[{{EMQ Technologies}(2025)}]{emqx2025multistream}
-\bibinfo{author}{{EMQ Technologies}}, \bibinfo{year}{2025}.
+\bibitem[{{EMQ Technologies}(2025a)}]{emqx2025multistream}
+\bibinfo{author}{{EMQ Technologies}}, \bibinfo{year}{2025}a.
 \newblock \bibinfo{title}{How multi-stream of {QUIC} could mitigate the {HOL}
   blocking issue of {MQTT} connection}.
 \newblock \URLprefix
   \url{https://www.emqx.com/en/blog/multi-stream-of-mqtt-over-quic}.
+%Type = Misc
+\bibitem[{{EMQ Technologies}(2025b)}]{emqx-quic-features}
+\bibinfo{author}{{EMQ Technologies}}, \bibinfo{year}{2025}b.
+\newblock \bibinfo{title}{{MQTT} over {QUIC}: Features and benefits}.
+\newblock \bibinfo{howpublished}{EMQX documentation}.
+\newblock \URLprefix
+  \url{https://docs.emqx.com/en/emqx/latest/mqtt-over-quic/features-mqtt-over-quic.html}.
 %Type = Misc
 \bibitem[{{EMQ Technologies}(2026)}]{quicer}
 \bibinfo{author}{{EMQ Technologies}}, \bibinfo{year}{2026}.
