@@ -28,17 +28,17 @@
 \newblock \bibinfo{title}{Experiment data for ``{Evaluating Stream Mapping
   Strategies for MQTT over QUIC}''}.
 \newblock \DOIprefix\doi{10.5281/zenodo.19098819}.
-%Type = Misc
-\bibitem[{Chiariotti et~al.(2020)Chiariotti, Deshpande, Giordani, Antonakoglou,
-  Zanella and Mahmoodi}]{chiariotti2020quicest}
+%Type = Article
+\bibitem[{Chiariotti et~al.(2021)Chiariotti, Deshpande, Giordani, Antonakoglou,
+  Mahmoodi and Zanella}]{chiariotti2020quicest}
 \bibinfo{author}{Chiariotti, F.}, \bibinfo{author}{Deshpande, A.A.},
   \bibinfo{author}{Giordani, M.}, \bibinfo{author}{Antonakoglou, K.},
-  \bibinfo{author}{Zanella, A.}, \bibinfo{author}{Mahmoodi, T.},
-  \bibinfo{year}{2020}.
-\newblock \bibinfo{title}{{QUIC-EST}: A transmission scheme to maximize {VoI}
-  of multi-stream correlated data flows}.
-\newblock \bibinfo{howpublished}{arXiv:2010.03831}.
-\newblock \URLprefix \url{https://arxiv.org/abs/2010.03831}.
+  \bibinfo{author}{Mahmoodi, T.}, \bibinfo{author}{Zanella, A.},
+  \bibinfo{year}{2021}.
+\newblock \bibinfo{title}{{QUIC-EST}: A {QUIC}-enabled scheduling and
+  transmission scheme to maximize {VoI} with correlated data flows}.
+\newblock \bibinfo{journal}{IEEE Communications Magazine} \bibinfo{volume}{59},
+  \bibinfo{pages}{30--36}.
 %Type = Article
 \bibitem[{Chiu and Jain(1989)}]{chiu1989aimd}
 \bibinfo{author}{Chiu, D.M.}, \bibinfo{author}{Jain, R.}, \bibinfo{year}{1989}.
