@@ -73,10 +73,8 @@ impl TryFrom<String> for MqttString {
     }
 }
 
-/// Encodes a UTF-8 string with a 2-byte length prefix (compatibility function)
-///
-/// This function provides compatibility with the old string module API.
-/// Prefer using `MqttString::create(string)?.to_be_bytes()` for new code.
+/// Encodes a UTF-8 string with a 2-byte length prefix directly into `buf`
+/// without allocating. Nothing is written when an error is returned.
 ///
 /// # Errors
 ///
@@ -84,16 +82,15 @@ impl TryFrom<String> for MqttString {
 /// - The string contains null characters
 /// - The string length exceeds maximum string length
 pub fn encode_string<B: bytes::BufMut>(buf: &mut B, string: &str) -> Result<()> {
-    // Check for null characters
     if string.contains('\0') {
         return Err(MqttError::MalformedPacket(
             "String contains null character".to_string(),
         ));
     }
 
-    let mqtt_string = MqttString::create(string)?;
-    let encoded = mqtt_string.to_be_bytes();
-    buf.put_slice(&encoded);
+    let length = u16::try_from(string.len()).map_err(|_| MqttError::StringTooLong(string.len()))?;
+    buf.put_u16(length);
+    buf.put_slice(string.as_bytes());
     Ok(())
 }
 
@@ -150,6 +147,49 @@ pub fn string_len(string: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::prelude::Vec;
+
+    fn direct(s: &str) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        encode_string(&mut buf, s)?;
+        Ok(buf)
+    }
+
+    #[test]
+    fn encode_string_writes_the_same_bytes_as_mqtt_string() {
+        let longest = "a".repeat(usize::from(u16::MAX));
+        for s in [
+            "",
+            "a",
+            "hello/world",
+            "caf\u{e9} \u{1f600}",
+            longest.as_str(),
+        ] {
+            assert_eq!(
+                direct(s).unwrap(),
+                MqttString::create(s).unwrap().to_be_bytes(),
+                "{s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_string_rejects_what_mqtt_string_rejects() {
+        let too_long = "a".repeat(usize::from(u16::MAX) + 1);
+        assert!(matches!(
+            direct(&too_long),
+            Err(MqttError::StringTooLong(len)) if len == too_long.len()
+        ));
+        assert!(matches!(
+            MqttString::create(&too_long),
+            Err(MqttError::StringTooLong(_))
+        ));
+        assert!(matches!(direct("a\0b"), Err(MqttError::MalformedPacket(_))));
+        let mut untouched = Vec::new();
+        assert!(encode_string(&mut untouched, &too_long).is_err());
+        assert!(untouched.is_empty());
+    }
 
     #[test]
     fn test_mqtt_string_encoding() {

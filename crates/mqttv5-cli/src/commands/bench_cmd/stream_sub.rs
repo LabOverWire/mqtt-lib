@@ -163,7 +163,7 @@ async fn quic_config(cmd: &BenchCommand, url: &str) -> Result<QuicConfig> {
     };
     let mut config = QuicConfig::new(addr, server_name)
         .with_verify_server_cert(secure && !cmd.insecure)
-        .with_connect_timeout(Duration::from_secs(cmd.quic_connect_timeout));
+        .with_connect_timeout(Duration::from_secs(cmd.quic.connect_timeout));
     if secure {
         let mut tls = TlsConfig::new(addr, server_name);
         if let Some(path) = &cmd.ca_cert {

@@ -1,5 +1,4 @@
 #![allow(clippy::doc_markdown)]
-#![allow(clippy::struct_excessive_bools)]
 
 use anyhow::{Context, Result};
 use clap::{ArgAction, Args, Subcommand};
@@ -183,29 +182,8 @@ pub struct RunArgs {
     #[arg(long, default_value = "/mqtt", env = "MQTT5_WS_PATH")]
     pub ws_path: String,
 
-    /// QUIC bind address - can be specified multiple times (requires --tls-cert and --tls-key)
-    #[arg(long, action = ArgAction::Append, env = "MQTT5_QUIC_BIND", value_delimiter = ',')]
-    pub quic_host: Vec<String>,
-
-    /// QUIC server delivery strategy: control-only, per-topic (default), per-publish
-    #[arg(long, value_parser = parse_delivery_strategy, env = "MQTT5_QUIC_DELIVERY_STRATEGY")]
-    pub quic_delivery_strategy: Option<mqtt5::broker::config::ServerDeliveryStrategy>,
-
-    /// Enable QUIC 0-RTT early data acceptance
-    #[arg(long, env = "MQTT5_QUIC_EARLY_DATA")]
-    pub quic_early_data: bool,
-
-    /// Maximum concurrent QUIC streams a peer may open (default 100)
-    #[arg(long, env = "MQTT5_QUIC_MAX_STREAMS")]
-    pub quic_max_streams: Option<u32>,
-
-    /// Per-stream QUIC receive window in bytes (default 262144)
-    #[arg(long, env = "MQTT5_QUIC_STREAM_WINDOW")]
-    pub quic_stream_window: Option<u32>,
-
-    /// Disable QUIC UDP segmentation offload (send one datagram per syscall)
-    #[arg(long, env = "MQTT5_QUIC_DISABLE_OFFLOAD")]
-    pub quic_disable_offload: bool,
+    #[command(flatten)]
+    pub quic: QuicListenerArgs,
 
     /// Storage directory for persistent data
     #[arg(long, default_value = "./mqtt_storage", env = "MQTT5_STORAGE_DIR")]
@@ -236,21 +214,8 @@ pub struct RunArgs {
     #[arg(long, env = "MQTT5_RESPONSE_INFORMATION")]
     pub response_information: Option<String>,
 
-    /// Disable retained messages
-    #[arg(long, env = "MQTT5_NO_RETAIN")]
-    pub no_retain: bool,
-
-    /// Disable wildcard subscriptions
-    #[arg(long, env = "MQTT5_NO_WILDCARDS")]
-    pub no_wildcards: bool,
-
-    /// Disable $SYS topic publishing (broker statistics)
-    #[arg(long, env = "MQTT5_NO_SYS_TOPICS")]
-    pub no_sys_topics: bool,
-
-    /// $SYS topic publish interval (e.g., 10, 10s, 1m)
-    #[arg(long, default_value = "10", value_parser = parse_duration_secs, env = "MQTT5_SYS_INTERVAL")]
-    pub sys_interval: u64,
+    #[command(flatten)]
+    pub features: FeatureArgs,
 
     /// Skip prompts and use defaults
     #[arg(long, env = "MQTT5_NON_INTERACTIVE")]
@@ -270,6 +235,70 @@ pub struct RunArgs {
     #[cfg(feature = "opentelemetry")]
     #[arg(long, default_value = "1.0", env = "MQTT5_OTEL_SAMPLING")]
     pub otel_sampling: f64,
+}
+
+#[derive(Args)]
+pub struct QuicListenerArgs {
+    /// QUIC bind address - can be specified multiple times (requires --tls-cert and --tls-key)
+    #[arg(id = "quic_host", long = "quic-host", value_name = "QUIC_HOST", action = ArgAction::Append, env = "MQTT5_QUIC_BIND", value_delimiter = ',')]
+    pub host: Vec<String>,
+
+    /// QUIC server delivery strategy: control-only, per-topic (default), per-publish
+    #[arg(id = "quic_delivery_strategy", long = "quic-delivery-strategy", value_name = "QUIC_DELIVERY_STRATEGY", value_parser = parse_delivery_strategy, env = "MQTT5_QUIC_DELIVERY_STRATEGY")]
+    pub delivery_strategy: Option<mqtt5::broker::config::ServerDeliveryStrategy>,
+
+    /// Enable QUIC 0-RTT early data acceptance
+    #[arg(
+        id = "quic_early_data",
+        long = "quic-early-data",
+        env = "MQTT5_QUIC_EARLY_DATA"
+    )]
+    pub early_data: bool,
+
+    /// Maximum concurrent QUIC streams a peer may open (default 100)
+    #[arg(
+        id = "quic_max_streams",
+        long = "quic-max-streams",
+        value_name = "QUIC_MAX_STREAMS",
+        env = "MQTT5_QUIC_MAX_STREAMS"
+    )]
+    pub max_streams: Option<u32>,
+
+    /// Per-stream QUIC receive window in bytes (default 262144)
+    #[arg(
+        id = "quic_stream_window",
+        long = "quic-stream-window",
+        value_name = "QUIC_STREAM_WINDOW",
+        env = "MQTT5_QUIC_STREAM_WINDOW"
+    )]
+    pub stream_window: Option<u32>,
+
+    /// Disable QUIC UDP segmentation offload (send one datagram per syscall)
+    #[arg(
+        id = "quic_disable_offload",
+        long = "quic-disable-offload",
+        env = "MQTT5_QUIC_DISABLE_OFFLOAD"
+    )]
+    pub disable_offload: bool,
+}
+
+#[derive(Args)]
+pub struct FeatureArgs {
+    /// Disable retained messages
+    #[arg(long, env = "MQTT5_NO_RETAIN")]
+    pub no_retain: bool,
+
+    /// Disable wildcard subscriptions
+    #[arg(long, env = "MQTT5_NO_WILDCARDS")]
+    pub no_wildcards: bool,
+
+    /// Disable $SYS topic publishing (broker statistics)
+    #[arg(long, env = "MQTT5_NO_SYS_TOPICS")]
+    pub no_sys_topics: bool,
+
+    /// $SYS topic publish interval (e.g., 10, 10s, 1m)
+    #[arg(long, default_value = "10", value_parser = parse_duration_secs, env = "MQTT5_SYS_INTERVAL")]
+    pub sys_interval: u64,
 }
 
 pub async fn execute(cmd: BrokerCommand, verbose: bool, debug: bool) -> Result<()> {
@@ -870,8 +899,8 @@ fn configure_tls(config: &mut BrokerConfig, cmd: &RunArgs) -> Result<()> {
 
         let tls_addrs: Result<Vec<std::net::SocketAddr>> = if cmd.tls_host.is_empty() {
             Ok(vec![
-                "0.0.0.0:8883".parse().unwrap(),
-                "[::]:8883".parse().unwrap(),
+                std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 8883)),
+                std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 8883)),
             ])
         } else {
             cmd.tls_host
@@ -967,7 +996,7 @@ fn configure_websocket(config: &mut BrokerConfig, cmd: &RunArgs) -> Result<()> {
 fn configure_quic(config: &mut BrokerConfig, cmd: &RunArgs) -> Result<()> {
     use mqtt5::broker::config::QuicConfig;
 
-    if cmd.quic_host.is_empty() {
+    if cmd.quic.host.is_empty() {
         return Ok(());
     }
 
@@ -980,7 +1009,8 @@ fn configure_quic(config: &mut BrokerConfig, cmd: &RunArgs) -> Result<()> {
         }
 
         let quic_addrs: Result<Vec<std::net::SocketAddr>> = cmd
-            .quic_host
+            .quic
+            .host
             .iter()
             .map(|h| {
                 h.parse()
@@ -1000,23 +1030,23 @@ fn configure_quic(config: &mut BrokerConfig, cmd: &RunArgs) -> Result<()> {
                 .with_require_client_cert(cmd.tls_require_client_cert);
         }
 
-        if cmd.quic_early_data {
+        if cmd.quic.early_data {
             quic_config = quic_config.with_early_data(true);
         }
-        if let Some(max) = cmd.quic_max_streams {
+        if let Some(max) = cmd.quic.max_streams {
             quic_config = quic_config.with_max_concurrent_streams(max);
         }
-        if let Some(bytes) = cmd.quic_stream_window {
+        if let Some(bytes) = cmd.quic.stream_window {
             quic_config = quic_config.with_stream_receive_window(bytes);
         }
-        if cmd.quic_disable_offload {
+        if cmd.quic.disable_offload {
             quic_config = quic_config.with_disable_segmentation_offload(true);
         }
         config.quic_config = Some(quic_config);
-        if let Some(strategy) = cmd.quic_delivery_strategy {
+        if let Some(strategy) = cmd.quic.delivery_strategy {
             config.server_delivery_strategy = strategy;
         }
-        info!("QUIC enabled on {:?}", cmd.quic_host);
+        info!("QUIC enabled on {:?}", cmd.quic.host);
     } else {
         anyhow::bail!("Both --tls-cert and --tls-key must be provided when using --quic-host");
     }
@@ -1031,8 +1061,8 @@ async fn create_interactive_config(cmd: &mut RunArgs) -> Result<BrokerConfig> {
 
     let bind_addrs: Result<Vec<std::net::SocketAddr>> = if cmd.host.is_empty() {
         Ok(vec![
-            "0.0.0.0:1883".parse().unwrap(),
-            "[::]:1883".parse().unwrap(),
+            std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 1883)),
+            std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 1883)),
         ])
     } else {
         cmd.host
@@ -1050,10 +1080,10 @@ async fn create_interactive_config(cmd: &mut RunArgs) -> Result<BrokerConfig> {
         config.session_expiry_interval = std::time::Duration::from_secs(maximum);
     }
     config.maximum_qos = cmd.max_qos;
-    config.retain_available = !cmd.no_retain;
-    config.wildcard_subscription_available = !cmd.no_wildcards;
-    config.sys_topics_enabled = !cmd.no_sys_topics;
-    config.sys_topics_interval = std::time::Duration::from_secs(cmd.sys_interval);
+    config.retain_available = !cmd.features.no_retain;
+    config.wildcard_subscription_available = !cmd.features.no_wildcards;
+    config.sys_topics_enabled = !cmd.features.no_sys_topics;
+    config.sys_topics_interval = std::time::Duration::from_secs(cmd.features.sys_interval);
 
     if let Some(keep_alive) = cmd.keep_alive {
         config.server_keep_alive = Some(std::time::Duration::from_secs(keep_alive));

@@ -28,31 +28,6 @@ pub struct WasmEventCallbacks {
     pub on_message_delivered: Rc<RefCell<Option<js_sys::Function>>>,
 }
 
-#[derive(Hash)]
-#[allow(clippy::struct_excessive_bools)]
-struct ConfigHashFields {
-    max_clients: u32,
-    session_expiry_interval_secs: u32,
-    max_packet_size: u32,
-    topic_alias_maximum: u16,
-    retain_available: bool,
-    maximum_qos: u8,
-    wildcard_subscription_available: bool,
-    subscription_identifier_available: bool,
-    shared_subscription_available: bool,
-    server_keep_alive_secs: Option<u32>,
-    allow_anonymous: bool,
-    change_only_delivery_enabled: bool,
-    change_only_delivery_patterns: Vec<String>,
-    echo_suppression_enabled: bool,
-    echo_suppression_property_key: Option<String>,
-    max_outbound_rate_per_client: u32,
-    max_message_rate_per_client: u32,
-    max_bandwidth_per_client: u64,
-    load_balancer_backends: Vec<String>,
-    session_sweep_interval_secs: u32,
-}
-
 #[wasm_bindgen(js_name = "BrokerConfig")]
 #[allow(clippy::struct_excessive_bools)]
 pub struct WasmBrokerConfig {
@@ -259,30 +234,27 @@ impl WasmBrokerConfig {
     }
 
     fn calculate_hash(&self) -> u64 {
-        let fields = ConfigHashFields {
-            max_clients: self.max_clients,
-            session_expiry_interval_secs: self.session_expiry_interval_secs,
-            max_packet_size: self.max_packet_size,
-            topic_alias_maximum: self.topic_alias_maximum,
-            retain_available: self.retain_available,
-            maximum_qos: self.maximum_qos,
-            wildcard_subscription_available: self.wildcard_subscription_available,
-            subscription_identifier_available: self.subscription_identifier_available,
-            shared_subscription_available: self.shared_subscription_available,
-            server_keep_alive_secs: self.server_keep_alive_secs,
-            allow_anonymous: self.allow_anonymous,
-            change_only_delivery_enabled: self.change_only_delivery_enabled,
-            change_only_delivery_patterns: self.change_only_delivery_patterns.clone(),
-            echo_suppression_enabled: self.echo_suppression_enabled,
-            echo_suppression_property_key: self.echo_suppression_property_key.clone(),
-            max_outbound_rate_per_client: self.max_outbound_rate_per_client,
-            max_message_rate_per_client: self.max_message_rate_per_client,
-            max_bandwidth_per_client: self.max_bandwidth_per_client,
-            load_balancer_backends: self.load_balancer_backends.clone(),
-            session_sweep_interval_secs: self.session_sweep_interval_secs,
-        };
         let mut hasher = DefaultHasher::new();
-        fields.hash(&mut hasher);
+        self.max_clients.hash(&mut hasher);
+        self.session_expiry_interval_secs.hash(&mut hasher);
+        self.max_packet_size.hash(&mut hasher);
+        self.topic_alias_maximum.hash(&mut hasher);
+        self.retain_available.hash(&mut hasher);
+        self.maximum_qos.hash(&mut hasher);
+        self.wildcard_subscription_available.hash(&mut hasher);
+        self.subscription_identifier_available.hash(&mut hasher);
+        self.shared_subscription_available.hash(&mut hasher);
+        self.server_keep_alive_secs.hash(&mut hasher);
+        self.allow_anonymous.hash(&mut hasher);
+        self.change_only_delivery_enabled.hash(&mut hasher);
+        self.change_only_delivery_patterns.hash(&mut hasher);
+        self.echo_suppression_enabled.hash(&mut hasher);
+        self.echo_suppression_property_key.hash(&mut hasher);
+        self.max_outbound_rate_per_client.hash(&mut hasher);
+        self.max_message_rate_per_client.hash(&mut hasher);
+        self.max_bandwidth_per_client.hash(&mut hasher);
+        self.load_balancer_backends.hash(&mut hasher);
+        self.session_sweep_interval_secs.hash(&mut hasher);
         hasher.finish()
     }
 }

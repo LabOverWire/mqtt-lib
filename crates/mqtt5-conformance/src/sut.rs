@@ -286,7 +286,7 @@ impl InProcessFixture {
         let broker = crate::harness::ConformanceBroker::start().await;
         Self {
             broker,
-            capabilities: inprocess_capabilities(false),
+            capabilities: inprocess_capabilities(crate::capabilities::Support::Unsupported),
         }
     }
 
@@ -295,7 +295,7 @@ impl InProcessFixture {
         let broker = crate::harness::ConformanceBroker::start_with_websocket().await;
         Self {
             broker,
-            capabilities: inprocess_capabilities(true),
+            capabilities: inprocess_capabilities(crate::capabilities::Support::Supported),
         }
     }
 
@@ -309,7 +309,7 @@ impl InProcessFixture {
         let broker = crate::harness::ConformanceBroker::start_with_config(config).await;
         Self {
             broker,
-            capabilities: inprocess_capabilities(false),
+            capabilities: inprocess_capabilities(crate::capabilities::Support::Unsupported),
         }
     }
 
@@ -325,7 +325,7 @@ impl InProcessFixture {
         let broker = crate::harness::ConformanceBroker::start_with_auth_provider(provider).await;
         Self {
             broker,
-            capabilities: inprocess_capabilities(false),
+            capabilities: inprocess_capabilities(crate::capabilities::Support::Unsupported),
         }
     }
 
@@ -402,16 +402,18 @@ pub async fn inprocess_sut_with_auth_provider(
 }
 
 #[cfg(feature = "inprocess-fixture")]
-fn inprocess_capabilities(websocket: bool) -> Capabilities {
+fn inprocess_capabilities(websocket: crate::capabilities::Support) -> Capabilities {
+    use crate::capabilities::{Support, TransportSupport};
+
     Capabilities {
-        transports: crate::capabilities::TransportSupport {
-            tcp: true,
-            tls: false,
+        transports: TransportSupport {
+            tcp: Support::Supported,
+            tls: Support::Unsupported,
             websocket,
-            quic: false,
+            quic: Support::Unsupported,
         },
         injected_user_properties: vec!["x-mqtt-sender".to_owned(), "x-mqtt-client-id".to_owned()],
-        sys_topics_published: true,
+        sys_topics_published: Support::Supported,
         ..Capabilities::default()
     }
 }
@@ -419,6 +421,7 @@ fn inprocess_capabilities(websocket: bool) -> Capabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capabilities::Support;
 
     #[test]
     fn parse_minimal_descriptor() {
@@ -448,7 +451,7 @@ mod tests {
         "#;
         let sut = SutDescriptor::from_str(toml_str).unwrap();
         assert_eq!(sut.capabilities.max_qos, 1);
-        assert!(!sut.capabilities.retain_available);
+        assert_eq!(sut.capabilities.retain_available, Support::Unsupported);
         assert_eq!(
             sut.capabilities.injected_user_properties,
             vec!["x-mqtt-sender".to_owned()]
@@ -487,8 +490,8 @@ mod tests {
         let text = include_str!("../tests/fixtures/inprocess.toml");
         let descriptor = SutDescriptor::from_str(text).expect("inprocess fixture must parse");
         assert_eq!(descriptor.name, "mqtt5-inprocess");
-        assert!(descriptor.capabilities.transports.tcp);
-        assert!(!descriptor.capabilities.transports.tls);
+        assert_eq!(descriptor.capabilities.transports.tcp, Support::Supported);
+        assert_eq!(descriptor.capabilities.transports.tls, Support::Unsupported);
     }
 
     #[test]
@@ -496,8 +499,8 @@ mod tests {
         let text = include_str!("../tests/fixtures/external-mqtt5.toml");
         let descriptor = SutDescriptor::from_str(text).expect("external-mqtt5 fixture must parse");
         assert_eq!(descriptor.name, "mqtt5-external");
-        assert!(descriptor.capabilities.transports.tcp);
-        assert!(!descriptor.capabilities.transports.tls);
+        assert_eq!(descriptor.capabilities.transports.tcp, Support::Supported);
+        assert_eq!(descriptor.capabilities.transports.tls, Support::Unsupported);
         assert_eq!(
             descriptor.tcp_socket_addr().unwrap().unwrap().to_string(),
             "127.0.0.1:1883"
@@ -509,7 +512,10 @@ mod tests {
         let text = include_str!("../tests/fixtures/mosquitto-2.x.toml");
         let descriptor = SutDescriptor::from_str(text).expect("mosquitto fixture must parse");
         assert_eq!(descriptor.name, "mosquitto-2.x");
-        assert!(descriptor.capabilities.shared_subscription_available);
+        assert_eq!(
+            descriptor.capabilities.shared_subscription_available,
+            Support::Supported
+        );
     }
 
     #[test]
@@ -517,8 +523,8 @@ mod tests {
         let text = include_str!("../tests/fixtures/emqx.toml");
         let descriptor = SutDescriptor::from_str(text).expect("emqx fixture must parse");
         assert_eq!(descriptor.name, "emqx-5.x");
-        assert!(descriptor.capabilities.transports.quic);
-        assert!(descriptor.capabilities.acl);
+        assert_eq!(descriptor.capabilities.transports.quic, Support::Supported);
+        assert_eq!(descriptor.capabilities.acl, Support::Supported);
         assert!(descriptor
             .capabilities
             .enhanced_auth
@@ -532,8 +538,11 @@ mod tests {
         let text = include_str!("../tests/fixtures/hivemq-ce.toml");
         let descriptor = SutDescriptor::from_str(text).expect("hivemq-ce fixture must parse");
         assert_eq!(descriptor.name, "hivemq-ce");
-        assert!(descriptor.capabilities.transports.websocket);
-        assert!(!descriptor.capabilities.acl);
+        assert_eq!(
+            descriptor.capabilities.transports.websocket,
+            Support::Supported
+        );
+        assert_eq!(descriptor.capabilities.acl, Support::Unsupported);
     }
 
     #[test]

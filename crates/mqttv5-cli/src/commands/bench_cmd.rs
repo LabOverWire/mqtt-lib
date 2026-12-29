@@ -1,5 +1,3 @@
-#![allow(clippy::struct_excessive_bools)]
-
 use anyhow::{Context, Result};
 use bebytes::BeBytes;
 use clap::{Args, ValueEnum};
@@ -102,26 +100,8 @@ pub struct BenchCommand {
     #[arg(long)]
     pub key: Option<PathBuf>,
 
-    #[arg(long, value_parser = parse_stream_strategy)]
-    pub quic_stream_strategy: Option<mqtt5::transport::StreamStrategy>,
-
-    #[arg(long)]
-    pub quic_flow_headers: bool,
-
-    #[arg(long, default_value = "300", value_parser = parse_duration_secs)]
-    pub quic_flow_expire: u64,
-
-    #[arg(long)]
-    pub quic_max_streams: Option<usize>,
-
-    #[arg(long)]
-    pub quic_datagrams: bool,
-
-    #[arg(long, default_value = "30", value_parser = parse_duration_secs)]
-    pub quic_connect_timeout: u64,
-
-    #[arg(long)]
-    pub quic_early_data: bool,
+    #[command(flatten)]
+    pub quic: QuicArgs,
 
     #[arg(
         long,
@@ -187,6 +167,77 @@ pub struct BenchCommand {
 
     #[arg(long)]
     pub trace_dir: Option<PathBuf>,
+}
+
+#[derive(Args, Clone, Copy)]
+pub struct QuicArgs {
+    #[arg(
+        id = "quic_stream_strategy",
+        long = "quic-stream-strategy",
+        value_name = "QUIC_STREAM_STRATEGY",
+        value_parser = parse_stream_strategy
+    )]
+    pub stream_strategy: Option<mqtt5::transport::StreamStrategy>,
+
+    #[arg(id = "quic_flow_headers", long = "quic-flow-headers")]
+    pub flow_headers: bool,
+
+    #[arg(
+        id = "quic_flow_expire",
+        long = "quic-flow-expire",
+        value_name = "QUIC_FLOW_EXPIRE",
+        default_value = "300",
+        value_parser = parse_duration_secs
+    )]
+    pub flow_expire: u64,
+
+    #[arg(
+        id = "quic_max_streams",
+        long = "quic-max-streams",
+        value_name = "QUIC_MAX_STREAMS"
+    )]
+    pub max_streams: Option<usize>,
+
+    #[arg(id = "quic_datagrams", long = "quic-datagrams")]
+    pub datagrams: bool,
+
+    #[arg(
+        id = "quic_connect_timeout",
+        long = "quic-connect-timeout",
+        value_name = "QUIC_CONNECT_TIMEOUT",
+        default_value = "30",
+        value_parser = parse_duration_secs
+    )]
+    pub connect_timeout: u64,
+
+    #[arg(id = "quic_early_data", long = "quic-early-data")]
+    pub early_data: bool,
+}
+
+impl QuicArgs {
+    async fn apply(&self, client: &MqttClient) {
+        if let Some(strategy) = self.stream_strategy {
+            client.set_quic_stream_strategy(strategy).await;
+        }
+        if self.flow_headers {
+            client.set_quic_flow_headers(true).await;
+        }
+        client
+            .set_quic_flow_expire(std::time::Duration::from_secs(self.flow_expire))
+            .await;
+        if let Some(max) = self.max_streams {
+            client.set_quic_max_streams(Some(max)).await;
+        }
+        if self.datagrams {
+            client.set_quic_datagrams(true).await;
+        }
+        client
+            .set_quic_connect_timeout(Duration::from_secs(self.connect_timeout))
+            .await;
+        if self.early_data {
+            client.set_quic_early_data(true).await;
+        }
+    }
 }
 
 fn parse_qos(s: &str) -> Result<QoS, String> {
@@ -365,14 +416,25 @@ struct BenchConfig {
     rate: u64,
     inflight: usize,
     steady_trim: f64,
-    hol_pub_connections: usize,
-    hol_sub_connections: usize,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    hol_wildcard: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    hol_subscription_streams: bool,
+    #[serde(flatten)]
+    hol: HolConfig,
     payload_format: String,
     actual_payload_bytes: usize,
+}
+
+#[derive(Serialize)]
+struct HolConfig {
+    #[serde(rename = "hol_pub_connections")]
+    pub_connections: usize,
+    #[serde(rename = "hol_sub_connections")]
+    sub_connections: usize,
+    #[serde(rename = "hol_wildcard", skip_serializing_if = "std::ops::Not::not")]
+    wildcard: bool,
+    #[serde(
+        rename = "hol_subscription_streams",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    subscription_streams: bool,
 }
 
 #[derive(Serialize)]
@@ -550,16 +612,18 @@ fn bench_config(cmd: &BenchCommand, url: &str) -> BenchConfig {
         subscribers: cmd.subscribers,
         topics: resolved_topics(cmd),
         transport: transport_from_url(url),
-        quic_stream_strategy: cmd.quic_stream_strategy.map(strategy_display),
-        quic_datagrams: cmd.quic_datagrams,
-        quic_flow_headers: cmd.quic_flow_headers,
+        quic_stream_strategy: cmd.quic.stream_strategy.map(strategy_display),
+        quic_datagrams: cmd.quic.datagrams,
+        quic_flow_headers: cmd.quic.flow_headers,
         rate: cmd.rate,
         inflight: cmd.inflight,
         steady_trim: cmd.steady_trim,
-        hol_pub_connections: cmd.pub_connections,
-        hol_sub_connections: cmd.sub_connections,
-        hol_wildcard: cmd.hol_wildcard,
-        hol_subscription_streams: cmd.hol_subscription_streams,
+        hol: HolConfig {
+            pub_connections: cmd.pub_connections,
+            sub_connections: cmd.sub_connections,
+            wildcard: cmd.hol_wildcard,
+            subscription_streams: cmd.hol_subscription_streams,
+        },
         payload_format: format_name(cmd.payload_format),
         actual_payload_bytes: sample.len(),
     }
@@ -575,27 +639,7 @@ async fn configure_transport(client: &MqttClient, cmd: &BenchCommand, url: &str)
     if cmd.insecure {
         client.set_insecure_tls(true).await;
     }
-    if let Some(strategy) = cmd.quic_stream_strategy {
-        client.set_quic_stream_strategy(strategy).await;
-    }
-    if cmd.quic_flow_headers {
-        client.set_quic_flow_headers(true).await;
-    }
-    client
-        .set_quic_flow_expire(std::time::Duration::from_secs(cmd.quic_flow_expire))
-        .await;
-    if let Some(max) = cmd.quic_max_streams {
-        client.set_quic_max_streams(Some(max)).await;
-    }
-    if cmd.quic_datagrams {
-        client.set_quic_datagrams(true).await;
-    }
-    client
-        .set_quic_connect_timeout(Duration::from_secs(cmd.quic_connect_timeout))
-        .await;
-    if cmd.quic_early_data {
-        client.set_quic_early_data(true).await;
-    }
+    cmd.quic.apply(client).await;
     let is_secure = uses_tls(url);
     let has_certs = cmd.cert.is_some() || cmd.key.is_some() || cmd.ca_cert.is_some();
     if is_secure && has_certs {
@@ -1295,13 +1339,7 @@ async fn run_connections(cmd: BenchCommand) -> Result<()> {
         broker_url: resolved_url,
         base_client_id: base_id,
         insecure: cmd.insecure,
-        quic_stream_strategy: cmd.quic_stream_strategy,
-        quic_flow_headers: cmd.quic_flow_headers,
-        quic_flow_expire: cmd.quic_flow_expire,
-        quic_max_streams: cmd.quic_max_streams,
-        quic_datagrams: cmd.quic_datagrams,
-        quic_connect_timeout: cmd.quic_connect_timeout,
-        quic_early_data: cmd.quic_early_data,
+        quic: cmd.quic,
         cert_pem: tls.cert,
         key_pem: tls.key,
         ca_pem: tls.ca,
@@ -1326,7 +1364,10 @@ async fn run_connections(cmd: BenchCommand) -> Result<()> {
     let elapsed = measure_start.elapsed().as_secs_f64();
     let connections_per_sec = as_f64_lossy(total_successful) / elapsed;
 
-    let mut times = connect_times.lock().unwrap().clone();
+    let mut times = connect_times
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     times.sort_unstable();
 
     let (avg_connect_us, p50_connect_us, p95_connect_us, p99_connect_us) = percentile_stats(&times);
@@ -1383,13 +1424,7 @@ struct ConnectionBenchState {
     broker_url: String,
     base_client_id: String,
     insecure: bool,
-    quic_stream_strategy: Option<mqtt5::transport::StreamStrategy>,
-    quic_flow_headers: bool,
-    quic_flow_expire: u64,
-    quic_max_streams: Option<usize>,
-    quic_datagrams: bool,
-    quic_connect_timeout: u64,
-    quic_early_data: bool,
+    quic: QuicArgs,
     cert_pem: Option<Arc<Vec<u8>>>,
     key_pem: Option<Arc<Vec<u8>>>,
     ca_pem: Option<Arc<Vec<u8>>>,
@@ -1412,13 +1447,7 @@ fn spawn_connection_workers(
         let broker_url = state.broker_url.clone();
         let base_client_id = state.base_client_id.clone();
         let insecure = state.insecure;
-        let quic_stream_strategy = state.quic_stream_strategy;
-        let quic_flow_headers = state.quic_flow_headers;
-        let quic_flow_expire = state.quic_flow_expire;
-        let quic_max_streams = state.quic_max_streams;
-        let quic_datagrams = state.quic_datagrams;
-        let quic_connect_timeout = state.quic_connect_timeout;
-        let quic_early_data = state.quic_early_data;
+        let quic = state.quic;
         let cert_pem = state.cert_pem.clone();
         let key_pem = state.key_pem.clone();
         let ca_pem = state.ca_pem.clone();
@@ -1451,27 +1480,7 @@ fn spawn_connection_workers(
                     failed.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
-                if let Some(strategy) = quic_stream_strategy {
-                    client.set_quic_stream_strategy(strategy).await;
-                }
-                if quic_flow_headers {
-                    client.set_quic_flow_headers(true).await;
-                }
-                client
-                    .set_quic_flow_expire(std::time::Duration::from_secs(quic_flow_expire))
-                    .await;
-                if let Some(max) = quic_max_streams {
-                    client.set_quic_max_streams(Some(max)).await;
-                }
-                if quic_datagrams {
-                    client.set_quic_datagrams(true).await;
-                }
-                client
-                    .set_quic_connect_timeout(Duration::from_secs(quic_connect_timeout))
-                    .await;
-                if quic_early_data {
-                    client.set_quic_early_data(true).await;
-                }
+                quic.apply(&client).await;
                 let options = ConnectOptions::new(client_id)
                     .with_clean_start(true)
                     .with_keep_alive(Duration::from_secs(30));
@@ -1481,7 +1490,10 @@ fn spawn_connection_workers(
                     Ok(_) => {
                         let elapsed_us = micros_as_u64(start.elapsed());
                         successful.fetch_add(1, Ordering::Relaxed);
-                        connect_times.lock().unwrap().push(elapsed_us);
+                        connect_times
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(elapsed_us);
                         client.disconnect().await.ok();
                     }
                     Err(_) => {
