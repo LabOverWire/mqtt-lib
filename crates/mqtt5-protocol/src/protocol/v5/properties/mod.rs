@@ -1,8 +1,10 @@
 mod accessors;
 mod codec;
+mod map;
 
 use crate::error::{MqttError, Result};
-use crate::prelude::{format, HashMap, String, Vec};
+use crate::prelude::{format, String, Vec};
+use map::PropertyMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PropertyId {
@@ -164,14 +166,14 @@ impl PropertyValue {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Properties {
-    pub(crate) properties: HashMap<PropertyId, Vec<PropertyValue>>,
+    pub(crate) properties: PropertyMap,
 }
 
 impl Properties {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            properties: HashMap::new(),
+            properties: PropertyMap::default(),
         }
     }
 
@@ -188,27 +190,27 @@ impl Properties {
             )));
         }
 
-        if !id.allows_multiple() && self.properties.contains_key(&id) {
+        if !id.allows_multiple() && self.properties.contains_key(id) {
             return Err(MqttError::DuplicatePropertyId(id as u8));
         }
 
-        self.properties.entry(id).or_default().push(value);
+        self.properties.values_mut(id).push(value);
         Ok(())
     }
 
     #[must_use]
     pub fn get(&self, id: PropertyId) -> Option<&PropertyValue> {
-        self.properties.get(&id).and_then(|v| v.first())
+        self.properties.get(id).and_then(|v| v.first())
     }
 
     #[must_use]
     pub fn get_all(&self, id: PropertyId) -> Option<&[PropertyValue]> {
-        self.properties.get(&id).map(Vec::as_slice)
+        self.properties.get(id).map(Vec::as_slice)
     }
 
     #[must_use]
     pub fn contains(&self, id: PropertyId) -> bool {
-        self.properties.contains_key(&id)
+        self.properties.contains_key(id)
     }
 
     #[must_use]
@@ -680,5 +682,112 @@ mod tests {
     fn test_get_user_property_value_empty() {
         let props = Properties::new();
         assert!(props.get_user_property_value("anything").is_none());
+    }
+
+    fn encoded(props: &Properties) -> BytesMut {
+        let mut buf = BytesMut::new();
+        props.encode(&mut buf).unwrap();
+        buf
+    }
+
+    fn shared_original() -> Properties {
+        let mut props = Properties::new();
+        props.set_content_type("text/plain".to_string());
+        props.set_message_expiry_interval(60);
+        props.add_user_property("site".to_string(), "north".to_string());
+        props.add_user_property("x-mqtt-client-id".to_string(), "publisher".to_string());
+        props
+    }
+
+    #[test]
+    fn mutating_a_clone_leaves_the_original_unchanged() {
+        let original = shared_original();
+        let before = encoded(&original);
+
+        let mut with_subscription_id = original.clone();
+        with_subscription_id.set_subscription_identifier(9);
+        let mut without_sender = original.clone();
+        without_sender.remove_user_property_by_key("x-mqtt-client-id");
+        let mut without_expiry = original.clone();
+        without_expiry.remove_subscription_identifiers();
+        without_expiry.inject_sender(Some("user"));
+
+        assert_eq!(encoded(&original), before);
+        assert!(original.get_subscription_identifier().is_none());
+        assert_eq!(
+            original.get_user_property_value("x-mqtt-client-id"),
+            Some("publisher")
+        );
+        assert!(original.get_user_property_value("x-mqtt-sender").is_none());
+        assert_eq!(with_subscription_id.get_subscription_identifier(), Some(9));
+        assert!(without_sender
+            .get_user_property_value("x-mqtt-client-id")
+            .is_none());
+        assert_eq!(
+            without_expiry.get_user_property_value("x-mqtt-sender"),
+            Some("user")
+        );
+    }
+
+    #[test]
+    fn an_unmutated_clone_encodes_the_same_bytes() {
+        let original = shared_original();
+        assert_eq!(encoded(&original.clone()), encoded(&original));
+    }
+
+    #[test]
+    fn a_clone_mutated_once_encodes_like_a_deep_copy_mutated_once() {
+        let original = shared_original();
+        let mut shared = original.clone();
+        shared.set_subscription_identifier(9);
+
+        let mut deep = Properties::new();
+        for (id, value) in original.iter() {
+            deep.add(id, value.clone()).unwrap();
+        }
+        deep.set_subscription_identifier(9);
+
+        assert_eq!(shared, deep);
+        assert_eq!(
+            Properties::decode(&mut encoded(&shared).freeze()).unwrap(),
+            deep
+        );
+    }
+
+    #[test]
+    fn emptied_properties_equal_new_properties() {
+        let mut props = Properties::new();
+        props.add_user_property("k".to_string(), "v".to_string());
+        props.remove_user_property_by_key("k");
+
+        assert!(props.is_empty());
+        assert_eq!(props.len(), 0);
+        assert_eq!(props, Properties::new());
+        assert_eq!(Properties::new(), props);
+        assert_eq!(encoded(&props), encoded(&Properties::new()));
+    }
+
+    #[test]
+    fn removing_an_absent_property_keeps_the_rest() {
+        let original = shared_original();
+        let mut copy = original.clone();
+        copy.remove_topic_alias();
+        copy.remove_subscription_identifiers();
+        assert_eq!(copy, original);
+        assert_eq!(encoded(&copy), encoded(&original));
+    }
+
+    #[test]
+    fn debug_lists_the_property_map() {
+        let mut props = Properties::new();
+        props.set_topic_alias(3);
+        assert_eq!(
+            format!("{props:?}"),
+            "Properties { properties: {TopicAlias: [TwoByteInteger(3)]} }"
+        );
+        assert_eq!(
+            format!("{:?}", Properties::new()),
+            "Properties { properties: {} }"
+        );
     }
 }

@@ -30,7 +30,7 @@ impl Properties {
     }
 
     fn encode_properties<B: BufMut>(&self, buf: &mut B) -> Result<()> {
-        for (id, values) in &self.properties {
+        for (id, values) in self.properties.iter() {
             for value in values {
                 encode_variable_int(buf, u32::from(*id as u8))?;
 
@@ -146,7 +146,7 @@ impl Properties {
     fn properties_encoded_len(&self) -> usize {
         let mut len = 0;
 
-        for (id, values) in &self.properties {
+        for (id, values) in self.properties.iter() {
             for value in values {
                 len += crate::encoding::variable_int_len(u32::from(*id as u8));
 
