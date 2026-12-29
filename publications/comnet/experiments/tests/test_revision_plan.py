@@ -27,6 +27,7 @@ ROWS_PER_GROUP = {
     "payloadpackets": 21,
     "sweeppackets": 24,
     "holjitter": 80,
+    "emqxpackets": 72,
     "tput": 175,
     "tputmethod": 150,
     "tputwindow": 180,
@@ -40,6 +41,7 @@ DEFAULT_RUNS = {phase: 5 for phase in ROWS_PER_GROUP} | {
     "payloadpackets": 3,
     "sweeppackets": 3,
     "holjitter": 4,
+    "emqxpackets": 4,
 }
 EXPERIMENT_DIRS = {
     "holref": "02j_holref_g1",
@@ -51,6 +53,7 @@ EXPERIMENT_DIRS = {
     "payloadpackets": "02p_payloadpackets_g1",
     "sweeppackets": "02q_sweeppackets_g1",
     "holjitter": "02r_holjitter_g1",
+    "emqxpackets": "02s_emqxpackets_g1",
     "tput": "03k_tput_g1",
     "tputmethod": "03l_tputmethod_g1",
     "tputwindow": "03m_tputwindow_g1",
@@ -217,6 +220,11 @@ def test_holrto_and_holemqx_cells():
         ("holemqx", "router", arm, str(loss), "hol", "", "")
         for arm in arms
         for loss in (0, 1, 2, 5)
+    }
+    assert cells("emqxpackets") == {
+        ("emqxpackets", "router", arm, str(loss), "hol", "", "")
+        for arm in [*arms, "mqtt5-pertopic-wildcard"]
+        for loss in (1, 2, 5)
     }
 
 
@@ -462,6 +470,22 @@ def test_dry_run_holsweep_holrto_holemqx_flags(tmp_path):
         "--quic-delivery-strategy control-only"
         in (seen["holemqx_router_mqtt5-control_loss5pct"]["broker"])
     )
+
+
+def test_dry_run_emqxpackets_flags(tmp_path):
+    result, lines = dry_run(tmp_path, "emqxpackets")
+    seen = by_label(lines)
+    assert len(seen) == 18
+    wildcard = seen["emqxpackets_router_mqtt5-pertopic-wildcard_loss1pct"]
+    assert wildcard["broker_kind"] == "mqtt5" and wildcard["quic_stats"] == "1"
+    assert "--quic-delivery-strategy per-topic" in wildcard["broker"]
+    assert (
+        "--quic-stream-strategy control-only --hol-wildcard --mode" in wildcard["bench"]
+    )
+    assert "--hol-subscription-streams" not in wildcard["bench"]
+    emqx = seen["emqxpackets_router_emqx-substreams_loss5pct"]
+    assert emqx["broker_kind"] == "emqx" and emqx["quic_stats"] == "0"
+    assert "experiment=02s_emqxpackets_g1 " in result.stdout
 
 
 def test_dry_run_throughput_flags(tmp_path):

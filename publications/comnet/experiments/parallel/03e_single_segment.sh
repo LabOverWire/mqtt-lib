@@ -11,7 +11,7 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 source "$(dirname "${BASH_SOURCE[0]}")/common_parallel.sh"
 
-: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|holjitter|tput|tputmethod|tputwindow|limits|connlat}"
+: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|holjitter|emqxpackets|tput|tputmethod|tputwindow|limits|connlat}"
 : "${ROUTER_IP:?Set ROUTER_IP in group${GROUP}.env}"
 : "${ROUTER_HOP_US:?Set ROUTER_HOP_US (measured router one-way delay, microseconds) in group${GROUP}.env}"
 : "${PUB_INTERNAL_IP:?Set PUB_INTERNAL_IP in group${GROUP}.env}"
@@ -26,13 +26,19 @@ RESULTS_DIR="${ROOT_DIR}/results-v5"
 PLAN_RUNS=""
 param_phase() {
     case "$1" in
-        holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|holjitter|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
+        holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|holjitter|emqxpackets|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
         *) return 1 ;;
     esac
 }
 capture_phase() {
     case "$1" in
-        holpackets|payloadpackets|sweeppackets|holjitter) return 0 ;;
+        holpackets|payloadpackets|sweeppackets|holjitter|emqxpackets) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+emqx_phase() {
+    case "$1" in
+        holemqx|emqxpackets) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -67,6 +73,7 @@ case "$PHASE" in
     payloadpackets) EXPERIMENT="02p_payloadpackets_g${GROUP}" ;;
     sweeppackets) EXPERIMENT="02q_sweeppackets_g${GROUP}" ;;
     holjitter) EXPERIMENT="02r_holjitter_g${GROUP}" ;;
+    emqxpackets) EXPERIMENT="02s_emqxpackets_g${GROUP}" ;;
     tput) EXPERIMENT="03k_tput_g${GROUP}" ;;
     tputmethod) EXPERIMENT="03l_tputmethod_g${GROUP}" ;;
     tputwindow) EXPERIMENT="03m_tputwindow_g${GROUP}" ;;
@@ -137,6 +144,7 @@ declare -A CLIENT_ARGS=(
     [emqx-substreams-wildcard]="${QUIC_URL} --quic-stream-strategy control-only --hol-subscription-streams --hol-wildcard"
     [mqtt5-control]="${QUIC_URL} --quic-stream-strategy control-only"
     [mqtt5-pertopic]="${QUIC_URL} --quic-stream-strategy control-only"
+    [mqtt5-pertopic-wildcard]="${QUIC_URL} --quic-stream-strategy control-only --hol-wildcard"
     [conn-tcp]="--url mqtt://${BROKER_IP}:1883 ${CA}"
     [conn-tls]="--url mqtts://${BROKER_IP}:8883 ${CA}"
     [conn-quic]="${QUIC_URL}"
@@ -158,6 +166,7 @@ declare -A BROKER_EXTRA=(
     [emqx-substreams-wildcard]=""
     [mqtt5-control]="--quic-delivery-strategy control-only"
     [mqtt5-pertopic]="--quic-delivery-strategy per-topic"
+    [mqtt5-pertopic-wildcard]="--quic-delivery-strategy per-topic"
     [conn-tcp]=""
     [conn-tls]=""
     [conn-quic]=""
@@ -328,7 +337,7 @@ check_stream_mapping() {
                 echo "WARN: ${trace}: expected all topics on the control stream, found ${streams} data streams" >&2
             fi
             ;;
-        emqx-substreams|mqtt5-pertopic)
+        emqx-substreams|mqtt5-pertopic|mqtt5-pertopic-wildcard)
             if [ "$streams" != "$HOL_TOPICS" ] || [ "$pairs" != "$HOL_TOPICS" ]; then
                 echo "WARN: ${trace}: expected one data stream per topic, found ${streams} streams over ${pairs} topic/stream pairs" >&2
             fi
@@ -410,7 +419,7 @@ preflight() {
     if [ "$PHASE" = "holrto" ]; then
         preflight_step "$report" "rto_min restore" rto_restore
     fi
-    if [ "$PHASE" = "holemqx" ]; then
+    if emqx_phase "$PHASE"; then
         preflight_step "$report" "emqx installed" emqx_installed
         preflight_step "$report" "bench subscription streams" bench_has_subscription_streams
         preflight_step "$report" "emqx stopped" stop_emqx
@@ -548,7 +557,7 @@ cleanup() {
     stop_sampler ""
     stop_stale_monitors
     stop_broker || true
-    if [ "$PHASE" = "holemqx" ]; then
+    if emqx_phase "$PHASE"; then
         stop_emqx
     fi
     if [ "$RTO_ACTIVE" = "1" ]; then
@@ -669,6 +678,9 @@ run_line() {
     if [[ "$config" == quic-* ]] && { [ "$phase" = "holref" ] || [ "$phase" = "limits" ] || capture_phase "$phase"; }; then
         quic_stats=1
     fi
+    if [[ "$config" == mqtt5-* ]] && [ "$phase" = "emqxpackets" ]; then
+        quic_stats=1
+    fi
     if [ "$phase" = "holrto" ]; then
         tcp_info=1
     fi
@@ -696,7 +708,7 @@ run_line() {
 
     rm -f "${OUTPUT_DIR}/${label}.json" "${OUTPUT_DIR}/${label}_pub.json"
     stop_broker
-    if [ "$phase" = "holemqx" ]; then
+    if emqx_phase "$phase"; then
         stop_emqx
     fi
     reset_impairment
@@ -751,7 +763,7 @@ run_line() {
     if [ "$tcp_info" = "1" ]; then
         start_sampler
     fi
-    if capture_phase "$phase" && [[ "$config" == quic-* ]]; then
+    if capture_phase "$phase" && { [[ "$config" == quic-* ]] || [ "$phase" = "emqxpackets" ]; }; then
         start_captures || echo "WARN: packet capture start failed ${label}" >&2
     fi
 
@@ -774,7 +786,7 @@ run_line() {
     if [ "$RTO_ACTIVE" = "1" ]; then
         rto_restore
     fi
-    if [ "$phase" = "holemqx" ]; then
+    if emqx_phase "$phase"; then
         check_stream_mapping "$config" "${OUTPUT_DIR}/${label}_messages.csv"
     fi
 

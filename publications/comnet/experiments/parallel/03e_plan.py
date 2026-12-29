@@ -55,6 +55,8 @@ EMQX_ARMS = [
     "mqtt5-control",
     "mqtt5-pertopic",
 ]
+EMQX_PACKET_ARMS = [*EMQX_ARMS, "mqtt5-pertopic-wildcard"]
+EMQX_PACKET_LOSSES = [1, 2, 5]
 METHOD_CONFIGS = ["tls", "quic-main"]
 METHOD_MODES = ["legacy", "tbf", "single"]
 INFLIGHT_WINDOWS = [64, 256, 1024]
@@ -93,6 +95,7 @@ PARAM_PHASES = [
     "payloadpackets",
     "sweeppackets",
     "holjitter",
+    "emqxpackets",
     "tput",
     "tputmethod",
     "tputwindow",
@@ -114,6 +117,7 @@ DEFAULT_RUNS = {
     "payloadpackets": 3,
     "sweeppackets": 3,
     "holjitter": 4,
+    "emqxpackets": 4,
     "tput": 5,
     "tputmethod": 5,
     "tputwindow": 5,
@@ -421,6 +425,14 @@ def holjitter_cells():
     ]
 
 
+def emqxpackets_cells():
+    return [
+        cell("router", arm, loss, "hol")
+        for loss in EMQX_PACKET_LOSSES
+        for arm in EMQX_PACKET_ARMS
+    ]
+
+
 def tput_cells():
     return [cell("router", config, loss) for loss in LOSSES for config in SWEEP_CONFIGS]
 
@@ -535,6 +547,7 @@ PARAM_CELLS = {
     "payloadpackets": payloadpackets_cells,
     "sweeppackets": sweeppackets_cells,
     "holjitter": holjitter_cells,
+    "emqxpackets": emqxpackets_cells,
     "tput": tput_cells,
     "tputmethod": tputmethod_cells,
     "tputwindow": tputwindow_cells,
