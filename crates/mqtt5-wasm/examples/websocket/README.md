@@ -38,35 +38,33 @@ This example demonstrates all MQTT v5.0 configuration options available in the W
 
 ## Building
 
-From the repository root:
+From the repository root, build the WASM package with the `client` feature into this example's `pkg/` directory:
 
 ```bash
-# Build the WASM package
-wasm-pack build --target web --features wasm-client
-
-# Copy the output to the example directory
-cp -r pkg crates/mqtt5-wasm/examples/websocket/
+cd crates/mqtt5-wasm
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z wasm-pack build --target web --out-dir examples/websocket/pkg --features client
 ```
 
-Or use the provided build script:
+Or use the provided build script, which needs the `wasm-bindgen` CLI and copies `pkg/` into every example:
 
 ```bash
-./crates/mqtt5-wasm/examples/build.sh
+cd crates/mqtt5-wasm
+./examples/build.sh
 ```
 
 ## Running
 
-Start a local HTTP server in the example directory:
+Start a local HTTP server in the example directory (the paths below continue from `crates/mqtt5-wasm`):
 
 ### Using Python 3:
 ```bash
-cd crates/mqtt5-wasm/examples/websocket
+cd examples/websocket
 python3 -m http.server 8000
 ```
 
 ### Using Node.js (with http-server):
 ```bash
-cd crates/mqtt5-wasm/examples/websocket
+cd examples/websocket
 npx http-server -p 8000
 ```
 
@@ -117,7 +115,7 @@ Then open your browser to: http://localhost:8000
 
 ## Testing with Public Broker
 
-The default broker `ws://test.mosquitto.org:8080/mqtt` is a public test broker:
+The default broker `ws://broker.hivemq.com:8000/mqtt` is a public test broker:
 
 1. Open two browser tabs with the example
 2. In Tab 1: Subscribe to `test/wasm`
@@ -153,7 +151,7 @@ ws://localhost:8083/mqtt
 ## Troubleshooting
 
 ### "Failed to initialize WASM"
-- Ensure you built the WASM package (`wasm-pack build`)
+- Ensure you ran a build command from the Building section
 - Ensure `pkg/` directory exists in this folder
 - Check browser console for detailed errors
 
@@ -180,6 +178,7 @@ The example demonstrates all available configuration options:
 ```javascript
 import { MqttClient, ConnectOptions, WillMessage } from './pkg/mqtt5_wasm.js';
 
+const encoder = new TextEncoder();
 const client = new MqttClient("my-client-id");
 
 const connectOpts = new ConnectOptions();
@@ -251,7 +250,7 @@ This example demonstrates:
 
 - Try the [Local Broker example](../local-broker/) for in-browser MQTT broker
 - Try the [Broker Bridge example](../broker-bridge/) for MessagePort connections
-- Explore the [source code](../../../src/wasm/client.rs) for the WASM client implementation
+- Explore the [source code](../../src/client/mod.rs) for the WASM client implementation
 
 ## License
 
