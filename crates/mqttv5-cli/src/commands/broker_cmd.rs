@@ -1,5 +1,3 @@
-#![allow(clippy::doc_markdown)]
-
 use anyhow::{Context, Result};
 use clap::{ArgAction, Args, Subcommand};
 use dialoguer::Confirm;
@@ -78,7 +76,7 @@ pub struct RunArgs {
     #[arg(long, value_parser = ["password", "scram", "jwt", "jwt-federated"], env = "MQTT5_AUTH_METHOD")]
     pub auth_method: Option<String>,
 
-    /// SCRAM credentials file path (format: username:salt:iterations:stored_key:server_key)
+    /// SCRAM credentials file path (format: `username:salt:iterations:stored_key:server_key`)
     #[arg(long, env = "MQTT5_SCRAM_FILE")]
     pub scram_file: Option<PathBuf>,
 
@@ -114,11 +112,11 @@ pub struct RunArgs {
     #[arg(long, default_value = "3600", value_parser = parse_duration_secs, env = "MQTT5_JWT_JWKS_REFRESH")]
     pub jwt_jwks_refresh: u64,
 
-    /// Claim path for extracting roles (e.g., "roles", "groups", "realm_access.roles")
+    /// Claim path for extracting roles (e.g., `roles`, `groups`, `realm_access.roles`)
     #[arg(long, env = "MQTT5_JWT_ROLE_CLAIM")]
     pub jwt_role_claim: Option<String>,
 
-    /// Role mapping in format "claim_value:mqtt_role" (can be specified multiple times)
+    /// Role mapping in format `claim_value:mqtt_role` (can be specified multiple times)
     #[arg(long, action = ArgAction::Append, env = "MQTT5_JWT_ROLE_MAP", value_delimiter = ',')]
     pub jwt_role_map: Vec<String>,
 
@@ -130,11 +128,11 @@ pub struct RunArgs {
     #[arg(long, value_parser = ["merge", "replace"], default_value = "merge", env = "MQTT5_JWT_ROLE_MERGE_MODE")]
     pub jwt_role_merge_mode: String,
 
-    /// Federated authentication mode: identity-only (external IdP for identity, internal ACL), claim-binding (admin-defined mappings), trusted-roles (trust JWT role claims)
+    /// Federated authentication mode: identity-only (external identity provider for identity, internal ACL), claim-binding (admin-defined mappings), trusted-roles (trust JWT role claims)
     #[arg(long, value_parser = ["identity-only", "claim-binding", "trusted-roles"], env = "MQTT5_JWT_AUTH_MODE")]
     pub jwt_auth_mode: Option<String>,
 
-    /// Claim paths for extracting trusted roles (can be specified multiple times, e.g., "roles", "groups", "realm_access.roles")
+    /// Claim paths for extracting trusted roles (can be specified multiple times, e.g., `roles`, `groups`, `realm_access.roles`)
     #[arg(long, action = ArgAction::Append, env = "MQTT5_JWT_TRUSTED_ROLE_CLAIM", value_delimiter = ',')]
     pub jwt_trusted_role_claim: Vec<String>,
 
@@ -221,7 +219,7 @@ pub struct RunArgs {
     #[arg(long, env = "MQTT5_NON_INTERACTIVE")]
     pub non_interactive: bool,
 
-    /// OpenTelemetry OTLP endpoint (e.g., http://localhost:4317)
+    /// OpenTelemetry OTLP endpoint (e.g., <http://localhost:4317>)
     #[cfg(feature = "opentelemetry")]
     #[arg(long, env = "MQTT5_OTEL_ENDPOINT")]
     pub otel_endpoint: Option<String>,
@@ -511,8 +509,7 @@ async fn execute_run(mut cmd: RunArgs, verbose: bool, debug: bool) -> Result<()>
 
     info!("Starting MQTT v5.0 broker...");
 
-    #[cfg_attr(not(feature = "opentelemetry"), allow(unused_mut))]
-    let (mut config, config_path) = if let Some(config_path) = &cmd.config {
+    let (config, config_path) = if let Some(config_path) = &cmd.config {
         debug!("Loading configuration from: {:?}", config_path);
         let cfg = load_config_from_file(config_path)
             .await
@@ -523,17 +520,21 @@ async fn execute_run(mut cmd: RunArgs, verbose: bool, debug: bool) -> Result<()>
     };
 
     #[cfg(feature = "opentelemetry")]
-    if let Some(endpoint) = &cmd.otel_endpoint {
-        use mqtt5::telemetry::TelemetryConfig;
-        let telemetry_config = TelemetryConfig::new(&cmd.otel_service_name)
-            .with_endpoint(endpoint)
-            .with_sampling_ratio(cmd.otel_sampling);
-        config = config.with_opentelemetry(telemetry_config);
-        info!(
-            "OpenTelemetry enabled: endpoint={}, service={}, sampling={}",
-            endpoint, cmd.otel_service_name, cmd.otel_sampling
-        );
-    }
+    let config = match &cmd.otel_endpoint {
+        Some(endpoint) => {
+            use mqtt5::telemetry::TelemetryConfig;
+            let telemetry_config = TelemetryConfig::new(&cmd.otel_service_name)
+                .with_endpoint(endpoint)
+                .with_sampling_ratio(cmd.otel_sampling);
+            let config = config.with_opentelemetry(telemetry_config);
+            info!(
+                "OpenTelemetry enabled: endpoint={}, service={}, sampling={}",
+                endpoint, cmd.otel_service_name, cmd.otel_sampling
+            );
+            config
+        }
+        None => config,
+    };
 
     config
         .validate()
@@ -657,9 +658,39 @@ fn resolve_auth_settings(cmd: &RunArgs) -> Result<bool> {
     Ok(allow_anon)
 }
 
-fn resolve_auth_method(cmd: &RunArgs) -> Result<mqtt5::broker::config::AuthMethod> {
-    use mqtt5::broker::config::AuthMethod;
+struct JwksIssuer<'a> {
+    issuer: &'a str,
+    uri: &'a str,
+    fallback_key: &'a Path,
+}
 
+enum AuthSelection<'a> {
+    None,
+    Password(&'a Path),
+    Scram(&'a Path),
+    Jwt {
+        algorithm: &'a str,
+        key_file: &'a Path,
+    },
+    JwtFederatedFile(&'a Path),
+    JwtFederatedJwks(JwksIssuer<'a>),
+}
+
+impl AuthSelection<'_> {
+    fn method(&self) -> mqtt5::broker::config::AuthMethod {
+        use mqtt5::broker::config::AuthMethod;
+
+        match self {
+            Self::None => AuthMethod::None,
+            Self::Password(_) => AuthMethod::Password,
+            Self::Scram(_) => AuthMethod::ScramSha256,
+            Self::Jwt { .. } => AuthMethod::Jwt,
+            Self::JwtFederatedFile(_) | Self::JwtFederatedJwks(_) => AuthMethod::JwtFederated,
+        }
+    }
+}
+
+fn resolve_auth_selection(cmd: &RunArgs) -> Result<AuthSelection<'_>> {
     match cmd.auth_method.as_deref() {
         Some("scram") => {
             let Some(scram_file) = &cmd.scram_file else {
@@ -668,93 +699,104 @@ fn resolve_auth_method(cmd: &RunArgs) -> Result<mqtt5::broker::config::AuthMetho
             if !scram_file.exists() {
                 anyhow::bail!("SCRAM credentials file not found: {}", scram_file.display());
             }
-            Ok(AuthMethod::ScramSha256)
+            Ok(AuthSelection::Scram(scram_file))
         }
         Some("jwt") => {
-            let Some(jwt_key_file) = &cmd.jwt_key_file else {
+            let Some(key_file) = &cmd.jwt_key_file else {
                 anyhow::bail!("--jwt-key-file is required when using --auth-method jwt");
             };
-            if !jwt_key_file.exists() {
-                anyhow::bail!("JWT key file not found: {}", jwt_key_file.display());
+            if !key_file.exists() {
+                anyhow::bail!("JWT key file not found: {}", key_file.display());
             }
-            if cmd.jwt_algorithm.is_none() {
+            let Some(algorithm) = cmd.jwt_algorithm.as_deref() else {
                 anyhow::bail!("--jwt-algorithm is required when using --auth-method jwt");
-            }
-            Ok(AuthMethod::Jwt)
+            };
+            Ok(AuthSelection::Jwt {
+                algorithm,
+                key_file,
+            })
         }
         Some("jwt-federated") => {
-            if cmd.jwt_jwks_uri.is_none() && cmd.jwt_config_file.is_none() {
-                anyhow::bail!(
+            let jwks_issuer = match cmd.jwt_jwks_uri.as_deref() {
+                Some(uri) => {
+                    let Some(fallback_key) = &cmd.jwt_fallback_key else {
+                        anyhow::bail!("--jwt-fallback-key is required when using --jwt-jwks-uri");
+                    };
+                    if !fallback_key.exists() {
+                        anyhow::bail!(
+                            "JWT fallback key file not found: {}",
+                            fallback_key.display()
+                        );
+                    }
+                    let Some(issuer) = cmd.jwt_issuer.as_deref() else {
+                        anyhow::bail!("--jwt-issuer is required when using --jwt-jwks-uri");
+                    };
+                    Some(JwksIssuer {
+                        issuer,
+                        uri,
+                        fallback_key,
+                    })
+                }
+                None => None,
+            };
+            match (&cmd.jwt_config_file, jwks_issuer) {
+                (Some(config_file), _) => {
+                    if !config_file.exists() {
+                        anyhow::bail!("JWT config file not found: {}", config_file.display());
+                    }
+                    Ok(AuthSelection::JwtFederatedFile(config_file))
+                }
+                (None, Some(jwks_issuer)) => Ok(AuthSelection::JwtFederatedJwks(jwks_issuer)),
+                (None, None) => anyhow::bail!(
                     "--jwt-jwks-uri or --jwt-config-file is required when using --auth-method jwt-federated"
-                );
-            }
-            if cmd.jwt_jwks_uri.is_some() {
-                let Some(fallback) = &cmd.jwt_fallback_key else {
-                    anyhow::bail!("--jwt-fallback-key is required when using --jwt-jwks-uri");
-                };
-                if !fallback.exists() {
-                    anyhow::bail!("JWT fallback key file not found: {}", fallback.display());
-                }
-                if cmd.jwt_issuer.is_none() {
-                    anyhow::bail!("--jwt-issuer is required when using --jwt-jwks-uri");
-                }
-            }
-            if let Some(config_file) = &cmd.jwt_config_file {
-                if !config_file.exists() {
-                    anyhow::bail!("JWT config file not found: {}", config_file.display());
-                }
-            }
-            Ok(AuthMethod::JwtFederated)
-        }
-        Some("password") | None => {
-            if cmd.auth_password_file.is_some() {
-                Ok(AuthMethod::Password)
-            } else {
-                Ok(AuthMethod::None)
+                ),
             }
         }
+        Some("password") | None => Ok(cmd
+            .auth_password_file
+            .as_deref()
+            .map_or(AuthSelection::None, AuthSelection::Password)),
         Some(other) => anyhow::bail!("Unknown auth method: {other}"),
     }
 }
 
-fn build_jwt_config(cmd: &RunArgs) -> Result<Option<mqtt5::broker::config::JwtConfig>> {
+fn build_jwt_config(
+    cmd: &RunArgs,
+    algorithm: &str,
+    key_file: &Path,
+) -> Result<mqtt5::broker::config::JwtConfig> {
     use mqtt5::broker::config::{JwtAlgorithm, JwtConfig};
 
-    let algorithm = match cmd.jwt_algorithm.as_deref() {
-        Some("hs256") => JwtAlgorithm::HS256,
-        Some("rs256") => JwtAlgorithm::RS256,
-        Some("es256") => JwtAlgorithm::ES256,
+    let algorithm = match algorithm {
+        "hs256" => JwtAlgorithm::HS256,
+        "rs256" => JwtAlgorithm::RS256,
+        "es256" => JwtAlgorithm::ES256,
         _ => anyhow::bail!("Invalid JWT algorithm"),
     };
-    let mut jwt_cfg = JwtConfig::new(algorithm, cmd.jwt_key_file.clone().unwrap());
+    let mut jwt_cfg = JwtConfig::new(algorithm, key_file.to_path_buf());
     jwt_cfg.clock_skew_secs = cmd.jwt_clock_skew;
-    if let Some(ref issuer) = cmd.jwt_issuer {
-        jwt_cfg.issuer = Some(issuer.clone());
-    }
-    if let Some(ref audience) = cmd.jwt_audience {
-        jwt_cfg.audience = Some(audience.clone());
-    }
-    Ok(Some(jwt_cfg))
+    jwt_cfg.issuer.clone_from(&cmd.jwt_issuer);
+    jwt_cfg.audience.clone_from(&cmd.jwt_audience);
+    Ok(jwt_cfg)
 }
 
-async fn build_federated_jwt_config(
+async fn load_federated_jwt_config(
+    config_file: &Path,
+) -> Result<mqtt5::broker::config::FederatedJwtConfig> {
+    let content = tokio::fs::read_to_string(config_file)
+        .await
+        .with_context(|| format!("Failed to read JWT config file: {}", config_file.display()))?;
+    serde_json::from_str(&content).with_context(|| "Failed to parse JWT config file as JSON")
+}
+
+fn build_federated_jwt_config(
     cmd: &RunArgs,
-) -> Result<Option<mqtt5::broker::config::FederatedJwtConfig>> {
+    jwks_issuer: &JwksIssuer<'_>,
+) -> mqtt5::broker::config::FederatedJwtConfig {
     use mqtt5::broker::config::{
         ClaimPattern, FederatedAuthMode, FederatedJwtConfig, JwtIssuerConfig, JwtKeySource,
-        JwtRoleMapping, RoleMergeMode,
+        JwtRoleMapping,
     };
-
-    if let Some(config_file) = &cmd.jwt_config_file {
-        let content = tokio::fs::read_to_string(config_file)
-            .await
-            .with_context(|| {
-                format!("Failed to read JWT config file: {}", config_file.display())
-            })?;
-        let config: FederatedJwtConfig = serde_json::from_str(&content)
-            .with_context(|| "Failed to parse JWT config file as JSON")?;
-        return Ok(Some(config));
-    }
 
     let auth_mode = match cmd.jwt_auth_mode.as_deref() {
         Some("claim-binding") => FederatedAuthMode::ClaimBinding,
@@ -764,11 +806,6 @@ async fn build_federated_jwt_config(
             _ => FederatedAuthMode::ClaimBinding,
         },
         Some("identity-only" | _) => FederatedAuthMode::IdentityOnly,
-    };
-
-    let merge_mode = match cmd.jwt_role_merge_mode.as_str() {
-        "replace" => RoleMergeMode::Replace,
-        _ => RoleMergeMode::Merge,
     };
 
     let default_roles: Vec<String> = cmd
@@ -792,21 +829,16 @@ async fn build_federated_jwt_config(
 
     let mut issuer_config = JwtIssuerConfig::new(
         "cli-issuer",
-        cmd.jwt_issuer.clone().unwrap(),
+        jwks_issuer.issuer,
         JwtKeySource::Jwks {
-            uri: cmd.jwt_jwks_uri.clone().unwrap(),
-            fallback_key_file: cmd.jwt_fallback_key.clone().unwrap(),
+            uri: jwks_issuer.uri.to_string(),
+            fallback_key_file: jwks_issuer.fallback_key.to_path_buf(),
             refresh_interval_secs: cmd.jwt_jwks_refresh,
             cache_ttl_secs: cmd.jwt_jwks_refresh * 24,
         },
     )
     .with_auth_mode(auth_mode)
     .with_default_roles(default_roles);
-
-    #[allow(deprecated)]
-    {
-        issuer_config.role_merge_mode = merge_mode;
-    }
 
     if let Some(ref audience) = cmd.jwt_audience {
         issuer_config = issuer_config.with_audience(audience.clone());
@@ -828,57 +860,39 @@ async fn build_federated_jwt_config(
 
     issuer_config.role_mappings = role_mappings;
 
-    Ok(Some(FederatedJwtConfig {
+    FederatedJwtConfig {
         issuers: vec![issuer_config],
         clock_skew_secs: cmd.jwt_clock_skew,
-    }))
+    }
 }
 
-fn log_auth_summary(
-    auth_method: mqtt5::broker::config::AuthMethod,
-    allow_anonymous: bool,
-    cmd: &RunArgs,
-) {
-    use mqtt5::broker::config::AuthMethod;
-
-    match auth_method {
-        AuthMethod::None if allow_anonymous => {
+fn log_auth_summary(selection: &AuthSelection<'_>, allow_anonymous: bool, cmd: &RunArgs) {
+    match selection {
+        AuthSelection::None if allow_anonymous => {
             info!("Anonymous access enabled - clients can connect without credentials");
         }
-        AuthMethod::Password => {
+        AuthSelection::Password(password_file) => {
+            info!("Password authentication enabled (file: {password_file:?})");
+        }
+        AuthSelection::Scram(scram_file) => {
+            info!("SCRAM-SHA-256 authentication enabled (file: {scram_file:?})");
+        }
+        AuthSelection::Jwt {
+            algorithm,
+            key_file,
+        } => {
+            info!("JWT authentication enabled (algorithm: {algorithm:?}, key: {key_file:?})");
+        }
+        AuthSelection::JwtFederatedFile(config_file) => {
+            info!("Federated JWT authentication enabled (config: {config_file:?})");
+        }
+        AuthSelection::JwtFederatedJwks(jwks_issuer) => {
             info!(
-                "Password authentication enabled (file: {:?})",
-                cmd.auth_password_file.as_ref().unwrap()
+                "Federated JWT authentication enabled (issuer: {:?}, jwks: {:?})",
+                jwks_issuer.issuer, jwks_issuer.uri
             );
         }
-        AuthMethod::ScramSha256 => {
-            info!(
-                "SCRAM-SHA-256 authentication enabled (file: {:?})",
-                cmd.scram_file.as_ref().unwrap()
-            );
-        }
-        AuthMethod::Jwt => {
-            info!(
-                "JWT authentication enabled (algorithm: {:?}, key: {:?})",
-                cmd.jwt_algorithm.as_ref().unwrap(),
-                cmd.jwt_key_file.as_ref().unwrap()
-            );
-        }
-        AuthMethod::JwtFederated => {
-            if let Some(config_file) = &cmd.jwt_config_file {
-                info!(
-                    "Federated JWT authentication enabled (config: {:?})",
-                    config_file
-                );
-            } else {
-                info!(
-                    "Federated JWT authentication enabled (issuer: {:?}, jwks: {:?})",
-                    cmd.jwt_issuer.as_ref().unwrap(),
-                    cmd.jwt_jwks_uri.as_ref().unwrap()
-                );
-            }
-        }
-        AuthMethod::None => {}
+        AuthSelection::None => {}
     }
 
     if let Some(acl_file) = &cmd.acl_file {
@@ -1055,7 +1069,7 @@ fn configure_quic(config: &mut BrokerConfig, cmd: &RunArgs) -> Result<()> {
 }
 
 async fn create_interactive_config(cmd: &mut RunArgs) -> Result<BrokerConfig> {
-    use mqtt5::broker::config::{AuthConfig, AuthMethod, RateLimitConfig, StorageConfig};
+    use mqtt5::broker::config::{AuthConfig, RateLimitConfig, StorageConfig};
 
     let mut config = BrokerConfig::new();
 
@@ -1094,7 +1108,7 @@ async fn create_interactive_config(cmd: &mut RunArgs) -> Result<BrokerConfig> {
     }
 
     let allow_anonymous = resolve_auth_settings(cmd)?;
-    let auth_method = resolve_auth_method(cmd)?;
+    let auth_selection = resolve_auth_selection(cmd)?;
 
     if let Some(password_file) = &cmd.auth_password_file {
         if !password_file.exists() {
@@ -1111,23 +1125,29 @@ async fn create_interactive_config(cmd: &mut RunArgs) -> Result<BrokerConfig> {
         }
     }
 
-    let jwt_config = if auth_method == AuthMethod::Jwt {
-        build_jwt_config(cmd)?
-    } else {
-        None
+    let jwt_config = match &auth_selection {
+        AuthSelection::Jwt {
+            algorithm,
+            key_file,
+        } => Some(build_jwt_config(cmd, algorithm, key_file)?),
+        _ => None,
     };
 
-    let federated_jwt_config = if auth_method == AuthMethod::JwtFederated {
-        build_federated_jwt_config(cmd).await?
-    } else {
-        None
+    let federated_jwt_config = match &auth_selection {
+        AuthSelection::JwtFederatedFile(config_file) => {
+            Some(load_federated_jwt_config(config_file).await?)
+        }
+        AuthSelection::JwtFederatedJwks(jwks_issuer) => {
+            Some(build_federated_jwt_config(cmd, jwks_issuer))
+        }
+        _ => None,
     };
 
     let auth_config = AuthConfig {
         allow_anonymous,
         password_file: cmd.auth_password_file.clone(),
         acl_file: cmd.acl_file.clone(),
-        auth_method,
+        auth_method: auth_selection.method(),
         auth_data: None,
         scram_file: cmd.scram_file.clone(),
         jwt_config,
@@ -1136,7 +1156,7 @@ async fn create_interactive_config(cmd: &mut RunArgs) -> Result<BrokerConfig> {
     };
     config = config.with_auth(auth_config);
 
-    log_auth_summary(auth_method, allow_anonymous, cmd);
+    log_auth_summary(&auth_selection, allow_anonymous, cmd);
 
     configure_tls(&mut config, cmd)?;
     configure_websocket(&mut config, cmd)?;

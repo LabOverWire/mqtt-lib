@@ -341,13 +341,9 @@ fn encode_payload_at(
 
 fn decode_timestamp(format: PayloadFormat, payload: &[u8]) -> u64 {
     match format {
-        PayloadFormat::Raw => {
-            if payload.len() >= 8 {
-                u64::from_be_bytes(payload[0..8].try_into().unwrap())
-            } else {
-                0
-            }
-        }
+        PayloadFormat::Raw => payload
+            .first_chunk::<8>()
+            .map_or(0, |bytes| u64::from_be_bytes(*bytes)),
         PayloadFormat::Json => serde_json::from_slice::<JsonPayload>(payload).map_or(0, |p| p.ts),
         PayloadFormat::Bebytes => {
             if payload.len() >= BEBYTES_HEADER_SIZE {
@@ -370,13 +366,10 @@ fn decode_timestamp(format: PayloadFormat, payload: &[u8]) -> u64 {
 
 fn decode_sequence(format: PayloadFormat, payload: &[u8]) -> u32 {
     match format {
-        PayloadFormat::Raw => {
-            if payload.len() >= 12 {
-                u32::from_be_bytes(payload[8..12].try_into().unwrap())
-            } else {
-                0
-            }
-        }
+        PayloadFormat::Raw => payload
+            .get(8..)
+            .and_then(<[u8]>::first_chunk::<4>)
+            .map_or(0, |bytes| u32::from_be_bytes(*bytes)),
         PayloadFormat::Json => serde_json::from_slice::<JsonPayload>(payload).map_or(0, |p| p.seq),
         PayloadFormat::Bebytes => {
             if payload.len() >= BEBYTES_HEADER_SIZE {
@@ -581,13 +574,11 @@ fn transport_from_url(url: &str) -> String {
     url.split("://").next().unwrap_or("tcp").to_string()
 }
 
-#[allow(deprecated)]
 fn strategy_display(s: mqtt5::transport::StreamStrategy) -> String {
     match s {
         mqtt5::transport::StreamStrategy::ControlOnly => "control-only".to_string(),
         mqtt5::transport::StreamStrategy::DataPerPublish => "per-publish".to_string(),
-        mqtt5::transport::StreamStrategy::DataPerTopic
-        | mqtt5::transport::StreamStrategy::DataPerSubscription => "per-topic".to_string(),
+        _ => "per-topic".to_string(),
     }
 }
 
@@ -685,31 +676,35 @@ async fn connect_client(client_id: String, url: &str, cmd: &BenchCommand) -> Res
     Ok(client)
 }
 
+fn lock_or_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+const TWO_POW_32: f64 = 4_294_967_296.0;
+
 fn as_f64_lossy(value: u64) -> f64 {
-    #[allow(clippy::cast_precision_loss)]
-    let result = value as f64;
-    result
+    let [h0, h1, h2, h3, l0, l1, l2, l3] = value.to_be_bytes();
+    let high = u32::from_be_bytes([h0, h1, h2, h3]);
+    let low = u32::from_be_bytes([l0, l1, l2, l3]);
+    f64::from(high) * TWO_POW_32 + f64::from(low)
 }
 
 fn usize_as_f64_lossy(value: usize) -> f64 {
-    #[allow(clippy::cast_precision_loss)]
-    let result = value as f64;
-    result
+    as_f64_lossy(value as u64)
 }
 
 fn nanos_as_u64() -> u64 {
-    #[allow(clippy::cast_possible_truncation)]
-    let nanos = std::time::SystemTime::now()
+    std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
-    nanos
+        .map_or(0, |since_epoch| {
+            u64::try_from(since_epoch.as_nanos()).unwrap_or(u64::MAX)
+        })
 }
 
 fn micros_as_u64(duration: std::time::Duration) -> u64 {
-    #[allow(clippy::cast_possible_truncation)]
-    let micros = duration.as_micros() as u64;
-    micros
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
 fn percentile_stats(sorted: &[u64]) -> (f64, u64, u64, u64) {
@@ -1176,7 +1171,7 @@ async fn run_latency(cmd: BenchCommand) -> Result<()> {
                 if sent_nanos > 0 {
                     let now_nanos = nanos_as_u64();
                     let latency_us = (now_nanos.saturating_sub(sent_nanos)) / 1000;
-                    latencies_clone.lock().unwrap().push(latency_us);
+                    lock_or_recover(&latencies_clone).push(latency_us);
                 }
             },
         )
@@ -1204,7 +1199,7 @@ async fn run_latency(cmd: BenchCommand) -> Result<()> {
     )
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    latencies.lock().unwrap().clear();
+    lock_or_recover(&latencies).clear();
 
     eprintln!("measuring for {}s at {message_rate} msg/s...", cmd.duration);
     paced_latency_pump(
@@ -1220,7 +1215,7 @@ async fn run_latency(cmd: BenchCommand) -> Result<()> {
 
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let mut samples = latencies.lock().unwrap().clone();
+    let mut samples = lock_or_recover(&latencies).clone();
     samples.sort_unstable();
 
     let (min_us, max_us) = if samples.is_empty() {
@@ -1364,10 +1359,7 @@ async fn run_connections(cmd: BenchCommand) -> Result<()> {
     let elapsed = measure_start.elapsed().as_secs_f64();
     let connections_per_sec = as_f64_lossy(total_successful) / elapsed;
 
-    let mut times = connect_times
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let mut times = lock_or_recover(&connect_times).clone();
     times.sort_unstable();
 
     let (avg_connect_us, p50_connect_us, p95_connect_us, p99_connect_us) = percentile_stats(&times);
@@ -1490,10 +1482,7 @@ fn spawn_connection_workers(
                     Ok(_) => {
                         let elapsed_us = micros_as_u64(start.elapsed());
                         successful.fetch_add(1, Ordering::Relaxed);
-                        connect_times
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(elapsed_us);
+                        lock_or_recover(&connect_times).push(elapsed_us);
                         client.disconnect().await.ok();
                     }
                     Err(_) => {
@@ -1533,27 +1522,21 @@ impl HolRecorder {
         } else {
             0
         };
-        samples
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(TimestampedSample {
-                received_at_us,
+        lock_or_recover(samples).push(TimestampedSample {
+            received_at_us,
+            latency_us,
+            conn_idx,
+        });
+        if let Some(traces) = &self.trace_records {
+            lock_or_recover(traces).push(TraceRecord {
+                topic_idx: u16::try_from(topic_idx).unwrap_or(u16::MAX),
+                seq: decode_sequence(self.format, payload),
+                publish_ns: sent_nanos,
+                receive_ns: now_nanos,
                 latency_us,
+                stream_id: stream_id.unwrap_or(0),
                 conn_idx,
             });
-        if let Some(traces) = &self.trace_records {
-            traces
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(TraceRecord {
-                    topic_idx: u16::try_from(topic_idx).unwrap_or(u16::MAX),
-                    seq: decode_sequence(self.format, payload),
-                    publish_ns: sent_nanos,
-                    receive_ns: now_nanos,
-                    latency_us,
-                    stream_id: stream_id.unwrap_or(0),
-                    conn_idx,
-                });
         }
     }
 }
@@ -1622,11 +1605,9 @@ fn spawn_quinn_stats_sampler(
             interval.tick().await;
             let stats = conn.stats();
             let rtt = conn.rtt();
-            #[allow(clippy::cast_possible_truncation)]
-            let rtt_us = rtt.as_micros() as u64;
-            records.lock().unwrap().push(StatsRecord {
+            lock_or_recover(&records).push(StatsRecord {
                 timestamp_ns: nanos_as_u64(),
-                rtt_us,
+                rtt_us: micros_as_u64(rtt),
                 cwnd: stats.path.cwnd,
                 lost_packets: stats.path.lost_packets,
                 congestion_events: stats.path.congestion_events,
@@ -1740,12 +1721,12 @@ fn total_cross_topic_adjacent_pairs(sorted: &[&TraceRecord], window_ns: u64) -> 
 }
 
 struct SpikeEvent {
-    topic: u16,
+    topic: usize,
     receive_ns: u64,
 }
 
-fn compute_spike_isolation_ratio(records: &[TraceRecord], num_topics: u16) -> f64 {
-    let mut per_topic: Vec<Vec<(u64, u64)>> = vec![Vec::new(); num_topics as usize];
+fn compute_spike_isolation_ratio(records: &[TraceRecord], num_topics: usize) -> f64 {
+    let mut per_topic: Vec<Vec<(u64, u64)>> = vec![Vec::new(); num_topics];
     for r in records {
         if (r.topic_idx as usize) < per_topic.len() {
             per_topic[r.topic_idx as usize].push((r.receive_ns, r.latency_us));
@@ -1775,9 +1756,8 @@ fn compute_spike_isolation_ratio(records: &[TraceRecord], num_topics: u16) -> f6
             let median = window_sorted[window_sorted.len() / 2];
 
             if median > 0.0 && latencies[i] > median * spike_threshold {
-                #[allow(clippy::cast_possible_truncation)]
                 all_spikes.push(SpikeEvent {
-                    topic: topic_idx as u16,
+                    topic: topic_idx,
                     receive_ns: topic_data[i].0,
                 });
             }
@@ -1815,11 +1795,9 @@ fn finalize_hol_traces(
     trace_dir: Option<&std::path::PathBuf>,
 ) -> Result<()> {
     if let Some(traces) = trace_records {
-        let records = traces.lock().unwrap();
-        #[allow(clippy::cast_possible_truncation)]
-        let ntopics = num_topics as u16;
+        let records = lock_or_recover(traces);
         results.inter_arrival_cluster_ratio = Some(compute_inter_arrival_cluster_ratio(&records));
-        results.spike_isolation_ratio = Some(compute_spike_isolation_ratio(&records, ntopics));
+        results.spike_isolation_ratio = Some(compute_spike_isolation_ratio(&records, num_topics));
         eprintln!(
             "  inter_arrival_cluster_ratio: {:.4}, spike_isolation_ratio: {:.4}",
             results.inter_arrival_cluster_ratio.unwrap_or(0.0),
@@ -1829,10 +1807,10 @@ fn finalize_hol_traces(
 
     if let Some(dir) = trace_dir {
         if let Some(traces) = trace_records {
-            write_trace_csv(dir, &traces.lock().unwrap())?;
+            write_trace_csv(dir, &lock_or_recover(traces))?;
         }
         if let Some(stats) = stats_records {
-            write_stats_csv(dir, &stats.lock().unwrap())?;
+            write_stats_csv(dir, &lock_or_recover(stats))?;
         }
     }
     Ok(())
@@ -1921,7 +1899,6 @@ async fn run_hol_blocking(cmd: BenchCommand) -> Result<()> {
     let (mut stream_subscribers, stats_connection) =
         start_hol_subscribers(&cmd, &base_id, &url, &sub_clients, &recorder).await?;
 
-    #[allow(clippy::cast_possible_truncation)]
     let per_topic_interval_us = (1_000_000u64 * (num_topics as u64)).checked_div(cmd.rate);
     let rate_label = if cmd.rate > 0 {
         format!("{} msg/s", cmd.rate)
@@ -1929,8 +1906,10 @@ async fn run_hol_blocking(cmd: BenchCommand) -> Result<()> {
         "unlimited".to_string()
     };
 
-    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let published = Arc::new(AtomicU64::new(0));
+    let publisher_state = HolPublisherState {
+        running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        published: Arc::new(AtomicU64::new(0)),
+    };
     let pub_cfg = HolPublishConfig {
         num_topics,
         format,
@@ -1944,8 +1923,7 @@ async fn run_hol_blocking(cmd: BenchCommand) -> Result<()> {
     run_hol_warmup(
         &pub_clients,
         &pub_cfg,
-        &running,
-        &published,
+        &publisher_state,
         &topic_samples,
         trace_records.as_ref(),
         cmd.warmup,
@@ -1953,19 +1931,17 @@ async fn run_hol_blocking(cmd: BenchCommand) -> Result<()> {
     .await;
 
     let stats_records: Option<Arc<Mutex<Vec<StatsRecord>>>> = trace_dir.as_ref().map(|_| {
-        #[allow(clippy::cast_possible_truncation)]
-        let cap = (cmd.duration * 10) as usize + 10;
+        let cap =
+            usize::try_from(cmd.duration.saturating_mul(10).saturating_add(10)).unwrap_or_default();
         Arc::new(Mutex::new(Vec::with_capacity(cap)))
     });
 
     let (elapsed, total_published) = run_hol_measure_phase(
-        stats_connection,
+        stats_records.as_ref().zip(stats_connection),
         &pub_clients,
         &pub_cfg,
-        &running,
-        &published,
+        &publisher_state,
         &measure_start_nanos,
-        stats_records.as_ref(),
         &rate_label,
         cmd.duration,
     )
@@ -2047,35 +2023,33 @@ fn finalize_and_report_hol(
     Ok(results)
 }
 
-#[allow(clippy::too_many_arguments)]
+type SharedStatsRecords = Arc<std::sync::Mutex<Vec<StatsRecord>>>;
+
+struct HolPublisherState {
+    running: Arc<std::sync::atomic::AtomicBool>,
+    published: Arc<AtomicU64>,
+}
+
 async fn run_hol_measure_phase(
-    stats_connection: Option<Arc<quinn::Connection>>,
+    stats_sampling: Option<(&SharedStatsRecords, Arc<quinn::Connection>)>,
     pub_clients: &[MqttClient],
     pub_cfg: &HolPublishConfig,
-    running: &Arc<std::sync::atomic::AtomicBool>,
-    published: &Arc<AtomicU64>,
+    publisher_state: &HolPublisherState,
     measure_start_nanos: &Arc<AtomicU64>,
-    stats_records: Option<&Arc<std::sync::Mutex<Vec<StatsRecord>>>>,
     rate_label: &str,
     duration: u64,
 ) -> (f64, u64) {
+    let HolPublisherState { running, published } = publisher_state;
     running.store(true, Ordering::SeqCst);
-    let stats_handle = match (stats_records, stats_connection) {
-        (Some(stats), Some(conn)) => {
-            eprintln!("  quinn stats sampler active (100ms interval)");
-            Some(spawn_quinn_stats_sampler(
-                conn,
-                Arc::clone(stats),
-                Arc::clone(running),
-            ))
-        }
-        _ => None,
-    };
+    let stats_handle = stats_sampling.map(|(stats, conn)| {
+        eprintln!("  quinn stats sampler active (100ms interval)");
+        spawn_quinn_stats_sampler(conn, Arc::clone(stats), Arc::clone(running))
+    });
 
     eprintln!("measuring for {duration}s at {rate_label}...");
     measure_start_nanos.store(nanos_as_u64(), Ordering::SeqCst);
     let measure_wall = Instant::now();
-    let measure_handles = spawn_hol_publishers(pub_clients, pub_cfg, running, published);
+    let measure_handles = spawn_hol_publishers(pub_clients, pub_cfg, publisher_state);
     tokio::time::sleep(Duration::from_secs(duration)).await;
     running.store(false, Ordering::SeqCst);
     for handle in measure_handles {
@@ -2094,26 +2068,25 @@ async fn run_hol_measure_phase(
 async fn run_hol_warmup(
     pub_clients: &[MqttClient],
     pub_cfg: &HolPublishConfig,
-    running: &Arc<std::sync::atomic::AtomicBool>,
-    published: &Arc<AtomicU64>,
+    publisher_state: &HolPublisherState,
     topic_samples: &[Arc<std::sync::Mutex<Vec<TimestampedSample>>>],
     trace_records: Option<&Arc<std::sync::Mutex<Vec<TraceRecord>>>>,
     warmup_secs: u64,
 ) {
-    let warmup_handles = spawn_hol_publishers(pub_clients, pub_cfg, running, published);
+    let warmup_handles = spawn_hol_publishers(pub_clients, pub_cfg, publisher_state);
     tokio::time::sleep(Duration::from_secs(warmup_secs)).await;
-    running.store(false, Ordering::SeqCst);
+    publisher_state.running.store(false, Ordering::SeqCst);
     for handle in warmup_handles {
         handle.await.ok();
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     for sv in topic_samples {
-        sv.lock().unwrap().clear();
+        lock_or_recover(sv).clear();
     }
     if let Some(traces) = trace_records {
-        traces.lock().unwrap().clear();
+        lock_or_recover(traces).clear();
     }
-    published.store(0, Ordering::SeqCst);
+    publisher_state.published.store(0, Ordering::SeqCst);
 }
 
 struct HolPublishConfig {
@@ -2141,15 +2114,14 @@ async fn stamp_when_ready(
 fn spawn_hol_publishers(
     pub_clients: &[MqttClient],
     cfg: &HolPublishConfig,
-    running: &Arc<std::sync::atomic::AtomicBool>,
-    published: &Arc<AtomicU64>,
+    publisher_state: &HolPublisherState,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::with_capacity(cfg.num_topics);
     let permits = u32::try_from(cfg.inflight.max(1)).unwrap_or(u32::MAX);
     for topic_idx in 0..cfg.num_topics {
         let client = pub_clients[topic_idx % pub_clients.len()].clone();
-        let running = Arc::clone(running);
-        let published = Arc::clone(published);
+        let running = Arc::clone(&publisher_state.running);
+        let published = Arc::clone(&publisher_state.published);
         let format = cfg.format;
         let payload_size = cfg.payload_size;
         let per_topic_interval_us = cfg.per_topic_interval_us;
@@ -2217,13 +2189,12 @@ fn gather_hol_results(
     let mut total_messages: u64 = 0;
 
     for (i, sv) in topic_samples.iter().enumerate() {
-        let samples = sv.lock().unwrap().clone();
+        let samples = lock_or_recover(sv).clone();
         let mut sorted_latencies: Vec<u64> = samples.iter().map(|s| s.latency_us).collect();
         let raw_latencies: Vec<u64> = sorted_latencies.clone();
         sorted_latencies.sort_unstable();
 
         let (_, p50, p95, p99) = percentile_stats(&sorted_latencies);
-        #[allow(clippy::cast_precision_loss)]
         let msg_count = samples.len() as u64;
         let topic_rate = as_f64_lossy(msg_count) / elapsed_secs;
 
@@ -2340,8 +2311,7 @@ fn compute_windowed_means(
         return (vec![Vec::new(); topic_samples.len()], 0);
     }
 
-    #[allow(clippy::cast_possible_truncation)]
-    let num_windows = max_time_us.div_ceil(bucket_us) as usize;
+    let num_windows = usize::try_from(max_time_us.div_ceil(bucket_us)).unwrap_or_default();
 
     let mut per_topic_means: Vec<Vec<f64>> =
         vec![Vec::with_capacity(num_windows); topic_samples.len()];
