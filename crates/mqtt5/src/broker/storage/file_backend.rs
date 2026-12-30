@@ -1256,6 +1256,15 @@ impl FileBackend {
     }
 
     fn may_name_same_topic(named: &str, topic: &str) -> bool {
+        let legacy = named
+            .replace("_slash_", "/")
+            .replace("_plus_", "+")
+            .replace("_hash_", "#")
+            .replace("_dollar_", "$");
+        Self::levels_may_match(named, topic) || Self::levels_may_match(&legacy, topic)
+    }
+
+    fn levels_may_match(named: &str, topic: &str) -> bool {
         named.split('/').count() == topic.split('/').count()
             && named
                 .split('/')

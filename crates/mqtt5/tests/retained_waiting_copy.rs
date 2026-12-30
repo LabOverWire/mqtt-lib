@@ -9,6 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 const BLOCKER: &str = "%52oom%2Fa.json";
+const LEGACY_NAME: &str = "Room_slash_a.json";
 
 fn retained(topic: &str, payload: &str, age_secs: u64) -> RetainedMessage {
     let mut packet = PublishPacket::new(topic, payload.as_bytes().to_vec(), QoS::AtLeastOnce);
@@ -696,4 +697,68 @@ async fn remove_of_topic_whose_v3_path_is_a_directory_succeeds_and_keeps_it() {
     assert!(before.is_ok_and(|message| message.is_none()));
     assert!(removed.is_ok(), "remove reported {removed:?}");
     assert!(still_dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_newer_legacy_named_waiting_copy_does_not_let_older_current_be_served() {
+    let dir = tempfile::tempdir().expect("dir");
+    let retained_dir = dir.path().join("retained");
+    let backend = open_blocked(dir.path(), &[(LEGACY_NAME, retained("Room/a", "newer", 0))]).await;
+    let waiting = retained_dir.join(".migrating").join(LEGACY_NAME);
+    std::fs::remove_dir(retained_dir.join(BLOCKER)).expect("unblock");
+    write_json(
+        &retained_dir.join(BLOCKER),
+        &retained("Room/a", "older", 60),
+    );
+    let before = single(&backend).await;
+    set_mode(&waiting, 0o000);
+    let during = backend
+        .get_retained_message("Room/a")
+        .await
+        .map(|message| message.map(|message| payload(&message)));
+    let all_during = served(&backend).await;
+    set_mode(&waiting, 0o644);
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(before, vec![("Room/a".to_string(), "newer".to_string())]);
+    assert!(
+        during.as_ref().is_err() || during.as_ref().is_ok_and(Option::is_none),
+        "get served {during:?}"
+    );
+    assert_eq!(
+        all_during,
+        Vec::new(),
+        "filter served the older current file"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_with_unreadable_legacy_named_waiting_copy_never_lets_it_return() {
+    let dir = tempfile::tempdir().expect("dir");
+    let retained_dir = dir.path().join("retained");
+    let staging = retained_dir.join(".migrating");
+    let backend = open_blocked(dir.path(), &[(LEGACY_NAME, retained("Room/a", "old", 60))]).await;
+    let waiting = staging.join(LEGACY_NAME);
+    std::fs::remove_dir(retained_dir.join(BLOCKER)).expect("unblock");
+    set_mode(&staging, 0o555);
+    backend
+        .store_retained_message("Room/a", retained("Room/a", "new", 0))
+        .await
+        .expect("store");
+    set_mode(&staging, 0o755);
+    set_mode(&waiting, 0o000);
+    let removed = backend.remove_retained_message("Room/a").await;
+    set_mode(&waiting, 0o644);
+    let after = backend
+        .get_retained_message("Room/a")
+        .await
+        .expect("get")
+        .map(|message| payload(&message));
+    backend.shutdown().await.expect("shutdown");
+    let expected = match removed {
+        Ok(()) => None,
+        Err(_) => Some("new".to_string()),
+    };
+    assert_eq!(after, expected, "remove returned {removed:?}");
 }
