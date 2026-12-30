@@ -8,6 +8,19 @@ use tracing::{debug, info};
 
 use super::parsers::{parse_delivery_strategy, parse_duration_secs};
 
+const MAX_JWKS_REFRESH_SECS: u64 = 365 * 24 * 60 * 60;
+
+fn parse_jwks_refresh_secs(s: &str) -> Result<u64, String> {
+    let secs = parse_duration_secs(s)?;
+    if (1..=MAX_JWKS_REFRESH_SECS).contains(&secs) {
+        Ok(secs)
+    } else {
+        Err(format!(
+            "{secs} is not in 1..={MAX_JWKS_REFRESH_SECS} seconds"
+        ))
+    }
+}
+
 fn parse_storage_backend(
     s: &str,
 ) -> std::result::Result<mqtt5::broker::config::StorageBackend, String> {
@@ -109,7 +122,7 @@ pub struct RunArgs {
     pub jwt_fallback_key: Option<PathBuf>,
 
     /// JWKS refresh interval (e.g., 3600, 1h, 30m)
-    #[arg(long, default_value = "3600", value_parser = parse_duration_secs, env = "MQTT5_JWT_JWKS_REFRESH")]
+    #[arg(long, default_value = "3600", value_parser = parse_jwks_refresh_secs, env = "MQTT5_JWT_JWKS_REFRESH")]
     pub jwt_jwks_refresh: u64,
 
     /// Claim path for extracting roles (e.g., `roles`, `groups`, `realm_access.roles`)
@@ -834,7 +847,7 @@ fn build_federated_jwt_config(
             uri: jwks_issuer.uri.to_string(),
             fallback_key_file: jwks_issuer.fallback_key.to_path_buf(),
             refresh_interval_secs: cmd.jwt_jwks_refresh,
-            cache_ttl_secs: cmd.jwt_jwks_refresh.saturating_mul(24),
+            cache_ttl_secs: cmd.jwt_jwks_refresh * 24,
         },
     )
     .with_auth_mode(auth_mode)
@@ -1180,4 +1193,22 @@ async fn load_config_from_file(config_path: &Path) -> Result<BrokerConfig> {
         .context("Failed to read config file")?;
 
     serde_json::from_str(&contents).context("Failed to parse config file as JSON")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_jwks_refresh_secs, MAX_JWKS_REFRESH_SECS};
+
+    #[test]
+    fn jwks_refresh_accepts_one_second_to_one_year() {
+        assert_eq!(parse_jwks_refresh_secs("1"), Ok(1));
+        assert_eq!(parse_jwks_refresh_secs("1h"), Ok(3600));
+        assert_eq!(
+            parse_jwks_refresh_secs(&MAX_JWKS_REFRESH_SECS.to_string()),
+            Ok(MAX_JWKS_REFRESH_SECS)
+        );
+        for rejected in ["0", "31536001", "18446744073709551615", "soon"] {
+            assert!(parse_jwks_refresh_secs(rejected).is_err(), "{rejected}");
+        }
+    }
 }
