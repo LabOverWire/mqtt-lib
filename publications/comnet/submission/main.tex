@@ -96,7 +96,7 @@ Beyond the stream multiplexing described in Section~\ref{sec:introduction}, QUIC
 
 \textbf{Loss detection.} QUIC uses per-packet sequence numbers (unlike TCP's per-byte) and acknowledgment-based loss detection with probe timeout (PTO) for tail loss~\cite{rfc9002}. Its probe timeout has no fixed minimum, whereas common TCP stacks do not let the retransmission timeout (RTO) fall below a floor, 200\,ms by default on Linux.
 
-\textbf{Congestion control.} A QUIC connection has one congestion window for all of its streams~\cite{rfc9002}. The window limits the bytes that the sender may have in flight without an acknowledgement. Every loss reduces it, and when it is full the sender waits for an acknowledgement before it sends more, on whichever stream. A sender that does not use its whole window does not grow it.
+\textbf{Congestion control.} A QUIC connection has one congestion window for all of its streams~\cite{rfc9002}. The window limits the bytes that the sender may have in flight without an acknowledgement. Every loss reduces it, and when it is full the sender waits for an acknowledgement before it sends more, on whichever stream. The window grows only while the sender fills it.
 
 \subsection{Related Work}
 
