@@ -403,3 +403,139 @@ async fn transient_unreadable_staging_entries_do_not_hide_waiting_copies_for_goo
     assert_eq!(after_remove, Vec::new());
     assert_eq!(restarted, Vec::new());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_newer_current_survives_expiry_of_older_waiting_copy() {
+    let dir = tempfile::tempdir().expect("dir");
+    let backend = open_blocked(
+        dir.path(),
+        &[("Room%2Fa.json", expiring("Room/a", "old", 60, 1))],
+    )
+    .await;
+    let current = dir.path().join("retained").join(BLOCKER);
+    std::fs::remove_dir(&current).expect("unblock");
+    write_json(&current, &retained("Room/a", "new", 0));
+    set_mode(&current, 0o000);
+    let during = backend.get_retained_message("Room/a").await;
+    backend.cleanup_expired().await.expect("cleanup");
+    let still_there = current.is_file();
+    if still_there {
+        set_mode(&current, 0o644);
+    }
+    let after = single(&backend).await;
+    backend.shutdown().await.expect("shutdown");
+    assert!(
+        during.as_ref().is_err() || during.as_ref().is_ok_and(Option::is_none),
+        "get served {during:?}"
+    );
+    assert!(
+        still_there,
+        "newer current file was deleted while unreadable"
+    );
+    assert_eq!(after, vec![("Room/a".to_string(), "new".to_string())]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_with_unreadable_waiting_copy_never_lets_it_return() {
+    let dir = tempfile::tempdir().expect("dir");
+    let staging = dir.path().join("retained").join(".migrating");
+    let waiting = staging.join("Room%2Fa.json");
+    let backend = open_with_waiting_copy(dir.path(), "old").await;
+    set_mode(&staging, 0o555);
+    backend
+        .store_retained_message("Room/a", retained("Room/a", "new", 0))
+        .await
+        .expect("store");
+    set_mode(&staging, 0o755);
+    let before = single(&backend).await;
+    set_mode(&waiting, 0o000);
+    let removed = backend.remove_retained_message("Room/a").await;
+    set_mode(&waiting, 0o644);
+    let after = single(&backend).await;
+    let all_after = served(&backend).await;
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(before, vec![("Room/a".to_string(), "new".to_string())]);
+    let expected = match removed {
+        Ok(()) => Vec::new(),
+        Err(_) => before,
+    };
+    assert_eq!(after, expected);
+    assert_eq!(all_after, expected);
+}
+
+#[tokio::test]
+async fn expiry_sweep_removes_expired_newest_waiting_copy_and_older_current() {
+    let dir = tempfile::tempdir().expect("dir");
+    let backend = open_blocked(
+        dir.path(),
+        &[("Room%2Fa.json", expiring("Room/a", "newer", 30, 1))],
+    )
+    .await;
+    let current = dir.path().join("retained").join(BLOCKER);
+    let waiting = dir
+        .path()
+        .join("retained")
+        .join(".migrating")
+        .join("Room%2Fa.json");
+    std::fs::remove_dir(&current).expect("unblock");
+    write_json(&current, &retained("Room/a", "older", 60));
+    backend.cleanup_expired().await.expect("cleanup");
+    let current_left = current.is_file();
+    let waiting_left = waiting.is_file();
+    backend.shutdown().await.expect("shutdown");
+    assert!(!waiting_left, "expired newest waiting copy kept");
+    assert!(!current_left, "older current file of an expired topic kept");
+}
+
+#[tokio::test]
+async fn expiry_sweep_removes_expired_file_whose_content_names_another_topic() {
+    let dir = tempfile::tempdir().expect("dir");
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    let current = dir.path().join("retained").join(BLOCKER);
+    write_json(&current, &expiring("Other/b", "mismatched", 30, 1));
+    let before = served(&backend).await;
+    backend.cleanup_expired().await.expect("cleanup");
+    let left = current.is_file();
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(before, Vec::new());
+    assert!(!left, "expired retained file kept by the sweep");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_racing_remove_never_returns_an_older_waiting_copy() {
+    let dir = tempfile::tempdir().expect("dir");
+    let backend = std::sync::Arc::new(open_with_waiting_copy(dir.path(), "old").await);
+    let staging = dir.path().join("retained").join(".migrating");
+    let waiting = staging.join("Room%2Fa.json");
+    let current = dir.path().join("retained").join(BLOCKER);
+    for i in 0..2000 {
+        write_json(
+            &staging.join(format!("t%2F{i}.json")),
+            &retained(&format!("t/{i}"), "other", 60),
+        );
+    }
+    let started = std::time::Instant::now();
+    backend.get_retained_message("Room/a").await.expect("warm");
+    let scan = started.elapsed();
+    let mut stale = Vec::new();
+    for step in 0..40u32 {
+        write_json(&waiting, &retained("Room/a", "old", 60));
+        write_json(&current, &retained("Room/a", "new", 0));
+        let remover = std::sync::Arc::clone(&backend);
+        let remove = tokio::spawn(async move { remover.remove_retained_message("Room/a").await });
+        tokio::time::sleep(scan * step / 40).await;
+        let got = single(&backend).await;
+        remove.await.expect("join").expect("remove");
+        if got == vec![("Room/a".to_string(), "old".to_string())] {
+            stale.push(step);
+        }
+    }
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(
+        stale,
+        Vec::<u32>::new(),
+        "get returned the older copy while racing remove"
+    );
+}
