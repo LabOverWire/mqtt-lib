@@ -11,7 +11,7 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 source "$(dirname "${BASH_SOURCE[0]}")/common_parallel.sh"
 
-: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|holjitter|emqxpackets|tput|tputmethod|tputwindow|limits|connlat}"
+: "${PHASE:?Set PHASE=calib|calib-direct|accuracy|routercheck|main|crosscheck|hol|capped|paced|cleanrate|bcfleet|bclater|qos1|payload|holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|holjitter|emqxpackets|holgrid|tput|tputmethod|tputwindow|limits|connlat}"
 : "${ROUTER_IP:?Set ROUTER_IP in group${GROUP}.env}"
 : "${ROUTER_HOP_US:?Set ROUTER_HOP_US (measured router one-way delay, microseconds) in group${GROUP}.env}"
 : "${PUB_INTERNAL_IP:?Set PUB_INTERNAL_IP in group${GROUP}.env}"
@@ -26,13 +26,13 @@ RESULTS_DIR="${ROOT_DIR}/results-v5"
 PLAN_RUNS=""
 param_phase() {
     case "$1" in
-        holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|holjitter|emqxpackets|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
+        holref|holsweep|holrto|holemqx|holpayload|holpackets|payloadpackets|sweeppackets|holjitter|emqxpackets|holgrid|tput|tputmethod|tputwindow|limits|connlat) return 0 ;;
         *) return 1 ;;
     esac
 }
 capture_phase() {
     case "$1" in
-        holpackets|payloadpackets|sweeppackets|holjitter|emqxpackets) return 0 ;;
+        holpackets|payloadpackets|sweeppackets|holjitter|emqxpackets|holgrid) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -74,6 +74,7 @@ case "$PHASE" in
     sweeppackets) EXPERIMENT="02q_sweeppackets_g${GROUP}" ;;
     holjitter) EXPERIMENT="02r_holjitter_g${GROUP}" ;;
     emqxpackets) EXPERIMENT="02s_emqxpackets_g${GROUP}" ;;
+    holgrid) EXPERIMENT="02t_holgrid_g${GROUP}" ;;
     tput) EXPERIMENT="03k_tput_g${GROUP}" ;;
     tputmethod) EXPERIMENT="03l_tputmethod_g${GROUP}" ;;
     tputwindow) EXPERIMENT="03m_tputwindow_g${GROUP}" ;;
@@ -598,12 +599,13 @@ run_line() {
     local order="$1" phase="$2" mode="$3" config="$4" loss="$5" run="$6" workload="$7" router_probe="$8" broker_probe="$9" rate="${10:-0}" payload="${11:-}" params="${12:-}"
     parse_params "$params"
     local label="${phase}_${mode}_${config}_loss${loss}pct_run${run}"
+    local tag=""
     if param_phase "$phase"; then
-        local tag="${params//=/}"
+        tag="${params//=/}"
         label="${phase}_${mode}_${config}${tag:+_${tag//;/_}}_loss${loss}pct_run${run}"
     fi
     if [ -n "$payload" ]; then
-        label="${phase}_${mode}_${config}_p${payload}_loss${loss}pct_run${run}"
+        label="${phase}_${mode}_${config}${tag:+_${tag//;/_}}_p${payload}_loss${loss}pct_run${run}"
     fi
     if rated_phase "$phase"; then
         label="${phase}_${mode}_${config}_r${rate}_loss${loss}pct_run${run}"
@@ -668,7 +670,9 @@ run_line() {
     fi
     if [ -n "$payload" ]; then
         bench_args="${bench_args/--payload-size 256/--payload-size ${payload}}"
-        bench_args="${bench_args/--rate 500/--rate $((PAYLOAD_BYTES_PER_SEC / payload))}"
+        if [ -z "${PARAM[holrate]:-}" ]; then
+            bench_args="${bench_args/--rate 500/--rate $((PAYLOAD_BYTES_PER_SEC / payload))}"
+        fi
     fi
     local broker_kind="mqtt5" quic_stats=0 tcp_info=0 rto="${PARAM[rto]:-default}"
     if [[ "$config" == emqx-* ]]; then

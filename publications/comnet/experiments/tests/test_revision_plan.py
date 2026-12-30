@@ -28,6 +28,7 @@ ROWS_PER_GROUP = {
     "sweeppackets": 24,
     "holjitter": 80,
     "emqxpackets": 72,
+    "holgrid": 180,
     "tput": 175,
     "tputmethod": 150,
     "tputwindow": 180,
@@ -42,6 +43,7 @@ DEFAULT_RUNS = {phase: 5 for phase in ROWS_PER_GROUP} | {
     "sweeppackets": 3,
     "holjitter": 4,
     "emqxpackets": 4,
+    "holgrid": 2,
 }
 EXPERIMENT_DIRS = {
     "holref": "02j_holref_g1",
@@ -54,6 +56,7 @@ EXPERIMENT_DIRS = {
     "sweeppackets": "02q_sweeppackets_g1",
     "holjitter": "02r_holjitter_g1",
     "emqxpackets": "02s_emqxpackets_g1",
+    "holgrid": "02t_holgrid_g1",
     "tput": "03k_tput_g1",
     "tputmethod": "03l_tputmethod_g1",
     "tputwindow": "03m_tputwindow_g1",
@@ -834,6 +837,33 @@ def test_payloadpackets_runs_4kb_five_times_as_often():
         4096: list(range(1, 16)),
     }
     assert {row["config"] for row in rows} == {"quic-ptopic"}
+
+
+def test_holgrid_crosses_sizes_and_rates_without_the_largest_load():
+    grid = {
+        (size, rate) for size in (64, 256, 1024, 4096) for rate in (31, 125, 500, 2000)
+    } - {(4096, 2000)}
+    assert len(grid) == 15
+    assert cells("holgrid") == {
+        ("holgrid", "router", config, str(loss), "hol", str(size), f"holrate={rate}")
+        for size, rate in grid
+        for loss in (1, 5)
+        for config in ("quic-ctl", "quic-ptopic", "quic-ppub")
+    }
+
+
+def test_dry_run_holgrid_sets_size_and_rate_independently(tmp_path):
+    result, lines = dry_run(tmp_path, "holgrid")
+    seen = by_label(lines)
+    assert len(seen) == 90
+    for label, line in seen.items():
+        rate = int(found(r"_holrate(\d+)_", label)[1])
+        size = int(found(r"_p(\d+)_", label)[1])
+        assert f"--payload-size {size} --rate {rate} " in line["bench"]
+        assert line["mode"] == "router" and line["delay_us"] == delay_us(25)
+    assert "holgrid_router_quic-ptopic_holrate500_p4096_loss1pct" in seen
+    assert "holgrid_router_quic-ctl_holrate500_p64_loss5pct" in seen
+    assert "experiment=02t_holgrid_g1 " in result.stdout
 
 
 def test_dry_run_holpayload_keeps_the_byte_rate(tmp_path):

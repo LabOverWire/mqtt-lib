@@ -85,6 +85,9 @@ SWEEP_PACKET_CELLS = [
     (8, 500, 5),
 ]
 PUBLISH_JITTERS_US = [0, 250, 1000, 4000, 16000]
+GRID_RATES = [31, 125, 500, 2000]
+GRID_LOSSES = [1, 5]
+GRID_EXCLUDED = [(4096, 2000)]
 PARAM_PHASES = [
     "holref",
     "holsweep",
@@ -96,6 +99,7 @@ PARAM_PHASES = [
     "sweeppackets",
     "holjitter",
     "emqxpackets",
+    "holgrid",
     "tput",
     "tputmethod",
     "tputwindow",
@@ -118,6 +122,7 @@ DEFAULT_RUNS = {
     "sweeppackets": 3,
     "holjitter": 4,
     "emqxpackets": 4,
+    "holgrid": 2,
     "tput": 5,
     "tputmethod": 5,
     "tputwindow": 5,
@@ -433,6 +438,17 @@ def emqxpackets_cells():
     ]
 
 
+def holgrid_cells():
+    return [
+        cell("router", config, loss, "hol", payload=size, holrate=rate)
+        for size in PAYLOADS
+        for rate in GRID_RATES
+        if (size, rate) not in GRID_EXCLUDED
+        for loss in GRID_LOSSES
+        for config in HOL_PACKET_CONFIGS
+    ]
+
+
 def tput_cells():
     return [cell("router", config, loss) for loss in LOSSES for config in SWEEP_CONFIGS]
 
@@ -548,6 +564,7 @@ PARAM_CELLS = {
     "sweeppackets": sweeppackets_cells,
     "holjitter": holjitter_cells,
     "emqxpackets": emqxpackets_cells,
+    "holgrid": holgrid_cells,
     "tput": tput_cells,
     "tputmethod": tputmethod_cells,
     "tputwindow": tputwindow_cells,
