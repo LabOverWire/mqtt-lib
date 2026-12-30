@@ -103,6 +103,7 @@ pub struct FileBackend {
     retained_dir: PathBuf,
     retained_expiry: RwLock<()>,
     retained_migration: RetainedMigration,
+    unmigrated_left: AtomicBool,
     queues_dir: PathBuf,
     inflight_dir: PathBuf,
     sessions: SessionLog,
@@ -205,6 +206,7 @@ impl FileBackend {
             queues_dir,
             inflight_dir,
             retained_migration,
+            unmigrated_left: AtomicBool::new(retained_migration == RetainedMigration::Incomplete),
             sessions,
             queues: QueueRegistry::new(limits, Some(Arc::clone(&write_behind))),
             write_behind,
@@ -743,11 +745,18 @@ impl FileBackend {
         std::fs::read(path)
             .ok()
             .and_then(|data| serde_json::from_slice::<RetainedMessage>(&data).ok())
+            .map(|mut message| {
+                message.recompute_expiry();
+                message
+            })
     }
 
     fn other_file_is_newer(target: &Path, stored: Option<&RetainedMessage>) -> bool {
-        Self::stored_retained_message(target).is_some_and(|existing| {
-            stored.is_none_or(|stored| existing.stored_at_secs >= stored.stored_at_secs)
+        let live_stored = stored.filter(|stored| !stored.is_expired());
+        Self::stored_retained_message(target).is_some_and(|existing| match live_stored {
+            None => true,
+            Some(_) if existing.is_expired() => false,
+            Some(stored) => existing.stored_at_secs >= stored.stored_at_secs,
         })
     }
 
@@ -1107,11 +1116,7 @@ impl FileBackend {
             }
         }
 
-        let unmigrated = match self.retained_migration {
-            RetainedMigration::Complete => Vec::new(),
-            RetainedMigration::Incomplete => self.unmigrated_files().await,
-        };
-        for file_path in unmigrated {
+        for file_path in self.unmigrated_files().await {
             match self.read_unmigrated(&file_path).await {
                 Ok(Some((topic, message))) if !message.is_expired() && wanted(&topic) => {
                     match messages.iter_mut().find(|(served, _)| *served == topic) {
@@ -1148,24 +1153,27 @@ impl FileBackend {
     }
 
     async fn unmigrated_files(&self) -> Vec<PathBuf> {
+        if !self.unmigrated_left.load(Ordering::Acquire) {
+            return Vec::new();
+        }
         let staging_dir = self.retained_dir.join(RETAINED_STAGING_DIR);
-        let mut unmigrated = self
-            .list_files(&staging_dir, "json")
-            .await
-            .unwrap_or_else(|e| {
+        let (mut unmigrated, staging_listed) = match self.list_files(&staging_dir, "json").await {
+            Ok(files) => (files, true),
+            Err(e) => {
                 warn!(
                     "Skipping retained files waiting in {}: {e}",
                     staging_dir.display()
                 );
-                Vec::new()
-            });
-        let root = self
-            .list_files(&self.retained_dir, "json")
-            .await
-            .unwrap_or_else(|e| {
+                (Vec::new(), false)
+            }
+        };
+        let (root, root_listed) = match self.list_files(&self.retained_dir, "json").await {
+            Ok(files) => (files, true),
+            Err(e) => {
                 warn!("Skipping retained files with old names: {e}");
-                Vec::new()
-            });
+                (Vec::new(), false)
+            }
+        };
         for path in root {
             let stem = path.file_stem().and_then(|stem| stem.to_str());
             if stem.is_some_and(|stem| {
@@ -1176,13 +1184,13 @@ impl FileBackend {
                 unmigrated.push(path);
             }
         }
+        if unmigrated.is_empty() && staging_listed && root_listed {
+            self.unmigrated_left.store(false, Ordering::Release);
+        }
         unmigrated
     }
 
     async fn waiting_copies(&self, topic: &str) -> Vec<(PathBuf, RetainedMessage)> {
-        if self.retained_migration == RetainedMigration::Complete {
-            return Vec::new();
-        }
         let mut copies = Vec::new();
         for path in self.unmigrated_files().await {
             match self.read_unmigrated(&path).await {
@@ -1206,7 +1214,9 @@ impl FileBackend {
             match Self::delete_retained_file(&path).await {
                 Ok(()) => {}
                 Err(e)
-                    if waiting.is_expired() || waiting.stored_at_secs <= stored.stored_at_secs =>
+                    if waiting.is_expired()
+                        || (stored.message_expiry_interval.is_none()
+                            && waiting.stored_at_secs <= stored.stored_at_secs) =>
                 {
                     warn!(
                         file = %path.display(),
@@ -1372,26 +1382,29 @@ impl StorageBackend for FileBackend {
 
     async fn get_retained_message(&self, topic: &str) -> Result<Option<RetainedMessage>> {
         let path = self.retained_path(topic);
-        let current = match self.read_retained(path.clone()).await? {
-            Some(message) if message.is_expired() => {
-                self.remove_retained_if_expired(&path).await?;
+        let waiting = self.waiting_copies(topic).await;
+        let current = match self.read_retained(path.clone()).await {
+            Ok(Some(message)) if message.is_expired() => {
+                if let Err(e) = self.remove_retained_if_expired(&path).await {
+                    warn!(file = %path.display(), "Could not remove expired retained file: {e}");
+                }
                 None
             }
-            message => message,
+            Ok(message) => message,
+            Err(e) if !waiting.is_empty() => {
+                warn!(file = %path.display(), "Skipping unreadable retained file: {e}");
+                None
+            }
+            Err(e) => return Err(e),
         };
-        let newer_waiting = self
-            .waiting_copies(topic)
-            .await
+        Ok(waiting
             .into_iter()
             .map(|(_, message)| message)
-            .filter(|message| {
-                !message.is_expired()
-                    && current
-                        .as_ref()
-                        .is_none_or(|current| message.stored_at_secs > current.stored_at_secs)
-            })
-            .max_by_key(|message| message.stored_at_secs);
-        Ok(newer_waiting.or(current))
+            .filter(|message| !message.is_expired())
+            .fold(current, |served, message| match served {
+                Some(served) if served.stored_at_secs >= message.stored_at_secs => Some(served),
+                _ => Some(message),
+            }))
     }
 
     async fn remove_retained_message(&self, topic: &str) -> Result<()> {
