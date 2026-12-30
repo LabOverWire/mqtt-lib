@@ -1179,13 +1179,14 @@ impl FileBackend {
         unmigrated
     }
 
-    async fn remove_unmigrated(&self, topic: &str) -> Result<()> {
+    async fn waiting_copies(&self, topic: &str) -> Vec<(PathBuf, RetainedMessage)> {
         if self.retained_migration == RetainedMigration::Complete {
-            return Ok(());
+            return Vec::new();
         }
+        let mut copies = Vec::new();
         for path in self.unmigrated_files().await {
             match self.read_unmigrated(&path).await {
-                Ok(Some((held, _))) if held == topic => Self::delete_retained_file(&path).await?,
+                Ok(Some((held, message))) if held == topic => copies.push((path, message)),
                 Ok(_) => {}
                 Err(e) => warn!(
                     file = %path.display(),
@@ -1193,7 +1194,62 @@ impl FileBackend {
                 ),
             }
         }
+        copies
+    }
+
+    async fn remove_superseded_waiting_copies(
+        &self,
+        topic: &str,
+        stored: &RetainedMessage,
+    ) -> Result<()> {
+        for (path, waiting) in self.waiting_copies(topic).await {
+            match Self::delete_retained_file(&path).await {
+                Ok(()) => {}
+                Err(e)
+                    if waiting.is_expired() || waiting.stored_at_secs <= stored.stored_at_secs =>
+                {
+                    warn!(
+                        file = %path.display(),
+                        "Keeping retained file with an old name that the stored message supersedes: {e}"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
         Ok(())
+    }
+
+    async fn remove_served_last(
+        &self,
+        current_path: PathBuf,
+        waiting: Vec<(PathBuf, RetainedMessage)>,
+    ) -> Result<()> {
+        let current = match self.read_retained(current_path.clone()).await {
+            Ok(current) => current,
+            Err(e) => {
+                warn!(
+                    file = %current_path.display(),
+                    "Removing unreadable retained file: {e}"
+                );
+                None
+            }
+        };
+        let mut copies: Vec<(Option<u64>, bool, PathBuf)> = waiting
+            .into_iter()
+            .map(|(path, message)| (Self::served_rank(Some(&message)), false, path))
+            .collect();
+        copies.push((Self::served_rank(current.as_ref()), true, current_path));
+        copies.sort();
+        for (_, _, path) in copies {
+            Self::delete_retained_file(&path).await?;
+        }
+        Ok(())
+    }
+
+    fn served_rank(message: Option<&RetainedMessage>) -> Option<u64> {
+        message
+            .filter(|message| !message.is_expired())
+            .map(|message| message.stored_at_secs)
     }
 
     async fn delete_retained_file(path: &Path) -> Result<()> {
@@ -1309,26 +1365,44 @@ impl StorageBackend for FileBackend {
         debug!("Storing retained message for topic: {topic}");
         self.write_file_atomic(self.retained_path(topic), &message)
             .await?;
-        let superseded = self.remove_unmigrated(topic).await;
+        let superseded = self.remove_superseded_waiting_copies(topic, &message).await;
         drop(shared);
         superseded
     }
 
     async fn get_retained_message(&self, topic: &str) -> Result<Option<RetainedMessage>> {
         let path = self.retained_path(topic);
-        match self.read_retained(path.clone()).await? {
+        let current = match self.read_retained(path.clone()).await? {
             Some(message) if message.is_expired() => {
                 self.remove_retained_if_expired(&path).await?;
-                Ok(None)
+                None
             }
-            message => Ok(message),
-        }
+            message => message,
+        };
+        let newer_waiting = self
+            .waiting_copies(topic)
+            .await
+            .into_iter()
+            .map(|(_, message)| message)
+            .filter(|message| {
+                !message.is_expired()
+                    && current
+                        .as_ref()
+                        .is_none_or(|current| message.stored_at_secs > current.stored_at_secs)
+            })
+            .max_by_key(|message| message.stored_at_secs);
+        Ok(newer_waiting.or(current))
     }
 
     async fn remove_retained_message(&self, topic: &str) -> Result<()> {
         let shared = self.retained_expiry.read().await;
-        Self::delete_retained_file(&self.retained_path(topic)).await?;
-        let removed = self.remove_unmigrated(topic).await;
+        let current_path = self.retained_path(topic);
+        let waiting = self.waiting_copies(topic).await;
+        let removed = if waiting.is_empty() {
+            Self::delete_retained_file(&current_path).await
+        } else {
+            self.remove_served_last(current_path, waiting).await
+        };
         drop(shared);
         removed
     }
