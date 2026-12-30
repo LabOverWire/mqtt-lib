@@ -29,7 +29,6 @@ TRANSPORT_ORDER = ["tcp", "quic-control", "quic-pertopic", "quic-perpub"]
 CONN_TRANSPORT_ORDER = ["tcp", "tls", "quic"]
 CONN_TRANSPORT_COLORS = {"tcp": "#0072B2", "tls": "#762A83", "quic": "#009E73"}
 CONN_TRANSPORT_LABELS = {"tcp": "TCP", "tls": "TCP+TLS 1.3", "quic": "QUIC"}
-CONN_TRANSPORT_MARKERS = {"tcp": "o", "tls": "P", "quic": "^"}
 
 THROUGHPUT_ORDER = [
     "tcp",
@@ -60,12 +59,6 @@ THROUGHPUT_MARKERS = {
     "quic-per-publish": "D",
 }
 
-DATAGRAM_ORDER = ["quic-stream", "quic-datagram"]
-DATAGRAM_COLORS = {"quic-stream": "#009E73", "quic-datagram": "#CC79A7"}
-DATAGRAM_LABELS = {"quic-stream": "QUIC Stream", "quic-datagram": "QUIC Datagram"}
-DATAGRAM_MARKERS = {"quic-stream": "^", "quic-datagram": "X"}
-
-STRATEGY_ORDER = ["control-only", "per-publish", "per-topic"]
 STRATEGY_COLORS = {
     "control-only": "#E69F00",
     "per-publish": "#D55E00",

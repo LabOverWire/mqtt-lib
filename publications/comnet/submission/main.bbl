@@ -1,4 +1,4 @@
-\begin{thebibliography}{32}
+\begin{thebibliography}{33}
 \expandafter\ifx\csname natexlab\endcsname\relax\def\natexlab#1{#1}\fi
 \providecommand{\url}[1]{\texttt{#1}}
 \providecommand{\href}[2]{#2}
@@ -93,6 +93,12 @@
 \newblock \bibinfo{title}{Maximum transmission unit}.
 \newblock \bibinfo{howpublished}{Virtual Private Cloud documentation}.
 \newblock \URLprefix \url{https://docs.cloud.google.com/vpc/docs/mtu}.
+%Type = Misc
+\bibitem[{Hornig(1984)}]{rfc894}
+\bibinfo{author}{Hornig, C.}, \bibinfo{year}{1984}.
+\newblock \bibinfo{title}{A standard for the transmission of {IP} datagrams
+  over {Ethernet} networks}.
+\newblock \bibinfo{howpublished}{RFC 894}.
 %Type = Misc
 \bibitem[{Iyengar and Swett(2021)}]{rfc9002}
 \bibinfo{author}{Iyengar, J.}, \bibinfo{author}{Swett, I.},
