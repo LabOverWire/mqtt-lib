@@ -62,7 +62,12 @@ class Fixture:
             [label, phase, "router", config, loss, run, "hol", 0, payload, params],
         )
         topics = [
-            {"topic": f"bench/hol/{index}", "messages": 100, "p99_us": value * 1000}
+            {
+                "topic": f"bench/hol/{index}",
+                "messages": 100,
+                "p50_us": value * 500,
+                "p99_us": value * 1000,
+            }
             for index, value in enumerate(p99_ms)
         ]
         document = {
@@ -238,6 +243,16 @@ def test_tail_metric_is_the_mean_per_topic_p99_per_run(synthetic):
     assert summary["p90"] == pytest.approx(61.8)
     assert tcp["summary"]["p99_ms_group_median"] == {"g1": 60.5, "g2": 62.0}
     assert tcp["runs"][0]["delivered"] == 0.75
+
+
+def test_median_latency_and_delivered_byte_rate_per_run(synthetic):
+    _, numbers = synthetic
+    tcp = cell(numbers, "holref", "holref_router_tcp_qos0_loss1pct")
+    assert [run["median_ms"] for run in tcp["runs"]] == [30.0, 30.5, 31.0]
+    assert tcp["summary"]["median_ms"]["median"] == 30.5
+    rate = tcp["runs"][0]["measured_rate"]
+    assert tcp["runs"][0]["delivered_kbytes_per_s"] == rate * 256 / 1000
+    assert tcp["summary"]["delivered_kbytes_per_s"]["median"] == rate * 256 / 1000
 
 
 def test_out_of_order_share_ignores_warmup_messages(synthetic):

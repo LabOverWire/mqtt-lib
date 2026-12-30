@@ -45,6 +45,8 @@ SECTIONS = [
             "payloadpackets",
             "sweeppackets",
             "holjitter",
+            "emqxpackets",
+            "holgrid",
             "payload",
         ],
     ),
@@ -231,11 +233,17 @@ def hol_run(directory, label, key):
     messages = directory / f"{label}_messages.csv"
     traced = messages.exists()
     summary = revision_runs.run_summary(path, with_order=traced)
+    results = load_json(path)["results"]
+    medians = [t["p50_us"] / 1000 for t in results["topics"] if t.get("p50_us")]
     record = {
         "p99_ms": summary["p99"],
+        "median_ms": statistics.mean(medians) if medians else None,
         "delivered": summary["delivered"],
+        "delivered_kbytes_per_s": results["measured_rate"]
+        * config["payload_size"]
+        / 1000,
         "ooo": summary.get("ooo"),
-        "measured_rate": load_json(path)["results"]["measured_rate"],
+        "measured_rate": results["measured_rate"],
         "offered_rate": config["rate"],
         "topics": config["topics"],
         "qos": config["qos"],
@@ -412,6 +420,10 @@ def hol_summary(runs):
         "p99_ms": spread(run["p99_ms"] for run in runs),
         "p99_ms_group_median": by_group(runs, "p99_ms", statistics.median),
         "delivered": spread(run["delivered"] for run in runs),
+        "median_ms": spread(run.get("median_ms") for run in runs),
+        "delivered_kbytes_per_s": spread(
+            run.get("delivered_kbytes_per_s") for run in runs
+        ),
         "ooo": spread(run.get("ooo") for run in runs),
         "measured_rate": mean_interval(run["measured_rate"] for run in runs),
         "emulation_not_applied": [
@@ -841,6 +853,8 @@ def hol_table(cells):
         "max",
         "p90",
         "delivered min",
+        "median latency ms",
+        "delivered kB/s",
         "out of order median %",
         "R",
         "R0",
@@ -866,6 +880,8 @@ def hol_table(cells):
                 number(p99.get("max")),
                 number(p99.get("p90")),
                 number(s.get("delivered", {}).get("min"), 3),
+                number(s.get("median_ms", {}).get("median")),
+                number(s.get("delivered_kbytes_per_s", {}).get("median")),
                 number(s.get("ooo", {}).get("median"), 2, 100.0),
                 plus_minus(s.get("R")),
                 plus_minus(s.get("R0")),
