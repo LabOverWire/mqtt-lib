@@ -33,15 +33,15 @@ def draw(data, output_dir: Path):
             find(data, "connlat", f"conn-{transport}", 0, delay=delay)["summary"]
             for delay in DELAYS_MS
         ]
-        p50_means = [s["p50_ms"]["mean"] for s in summaries]
+        p50_medians = [s["p50_ms"]["median"] for s in summaries]
         p95_tops = [
-            max(0, s["p95_ms"]["mean"] - s["p50_ms"]["mean"]) for s in summaries
+            max(0, s["p95_ms"]["median"] - s["p50_ms"]["median"]) for s in summaries
         ]
-        print(f"  {transport} p50 " + " ".join(f"{m:.2f}" for m in p50_means))
+        print(f"  {transport} p50 " + " ".join(f"{m:.2f}" for m in p50_medians))
         offset = (tidx - (len(CONN_TRANSPORT_ORDER) - 1) / 2) * bar_width
         ax.bar(
             group_positions + offset,
-            p50_means,
+            p50_medians,
             bar_width,
             yerr=[[0] * len(DELAYS_MS), p95_tops],
             capsize=3,
