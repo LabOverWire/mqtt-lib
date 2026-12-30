@@ -4,10 +4,10 @@ This example demonstrates **Access Control Lists (ACL)** with role-based access 
 
 ## Running the Example
 
-1. Build the WASM package:
+1. Build the WASM package with the `broker` feature, which also enables `client`:
    ```bash
    cd crates/mqtt5-wasm
-   wasm-bindgen ../target/wasm32-unknown-unknown/release/mqtt5_wasm.wasm --out-dir examples/acl-permissions/pkg --target web
+   CARGO_PROFILE_RELEASE_OPT_LEVEL=z wasm-pack build --target web --out-dir examples/acl-permissions/pkg --features broker
    ```
 
 2. Serve the example:

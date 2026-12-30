@@ -12,10 +12,10 @@ Change-only delivery is a broker-configured feature that reduces bandwidth for t
 
 ## Running the Example
 
-1. Build the WASM package:
+1. Build the WASM package with the `broker` feature, which also enables `client`:
    ```bash
    cd crates/mqtt5-wasm
-   wasm-bindgen ../target/wasm32-unknown-unknown/release/mqtt5_wasm.wasm --out-dir examples/change-only-delivery/pkg --target web
+   CARGO_PROFILE_RELEASE_OPT_LEVEL=z wasm-pack build --target web --out-dir examples/change-only-delivery/pkg --features broker
    ```
 
 2. Serve the example:
