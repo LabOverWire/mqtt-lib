@@ -539,3 +539,161 @@ async fn get_racing_remove_never_returns_an_older_waiting_copy() {
         "get returned the older copy while racing remove"
     );
 }
+
+#[tokio::test]
+async fn expiry_sweep_removes_expired_waiting_copy_named_like_another_topic() {
+    let dir = tempfile::tempdir().expect("dir");
+    let retained_dir = dir.path().join("retained");
+    std::fs::create_dir_all(&retained_dir).expect("retained dir");
+    std::fs::write(dir.path().join(".storage_version"), "2").expect("version");
+    write_json(
+        &retained_dir.join("room.json"),
+        &expiring("Room", "collided", 30, 1),
+    );
+    std::fs::create_dir(retained_dir.join("%52oom.json")).expect("blocker");
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    let waiting = retained_dir.join(".migrating").join("room.json");
+    assert!(waiting.is_file());
+    let before = served(&backend).await;
+    backend.cleanup_expired().await.expect("cleanup");
+    let left = waiting.is_file();
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(before, Vec::new());
+    assert!(!left, "expired waiting copy kept by the sweep");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn filter_serves_no_waiting_copy_when_hashed_current_is_unreadable() {
+    let dir = tempfile::tempdir().expect("dir");
+    let long_topic = format!("long/{}", "x".repeat(250));
+    let backend = open_with_waiting_copy(dir.path(), "room").await;
+    backend
+        .store_retained_message(&long_topic, retained(&long_topic, "new", 0))
+        .await
+        .expect("store");
+    let retained_dir = dir.path().join("retained");
+    write_json(
+        &retained_dir.join(".migrating").join("old.json"),
+        &retained(&long_topic, "old", 60),
+    );
+    let hashed = std::fs::read_dir(&retained_dir)
+        .expect("list")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('~'))
+        })
+        .expect("hashed file");
+    let before = backend
+        .get_retained_message(&long_topic)
+        .await
+        .expect("get")
+        .map(|message| payload(&message));
+    set_mode(&hashed, 0o000);
+    let one = backend.get_retained_message(&long_topic).await;
+    let all: Vec<String> = backend
+        .get_retained_messages("long/#")
+        .await
+        .expect("read")
+        .into_iter()
+        .map(|(_, message)| payload(&message))
+        .collect();
+    set_mode(&hashed, 0o644);
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(before.as_deref(), Some("new"));
+    assert!(one.is_err(), "get served {one:?}");
+    assert_eq!(all, Vec::<String>::new(), "filter served an older copy");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_with_unreadable_waiting_copy_named_in_another_case_never_lets_it_return() {
+    let dir = tempfile::tempdir().expect("dir");
+    let topic = "\u{e4}rger";
+    let retained_dir = dir.path().join("retained");
+    std::fs::create_dir_all(&retained_dir).expect("retained dir");
+    std::fs::write(dir.path().join(".storage_version"), "2").expect("version");
+    write_json(
+        &retained_dir.join("\u{c4}rger.json"),
+        &retained(topic, "old", 60),
+    );
+    std::fs::create_dir(retained_dir.join("%C3%A4rger.json")).expect("blocker");
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    let staging = retained_dir.join(".migrating");
+    let waiting = staging.join("\u{c4}rger.json");
+    assert!(waiting.is_file());
+    std::fs::remove_dir(retained_dir.join("%C3%A4rger.json")).expect("unblock");
+    set_mode(&staging, 0o555);
+    backend
+        .store_retained_message(topic, retained(topic, "new", 0))
+        .await
+        .expect("store");
+    set_mode(&staging, 0o755);
+    set_mode(&waiting, 0o000);
+    let removed = backend.remove_retained_message(topic).await;
+    set_mode(&waiting, 0o644);
+    let after = backend
+        .get_retained_message(topic)
+        .await
+        .expect("get")
+        .map(|message| payload(&message));
+    backend.shutdown().await.expect("shutdown");
+    let expected = match removed {
+        Ok(()) => None,
+        Err(_) => Some("new".to_string()),
+    };
+    assert_eq!(after, expected, "remove returned {removed:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_newer_waiting_copy_does_not_let_older_current_be_served() {
+    let dir = tempfile::tempdir().expect("dir");
+    let retained_dir = dir.path().join("retained");
+    let backend = open_blocked(
+        dir.path(),
+        &[("Room%2Fa.json", retained("Room/a", "newer", 0))],
+    )
+    .await;
+    let waiting = retained_dir.join(".migrating").join("Room%2Fa.json");
+    std::fs::remove_dir(retained_dir.join(BLOCKER)).expect("unblock");
+    write_json(
+        &retained_dir.join(BLOCKER),
+        &retained("Room/a", "older", 60),
+    );
+    let before = single(&backend).await;
+    set_mode(&waiting, 0o000);
+    let during = backend
+        .get_retained_message("Room/a")
+        .await
+        .map(|message| message.map(|message| payload(&message)));
+    let all_during = served(&backend).await;
+    set_mode(&waiting, 0o644);
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(before, vec![("Room/a".to_string(), "newer".to_string())]);
+    assert!(
+        during.as_ref().is_err() || during.as_ref().is_ok_and(Option::is_none),
+        "get served {during:?}"
+    );
+    assert_eq!(
+        all_during,
+        Vec::new(),
+        "filter served the older current file"
+    );
+}
+
+#[tokio::test]
+async fn remove_of_topic_whose_v3_path_is_a_directory_succeeds_and_keeps_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    let blocker = dir.path().join("retained").join(BLOCKER);
+    std::fs::create_dir(&blocker).expect("blocker");
+    let before = backend.get_retained_message("Room/a").await;
+    let removed = backend.remove_retained_message("Room/a").await;
+    let still_dir = blocker.is_dir();
+    backend.shutdown().await.expect("shutdown");
+    assert!(before.is_ok_and(|message| message.is_none()));
+    assert!(removed.is_ok(), "remove reported {removed:?}");
+    assert!(still_dir);
+}

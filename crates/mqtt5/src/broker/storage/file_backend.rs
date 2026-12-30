@@ -1079,7 +1079,8 @@ impl FileBackend {
     ) -> Result<Vec<(String, RetainedMessage)>> {
         let files = self.list_files(&self.retained_dir, "json").await?;
         let mut messages = Vec::new();
-        let mut unreadable_topics = Vec::new();
+        let mut unreadable_stems = Vec::new();
+        let mut unreadable_waiting_names = Vec::new();
 
         for file_path in files {
             let Some(stem) = file_path.file_stem().and_then(|stem| stem.to_str()) else {
@@ -1121,7 +1122,7 @@ impl FileBackend {
                         file = %file_path.display(),
                         "Skipping unreadable retained message: {e}"
                     );
-                    unreadable_topics.extend(named_topic);
+                    unreadable_stems.push(stem.to_string());
                 }
             }
         }
@@ -1129,7 +1130,8 @@ impl FileBackend {
         for file_path in self.unmigrated_files().await {
             match self.read_unmigrated(&file_path).await {
                 Ok(Some((topic, message)))
-                    if wanted(&topic) && !unreadable_topics.contains(&topic) =>
+                    if wanted(&topic)
+                        && !unreadable_stems.contains(&Self::retained_file_stem(&topic)) =>
                 {
                     match messages.iter_mut().find(|(served, _)| *served == topic) {
                         Some(served) if served.1.stored_at_secs >= message.stored_at_secs => {}
@@ -1138,14 +1140,22 @@ impl FileBackend {
                     }
                 }
                 Ok(_) => {}
-                Err(e) => warn!(
-                    file = %file_path.display(),
-                    "Skipping unreadable retained message: {e}"
-                ),
+                Err(e) => {
+                    warn!(
+                        file = %file_path.display(),
+                        "Skipping unreadable retained message: {e}"
+                    );
+                    unreadable_waiting_names.extend(Self::filename_topic(&file_path));
+                }
             }
         }
 
-        messages.retain(|(_, message)| !message.is_expired());
+        messages.retain(|(topic, message)| {
+            !message.is_expired()
+                && !unreadable_waiting_names
+                    .iter()
+                    .any(|named| Self::may_name_same_topic(named, topic))
+        });
         Ok(messages)
     }
 
@@ -1223,7 +1233,7 @@ impl FileBackend {
                         "Skipping unreadable retained file with an old name: {e}"
                     );
                     let named = Self::filename_topic(&path);
-                    if named.is_some_and(|named| named.eq_ignore_ascii_case(topic)) {
+                    if named.is_some_and(|named| Self::may_name_same_topic(&named, topic)) {
                         unreadable.get_or_insert(e);
                     }
                 }
@@ -1243,6 +1253,22 @@ impl FileBackend {
         path.file_stem()
             .and_then(|stem| stem.to_str())
             .and_then(Self::filename_to_topic)
+    }
+
+    fn may_name_same_topic(named: &str, topic: &str) -> bool {
+        named.split('/').count() == topic.split('/').count()
+            && named
+                .split('/')
+                .zip(topic.split('/'))
+                .all(|(named, topic)| {
+                    !named.is_ascii() || !topic.is_ascii() || named.eq_ignore_ascii_case(topic)
+                })
+    }
+
+    async fn is_directory(path: &Path) -> bool {
+        fs::metadata(path)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
     }
 
     fn named_current_topic(path: &Path) -> Option<String> {
@@ -1291,10 +1317,7 @@ impl FileBackend {
     }
 
     async fn read_current(&self, path: &Path) -> Result<Option<RetainedMessage>> {
-        if fs::metadata(path)
-            .await
-            .is_ok_and(|metadata| metadata.is_dir())
-        {
+        if Self::is_directory(path).await {
             return Ok(None);
         }
         self.read_retained(path.to_path_buf()).await
@@ -1376,7 +1399,9 @@ impl FileBackend {
     async fn remove_retained_unlocked(&self, topic: &str) -> Result<()> {
         let current_path = self.retained_path(topic);
         let waiting = self.all_waiting_copies(topic).await?;
-        if waiting.is_empty() {
+        if waiting.is_empty() && Self::is_directory(&current_path).await {
+            Ok(())
+        } else if waiting.is_empty() {
             Self::delete_retained_file(&current_path).await
         } else {
             self.remove_served_last(current_path, waiting).await
@@ -1550,7 +1575,7 @@ impl StorageBackend for FileBackend {
     async fn get_retained_message(&self, topic: &str) -> Result<Option<RetainedMessage>> {
         let shared = self.shared_while_migrating().await;
         let current = self.read_current(&self.retained_path(topic)).await?;
-        let (waiting, _) = self.waiting_copies(topic).await;
+        let waiting = self.all_waiting_copies(topic).await?;
         drop(shared);
         match Self::newest(current, waiting.into_iter().map(|(_, message)| message)) {
             Some(message) if message.is_expired() => {
@@ -1761,10 +1786,16 @@ impl StorageBackend for FileBackend {
 
         let retained_files = self.list_files(&self.retained_dir, "json").await?;
         let waiting_files = self.unmigrated_files().await;
-        for file_path in retained_files.into_iter().chain(waiting_files) {
+        let visited = retained_files
+            .into_iter()
+            .map(|path| (path, true))
+            .chain(waiting_files.into_iter().map(|path| (path, false)));
+        for (file_path, in_root) in visited {
             let topic = match self.read_unmigrated(&file_path).await {
                 Ok(Some((held, message))) if message.is_expired() => {
-                    Self::named_current_topic(&file_path).unwrap_or(held)
+                    Self::named_current_topic(&file_path)
+                        .filter(|_| in_root)
+                        .unwrap_or(held)
                 }
                 Ok(_) => continue,
                 Err(e) => {
