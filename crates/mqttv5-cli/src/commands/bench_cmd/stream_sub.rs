@@ -62,9 +62,7 @@ pub(super) async fn check_all(
     let mut per_connection = vec![0usize; subscribers.len()];
     let mut empty_topics = Vec::new();
     for (topic_idx, samples) in recorder.topic_samples.iter().enumerate() {
-        let samples = samples
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let samples = super::lock_or_recover(samples);
         if samples.is_empty() {
             empty_topics.push(format!("{HOL_TOPIC_PREFIX}{topic_idx}"));
         }
