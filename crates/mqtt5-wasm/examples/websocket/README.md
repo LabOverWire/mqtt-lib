@@ -45,10 +45,11 @@ cd crates/mqtt5-wasm
 CARGO_PROFILE_RELEASE_OPT_LEVEL=z wasm-pack build --target web --out-dir examples/websocket/pkg --features client
 ```
 
-Or use the provided build script from the repository root. It needs the `wasm-bindgen` CLI and copies `pkg/` into every example:
+Or use the provided build script, which needs the `wasm-bindgen` CLI and copies `pkg/` into every example:
 
 ```bash
-./crates/mqtt5-wasm/examples/build.sh
+cd crates/mqtt5-wasm
+./examples/build.sh
 ```
 
 ## Running
