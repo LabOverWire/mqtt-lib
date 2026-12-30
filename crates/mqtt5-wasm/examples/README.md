@@ -26,10 +26,6 @@ Demonstrates MQTT v5.0 shared subscriptions for load balancing. Multiple workers
 
 Browser-based tools for generating password and ACL files for native broker authentication. Uses the same Argon2 hashing as the CLI.
 
-### QoS 2 Testing (qos2/)
-
-Demonstrates QoS 2 (exactly once) message delivery with full acknowledgment flow.
-
 ### QoS 2 Recovery (qos2-recovery/)
 
 Demonstrates QoS 2 mid-flight recovery after client disconnection. Subscriber disconnects during a QoS 2 exchange, then reconnects with a fresh client instance using cleanStart=false and resumeExistingSession=true to receive the in-flight message from persistent session state.
@@ -99,7 +95,7 @@ cd crates/mqtt5-wasm/examples
 
 This will:
 
-- Build the WASM package with `wasm-pack`
+- Build the WASM package with `cargo build` and `wasm-bindgen` (the `wasm-bindgen` CLI must be installed)
 - Copy it to example directories
 - Display instructions for running examples
 
@@ -155,17 +151,6 @@ Generate password and ACL files for broker authentication.
 
 ```bash
 cd auth-tools
-python3 -m http.server 8000
-```
-
-Open http://localhost:8000 in your browser.
-
-#### QoS 2 Testing
-
-Test QoS 2 exactly-once message delivery.
-
-```bash
-cd qos2
 python3 -m http.server 8000
 ```
 

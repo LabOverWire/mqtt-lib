@@ -25,7 +25,6 @@ EOF
 echo "Copying to example directories..."
 cp -r pkg examples/websocket/
 cp -r pkg examples/local-broker/
-cp -r pkg examples/qos2/
 cp -r pkg examples/broker-bridge/
 cp -r pkg examples/will-message/
 cp -r pkg examples/shared-subscription/
@@ -63,10 +62,6 @@ echo "  python3 -m http.server 8000"
 echo ""
 echo "Broker Bridge (two brokers):"
 echo "  cd examples/broker-bridge"
-echo "  python3 -m http.server 8000"
-echo ""
-echo "QoS 2 Testing:"
-echo "  cd examples/qos2"
 echo "  python3 -m http.server 8000"
 echo ""
 echo "Will Message (Last Will and Testament):"
