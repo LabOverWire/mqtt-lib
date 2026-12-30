@@ -73,8 +73,11 @@ REFERENCE_SOURCES = {
 THROUGHPUT_SOURCES = [
     ("tputwindow QoS 0 control", "tputwindow", {"qos": "0", "inflight": "64"}),
     ("tputmethod router", "tputmethod", {}),
-    ("kept qos1 phase QoS 0", "qos1", {}),
+    ("qos1 phase QoS 0", "qos1", {}),
 ]
+SERIES_ARMS = ("tcp", "quic-ctl")
+SERIES_LOSSES = (1, 5)
+JITTER_SERIES = "holjitter jitter 0"
 
 
 def values(numbers, phase, field, mode, config, loss, params, payload=None):
@@ -178,6 +181,78 @@ def reference_lines(numbers):
     return lines
 
 
+def kruskal_line(title, series):
+    medians = [statistics.median(runs) for _, runs in series]
+    sides = " | ".join(
+        f"{name} n={len(runs)} median={median:.2f} ms"
+        for (name, runs), median in zip(series, medians)
+    )
+    p_value = float(stats.kruskal(*[runs for _, runs in series]).pvalue)
+    return (
+        f"SERIES {title}: {sides}"
+        f" | largest difference {max(medians) - min(medians):.2f} ms"
+        f" | Kruskal-Wallis p={p_value:.4g}"
+    )
+
+
+def series_lines(numbers):
+    lines = []
+    for config in SERIES_ARMS:
+        for loss in SERIES_LOSSES:
+            series = [
+                (
+                    "holref QoS 0",
+                    values(
+                        numbers,
+                        "holref",
+                        "p99_ms",
+                        "router",
+                        config,
+                        loss,
+                        {"qos": "0"},
+                    ),
+                )
+            ] + [
+                (
+                    name,
+                    values(
+                        numbers,
+                        phase,
+                        "p99_ms",
+                        "router",
+                        other_config,
+                        loss,
+                        params,
+                        payload,
+                    ),
+                )
+                for name, phase, other_config, params, payload in REFERENCE_SOURCES[
+                    config
+                ]
+            ]
+            series = [(name, runs) for name, runs in series if runs]
+            title = f"reference cell p99 {config} loss {loss}%"
+            if len(series) > 1:
+                lines.append(kruskal_line(title, series))
+            jitter = values(
+                numbers,
+                "holjitter",
+                "p99_ms",
+                "router",
+                config,
+                loss,
+                {"jitter": "0"},
+            )
+            if series and jitter:
+                lines.append(
+                    kruskal_line(
+                        f"{title} with {JITTER_SERIES}",
+                        series + [(JITTER_SERIES, jitter)],
+                    )
+                )
+    return lines
+
+
 def throughput_lines(numbers):
     lines = []
     modes = sorted(
@@ -221,7 +296,7 @@ def throughput_lines(numbers):
 
 
 def report(numbers):
-    lines = reference_lines(numbers) + throughput_lines(numbers)
+    lines = reference_lines(numbers) + series_lines(numbers) + throughput_lines(numbers)
     counts = {
         status: sum(1 for line in lines if line.startswith(status))
         for status in ("PASS", "DIFF", "MISSING", "NOTE")

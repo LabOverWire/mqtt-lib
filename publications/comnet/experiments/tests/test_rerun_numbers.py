@@ -119,17 +119,18 @@ class Fixture:
         offered,
         params="",
         old=False,
+        rate=0,
     ):
         label = self.label(phase, "router", config, loss, run, params)
         row = [label, phase, "router", config, loss, run, "tput"]
         header = OLD_HEADER if old else PARAM_HEADER
-        path = self.record(directory, header, row if old else row + [0, "", params])
+        path = self.record(directory, header, row if old else row + [rate, "", params])
         subscriber = {
             "config": {"subscribers": 8, "qos": 0},
             "results": {"throughput_avg": delivered},
         }
         publisher = {
-            "config": {"rate": 0},
+            "config": {"rate": rate},
             "results": {
                 "offered_rate": offered,
                 "published": offered * 60,
@@ -347,12 +348,71 @@ def test_consistency_lines_on_known_differences(synthetic):
     control = next(line for line in lines if "tputwindow QoS 0 control" in line)
     assert control.startswith("PASS QoS 0 unique throughput tls loss 1%")
     assert "tput n=1 mean=1000.0 msg/s" in control and "not computed (n < 2)" in control
-    kept = next(
-        line for line in lines if "kept qos1 phase" in line and "loss 1%" in line
+    repeated = next(
+        line for line in lines if "qos1 phase QoS 0" in line and "loss 1%" in line
     )
-    assert kept.startswith("DIFF") and "difference +100.0%" in kept
+    assert repeated.startswith("DIFF") and "difference +100.0%" in repeated
     assert "MISSING reference cell p99 quic-ctl loss 1%" in text
     assert lines[-1].startswith("SUMMARY PASS=2 DIFF=2 MISSING=")
+
+
+def test_kruskal_wallis_over_the_series_of_the_reference_cell(synthetic):
+    _, numbers = synthetic
+    series = [line for line in rerun_consistency.report(numbers) if "SERIES" in line]
+    assert series == [
+        "SERIES reference cell p99 tcp loss 1%:"
+        " holref QoS 0 n=3 median=61.00 ms"
+        " | holpayload 256 B n=2 median=61.00 ms"
+        " | holrto default floor n=2 median=105.00 ms"
+        " | largest difference 44.00 ms | Kruskal-Wallis p=0.1328"
+    ]
+
+
+def test_kruskal_wallis_adds_the_series_without_publish_jitter(tmp_path):
+    fixture = Fixture(tmp_path)
+    for run, p99 in enumerate([(40, 80), (41, 81), (42, 82)], start=1):
+        fixture.hol("02j_holref_g1", "holref", "tcp", 1, run, p99, "qos=0")
+    for run, p99 in enumerate([(43, 83), (44, 84)], start=1):
+        fixture.hol("02r_holjitter_g1", "holjitter", "tcp", 1, run, p99, "jitter=0")
+    fixture.hol("02r_holjitter_g1", "holjitter", "tcp", 1, 1, (90, 90), "jitter=250")
+    fixture.finish()
+    lines = rerun_consistency.series_lines(rerun_numbers.collect(tmp_path))
+    assert lines == [
+        "SERIES reference cell p99 tcp loss 1% with holjitter jitter 0:"
+        " holref QoS 0 n=3 median=61.00 ms"
+        " | holjitter jitter 0 n=2 median=63.50 ms"
+        " | largest difference 2.50 ms | Kruskal-Wallis p=0.08326"
+    ]
+
+
+def test_all_run_means_keep_the_runs_left_out_for_pacing(tmp_path):
+    fixture = Fixture(tmp_path)
+    for run, (delivered, offered) in enumerate([(8000, 1000), (4000, 500)], start=1):
+        fixture.throughput(
+            "03n_cleanrate_g1",
+            "cleanrate",
+            "quic-main",
+            0,
+            run,
+            delivered,
+            offered,
+            rate=1000,
+        )
+    fixture.finish()
+    numbers = rerun_numbers.collect(tmp_path)
+    summary = next(iter(numbers["phases"]["cleanrate"]["cells"].values()))["summary"]
+    assert summary["unique"]["n"] == 1 and summary["unique"]["mean"] == 1000.0
+    assert summary["unique_all_runs"]["n"] == 2
+    assert summary["unique_all_runs"]["mean"] == 750.0
+    assert len(summary["pacing_excluded"]) == 1
+    text = rerun_numbers.markdown(numbers)
+    assert "**All runs, including those left out for pacing**" in text
+    assert "| router quic-main rate=1000 | 0 | 2 | 750 ±3177 | - |" in text
+
+
+def test_all_run_table_is_absent_when_no_run_is_left_out(synthetic):
+    _, numbers = synthetic
+    assert "All runs, including" not in rerun_numbers.markdown(numbers)
 
 
 def run_script(name, *args):

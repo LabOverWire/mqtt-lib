@@ -479,6 +479,8 @@ def throughput_summary(runs):
         "publish_rate": mean_interval(run["publish_rate"] for run in paced),
         "delivered_fraction": mean_interval(run["delivered_fraction"] for run in paced),
         "broker_cpu": mean_interval(run["broker_cpu"] for run in paced),
+        "unique_all_runs": mean_interval(run["unique"] for run in runs),
+        "broker_cpu_all_runs": mean_interval(run["broker_cpu"] for run in runs),
         "cpu_us_per_delivered": mean_interval(
             run["cpu_us_per_delivered"] for run in paced
         ),
@@ -1047,6 +1049,24 @@ def throughput_table(cells):
     return table(header, rows)
 
 
+def all_runs_table(cells):
+    header = ["cell", "loss %", "n", "unique msg/s mean ±95%", "broker CPU %"]
+    rows = [
+        [
+            cell_name(cell["key"]),
+            cell["key"]["loss"],
+            cell["summary"]["unique_all_runs"]["n"],
+            plus_minus(cell["summary"]["unique_all_runs"], 0),
+            plus_minus(cell["summary"]["broker_cpu_all_runs"], 0),
+        ]
+        for cell in cells
+        if cell["summary"]
+    ]
+    return ["**All runs, including those left out for pacing**", ""] + table(
+        header, rows
+    )
+
+
 def limits_table(cells):
     header = [
         "cell",
@@ -1204,6 +1224,8 @@ def phase_markdown(phase, data):
         lines += connection_table(conn)
     if tput:
         lines += throughput_table(tput)
+        if any(cell["summary"].get("pacing_excluded") for cell in tput):
+            lines += all_runs_table(tput)
     if single:
         lines += limits_table(single)
     if hol:
