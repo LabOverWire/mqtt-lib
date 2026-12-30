@@ -6,11 +6,12 @@ cd "$(dirname "$0")/.."
 
 CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo build --target wasm32-unknown-unknown --release --features client,broker,codec
 
-mkdir -p pkg
-wasm-bindgen --target web --out-dir pkg ../../target/wasm32-unknown-unknown/release/mqtt5_wasm.wasm
+target_dir="${CARGO_TARGET_DIR:-../../target}"
+mkdir -p examples/pkg
+wasm-bindgen --target web --out-dir examples/pkg "$target_dir/wasm32-unknown-unknown/release/mqtt5_wasm.wasm"
 
 VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
-cat > pkg/package.json << EOF
+cat > examples/pkg/package.json << EOF
 {
   "name": "mqtt5-wasm",
   "type": "module",
@@ -23,31 +24,30 @@ cat > pkg/package.json << EOF
 EOF
 
 echo "Copying to example directories..."
-cp -r pkg examples/websocket/
-cp -r pkg examples/local-broker/
-cp -r pkg examples/qos2/
-cp -r pkg examples/broker-bridge/
-cp -r pkg examples/will-message/
-cp -r pkg examples/shared-subscription/
-cp -r pkg examples/auth-tools/
-cp -r pkg examples/google-jwt-auth/
-cp -r pkg examples/rapid-ports/
-cp -r pkg examples/request-response/
-cp -r pkg examples/retained-messages/
-cp -r pkg examples/topic-aliases/
-cp -r pkg examples/session-recovery/
-cp -r pkg examples/sys-monitoring/
-cp -r pkg examples/message-expiry/
-cp -r pkg examples/flow-control/
-cp -r pkg examples/broadcast-channel/
-cp -r pkg examples/subscription-ids/
-cp -r pkg examples/acl-permissions/
-cp -r pkg examples/codec-compression/
-cp -r pkg examples/loop-prevention/
-cp -r pkg examples/change-only-delivery/
-cp -r pkg examples/qos2-recovery/
-cp -r pkg examples/connectivity-detection/
-cp -r pkg examples/load-balancer-redirect/
+cp -r examples/pkg examples/websocket/
+cp -r examples/pkg examples/local-broker/
+cp -r examples/pkg examples/broker-bridge/
+cp -r examples/pkg examples/will-message/
+cp -r examples/pkg examples/shared-subscription/
+cp -r examples/pkg examples/auth-tools/
+cp -r examples/pkg examples/google-jwt-auth/
+cp -r examples/pkg examples/rapid-ports/
+cp -r examples/pkg examples/request-response/
+cp -r examples/pkg examples/retained-messages/
+cp -r examples/pkg examples/topic-aliases/
+cp -r examples/pkg examples/session-recovery/
+cp -r examples/pkg examples/sys-monitoring/
+cp -r examples/pkg examples/message-expiry/
+cp -r examples/pkg examples/flow-control/
+cp -r examples/pkg examples/broadcast-channel/
+cp -r examples/pkg examples/subscription-ids/
+cp -r examples/pkg examples/acl-permissions/
+cp -r examples/pkg examples/codec-compression/
+cp -r examples/pkg examples/loop-prevention/
+cp -r examples/pkg examples/change-only-delivery/
+cp -r examples/pkg examples/qos2-recovery/
+cp -r examples/pkg examples/connectivity-detection/
+cp -r examples/pkg examples/load-balancer-redirect/
 
 echo "✨ Build complete!"
 echo ""
@@ -63,10 +63,6 @@ echo "  python3 -m http.server 8000"
 echo ""
 echo "Broker Bridge (two brokers):"
 echo "  cd examples/broker-bridge"
-echo "  python3 -m http.server 8000"
-echo ""
-echo "QoS 2 Testing:"
-echo "  cd examples/qos2"
 echo "  python3 -m http.server 8000"
 echo ""
 echo "Will Message (Last Will and Testament):"
