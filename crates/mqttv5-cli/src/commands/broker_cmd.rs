@@ -834,7 +834,7 @@ fn build_federated_jwt_config(
             uri: jwks_issuer.uri.to_string(),
             fallback_key_file: jwks_issuer.fallback_key.to_path_buf(),
             refresh_interval_secs: cmd.jwt_jwks_refresh,
-            cache_ttl_secs: cmd.jwt_jwks_refresh * 24,
+            cache_ttl_secs: cmd.jwt_jwks_refresh.saturating_mul(24),
         },
     )
     .with_auth_mode(auth_mode)

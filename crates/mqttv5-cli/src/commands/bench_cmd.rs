@@ -37,15 +37,17 @@ pub enum PayloadFormat {
     CompressedJson,
 }
 
+const MAX_BENCH_SECS: u64 = 365 * 24 * 60 * 60;
+
 #[derive(Args)]
 pub struct BenchCommand {
     #[arg(long, value_enum, default_value = "throughput")]
     pub mode: BenchMode,
 
-    #[arg(long, default_value = "10")]
+    #[arg(long, default_value = "10", value_parser = clap::value_parser!(u64).range(..=MAX_BENCH_SECS))]
     pub duration: u64,
 
-    #[arg(long, default_value = "2")]
+    #[arg(long, default_value = "2", value_parser = clap::value_parser!(u64).range(..=MAX_BENCH_SECS))]
     pub warmup: u64,
 
     #[arg(long, default_value = "64")]
@@ -1596,7 +1598,7 @@ async fn subscribe_hol_topics(
 
 fn spawn_quinn_stats_sampler(
     conn: Arc<quinn::Connection>,
-    records: Arc<std::sync::Mutex<Vec<StatsRecord>>>,
+    records: SharedStatsRecords,
     running: Arc<std::sync::atomic::AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -1791,7 +1793,7 @@ fn finalize_hol_traces(
     results: &mut HolBlockingResults,
     num_topics: usize,
     trace_records: Option<&Arc<std::sync::Mutex<Vec<TraceRecord>>>>,
-    stats_records: Option<&Arc<std::sync::Mutex<Vec<StatsRecord>>>>,
+    stats_records: Option<&SharedStatsRecords>,
     trace_dir: Option<&std::path::PathBuf>,
 ) -> Result<()> {
     if let Some(traces) = trace_records {
@@ -1930,7 +1932,7 @@ async fn run_hol_blocking(cmd: BenchCommand) -> Result<()> {
     )
     .await;
 
-    let stats_records: Option<Arc<Mutex<Vec<StatsRecord>>>> = trace_dir.as_ref().map(|_| {
+    let stats_records: Option<SharedStatsRecords> = trace_dir.as_ref().map(|_| {
         let cap =
             usize::try_from(cmd.duration.saturating_mul(10).saturating_add(10)).unwrap_or_default();
         Arc::new(Mutex::new(Vec::with_capacity(cap)))
@@ -1989,7 +1991,7 @@ fn finalize_and_report_hol(
     total_published: u64,
     num_topics: usize,
     trace_records: Option<&Arc<std::sync::Mutex<Vec<TraceRecord>>>>,
-    stats_records: Option<&Arc<std::sync::Mutex<Vec<StatsRecord>>>>,
+    stats_records: Option<&SharedStatsRecords>,
     trace_dir: Option<&PathBuf>,
 ) -> Result<HolBlockingResults> {
     let mut results = gather_hol_results(topic_samples, elapsed);
@@ -2439,11 +2441,66 @@ fn inter_topic_spread(topic_samples: &[Vec<TimestampedSample>], window_ms: u64) 
 #[cfg(test)]
 mod tests {
     use super::{
-        hol_topic_index, nanos_as_u64, sleep_until_precise, stamp_when_ready, steady_state_mean,
+        as_f64_lossy, decode_sequence, decode_timestamp, hol_topic_index, nanos_as_u64,
+        sleep_until_precise, stamp_when_ready, steady_state_mean, BenchCommand, PayloadFormat,
+        MAX_BENCH_SECS,
     };
+    use clap::Parser;
     use mqtt5::QoS;
     use std::sync::Arc;
     use tokio::sync::Semaphore;
+
+    #[derive(Parser)]
+    struct BenchCli {
+        #[command(flatten)]
+        bench: BenchCommand,
+    }
+
+    #[test]
+    fn bench_durations_above_one_year_are_rejected() {
+        let longest = MAX_BENCH_SECS.to_string();
+        let too_long = (MAX_BENCH_SECS + 1).to_string();
+        for flag in ["--duration", "--warmup"] {
+            assert!(BenchCli::try_parse_from(["bench", flag, longest.as_str()]).is_ok());
+            assert!(BenchCli::try_parse_from(["bench", flag, too_long.as_str()]).is_err());
+            assert!(BenchCli::try_parse_from(["bench", flag, "18446744073709551615"]).is_err());
+        }
+    }
+
+    #[test]
+    fn as_f64_lossy_rounds_like_a_float_conversion() {
+        let cases: [(u64, f64); 6] = [
+            (0, 0.0),
+            (4_294_967_296, 4_294_967_296.0),
+            (9_007_199_254_740_992, 9_007_199_254_740_992.0),
+            (9_007_199_254_740_993, 9_007_199_254_740_992.0),
+            (9_007_199_254_740_995, 9_007_199_254_740_996.0),
+            (u64::MAX, 18_446_744_073_709_551_616.0),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(as_f64_lossy(value).to_bits(), expected.to_bits(), "{value}");
+        }
+    }
+
+    #[test]
+    fn raw_payload_decoding_returns_zero_for_short_payloads() {
+        let mut payload = 1_234_567_890_123_u64.to_be_bytes().to_vec();
+        payload.extend_from_slice(&42_u32.to_be_bytes());
+        for len in 0..payload.len() {
+            let short = &payload[..len];
+            let expected_timestamp = if len >= 8 { 1_234_567_890_123 } else { 0 };
+            assert_eq!(
+                decode_timestamp(PayloadFormat::Raw, short),
+                expected_timestamp
+            );
+            assert_eq!(decode_sequence(PayloadFormat::Raw, short), 0);
+        }
+        assert_eq!(
+            decode_timestamp(PayloadFormat::Raw, &payload),
+            1_234_567_890_123
+        );
+        assert_eq!(decode_sequence(PayloadFormat::Raw, &payload), 42);
+    }
 
     #[test]
     fn hol_topic_index_accepts_only_the_exact_bench_topic_names() {
