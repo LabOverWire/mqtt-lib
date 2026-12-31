@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
+use super::publish::is_sys_topic;
 use super::ClientHandler;
 
 impl ClientHandler {
@@ -127,12 +128,13 @@ impl ClientHandler {
                 debug!(client_id, "Delayed will cancelled by a new connection");
                 return;
             }
-            let authorized = auth_provider
-                .authorize_publish(
-                    Identity::new(&client_id, user_id.as_deref()).with_roles(&roles),
-                    &publish.topic_name,
-                )
-                .await;
+            let authorized = !is_sys_topic(&publish.topic_name)
+                && auth_provider
+                    .authorize_publish(
+                        Identity::new(&client_id, user_id.as_deref()).with_roles(&roles),
+                        &publish.topic_name,
+                    )
+                    .await;
             if !authorized {
                 warn!(
                     "Delayed will for {client_id} denied for topic {}",
@@ -150,13 +152,14 @@ impl ClientHandler {
     }
 
     async fn authorize_will(&self, client_id: &str, publish: &PublishPacket) -> bool {
-        let authorized = self
-            .auth_provider
-            .authorize_publish(
-                Identity::new(client_id, self.user_id.as_deref()).with_roles(&self.roles),
-                &publish.topic_name,
-            )
-            .await;
+        let authorized = !is_sys_topic(&publish.topic_name)
+            && self
+                .auth_provider
+                .authorize_publish(
+                    Identity::new(client_id, self.user_id.as_deref()).with_roles(&self.roles),
+                    &publish.topic_name,
+                )
+                .await;
         if !authorized {
             warn!(
                 "Will for {} denied for topic {}",

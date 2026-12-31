@@ -193,6 +193,14 @@ impl Drop for RawClient {
 }
 
 async fn watch_will(broker: &WasmBroker, client_id: &str) -> (WasmMqttClient, Rc<Cell<usize>>) {
+    watch_topic(broker, client_id, &will_topic(client_id)).await
+}
+
+async fn watch_topic(
+    broker: &WasmBroker,
+    client_id: &str,
+    topic: &str,
+) -> (WasmMqttClient, Rc<Cell<usize>>) {
     let watcher = WasmMqttClient::new(format!("{client_id}-watcher"));
     watcher
         .connect_message_port_with_options(
@@ -208,7 +216,7 @@ async fn watch_will(broker: &WasmBroker, client_id: &str) -> (WasmMqttClient, Rc
     );
     watcher
         .subscribe_with_options(
-            &will_topic(client_id),
+            topic,
             callback.into_js_value().unchecked_into(),
             &WasmSubscribeOptions::new(),
         )
@@ -904,4 +912,65 @@ async fn takeover_does_not_resume_a_session_the_new_connection_starts_clean() {
         !delivered,
         "a clean-start takeover must not inherit the displaced connection's subscription"
     );
+}
+
+async fn dropped_will_count(topic: &str, client_id: &str, delay: Option<u32>) -> usize {
+    let broker = broker();
+    let (watcher, count) = watch_topic(&broker, client_id, topic).await;
+    let mut will = WillMessage::new(topic, "offline");
+    will.properties.will_delay_interval = delay;
+    let session_expiry = if delay.is_some() { SESSION_EXPIRY } else { 0 };
+    let conn = RawClient::connect(&broker, client_id, true, session_expiry, Some(will)).await;
+    conn.close_without_disconnect();
+    sleep(2500).await;
+    watcher.disconnect().await.unwrap();
+    count.get()
+}
+
+async fn published_count(topic: &str, client_id: &str) -> usize {
+    let broker = broker();
+    let (watcher, count) = watch_topic(&broker, client_id, topic).await;
+    let publisher = WasmMqttClient::new(format!("{client_id}-publisher"));
+    publisher
+        .connect_message_port_with_options(
+            broker.create_client_port().unwrap(),
+            &WasmConnectOptions::new(),
+        )
+        .await
+        .unwrap();
+    publisher.publish(topic, b"hello").await.unwrap();
+    sleep(500).await;
+    publisher.disconnect().await.unwrap();
+    watcher.disconnect().await.unwrap();
+    count.get()
+}
+
+#[wasm_bindgen_test]
+async fn will_on_sys_topic_is_dropped() {
+    assert_eq!(
+        dropped_will_count("$SYS/will", "wasm-sys-will", None).await,
+        0
+    );
+    assert_eq!(
+        dropped_will_count("$x/will", "wasm-dollar-will", None).await,
+        1
+    );
+}
+
+#[wasm_bindgen_test]
+async fn delayed_will_on_sys_topic_is_dropped() {
+    assert_eq!(
+        dropped_will_count("$SYS/delayed", "wasm-sys-delayed", Some(1)).await,
+        0
+    );
+    assert_eq!(
+        dropped_will_count("$x/delayed", "wasm-dollar-delayed", Some(1)).await,
+        1
+    );
+}
+
+#[wasm_bindgen_test]
+async fn client_publish_on_sys_topic_is_not_delivered() {
+    assert_eq!(published_count("$SYS/chat", "wasm-sys-pub").await, 0);
+    assert_eq!(published_count("$x/chat", "wasm-dollar-pub").await, 1);
 }

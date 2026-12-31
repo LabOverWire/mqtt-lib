@@ -346,6 +346,8 @@ let config = BrokerConfig::default()
 
 The equivalent config-file keys are `sys_topics_enabled` (bool) and `sys_topics_interval` (duration, e.g. `"60s"`).
 
+Clients cannot publish on `$SYS` or `$SYS/...`: the broker refuses such a PUBLISH with Not authorized (QoS 1 and 2 on MQTT 5) and drops a will on those topics, whatever the auth provider or ACL allows. Other `$` topics are not restricted.
+
 ## Client
 
 The client library provides an async MQTT client designed for both IoT devices and cloud applications.

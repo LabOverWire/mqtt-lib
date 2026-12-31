@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tracing::{debug, warn};
 use wasm_bindgen_futures::spawn_local;
 
+use super::publish::is_sys_topic;
 use super::SharedWriter;
 
 use super::WasmClientHandler;
@@ -274,10 +275,11 @@ impl WasmClientHandler {
     }
 
     async fn authorize_will(&self, client_id: &str, publish: &PublishPacket) -> bool {
-        let authorized = self
-            .auth_provider
-            .authorize_publish(self.identity(client_id), &publish.topic_name)
-            .await;
+        let authorized = !is_sys_topic(&publish.topic_name)
+            && self
+                .auth_provider
+                .authorize_publish(self.identity(client_id), &publish.topic_name)
+                .await;
         if !authorized {
             warn!(
                 "Will for {} denied for topic {}",
@@ -420,12 +422,13 @@ impl WasmClientHandler {
                 debug!(client_id, "Delayed will cancelled by a new connection");
                 return;
             }
-            let authorized = auth_provider
-                .authorize_publish(
-                    Identity::new(&client_id, user_id.as_deref()).with_roles(&roles),
-                    &publish.topic_name,
-                )
-                .await;
+            let authorized = !is_sys_topic(&publish.topic_name)
+                && auth_provider
+                    .authorize_publish(
+                        Identity::new(&client_id, user_id.as_deref()).with_roles(&roles),
+                        &publish.topic_name,
+                    )
+                    .await;
             if !authorized {
                 warn!(
                     "Delayed will for {client_id} denied for topic {}",
