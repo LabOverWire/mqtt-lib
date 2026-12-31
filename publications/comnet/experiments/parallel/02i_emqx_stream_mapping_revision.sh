@@ -16,7 +16,7 @@ TRACE_DIR="/tmp/hol-traces"
 
 read -ra SCP_OPTS <<< "$SSH_OPTS"
 
-RESULTS_DIR="${RESULTS_OVERRIDE:-${ROOT_DIR}/results-revision}"
+RESULTS_DIR="${RESULTS_OVERRIDE:-${ROOT_DIR}/results}"
 python3 -I "${SCRIPT_DIR}/results_guard.py" "$RESULTS_DIR" "${ROOT_DIR}/results-v5"
 OUTPUT_DIR="${RESULTS_DIR}/${EXPERIMENT}"
 mkdir -p "$OUTPUT_DIR"

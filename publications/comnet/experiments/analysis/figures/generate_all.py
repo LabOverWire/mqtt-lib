@@ -12,7 +12,7 @@ import fig_hol_qos1
 import fig_payload_sweep
 import fig_tcp_rto
 import fig_transport_limits
-from rerun_data import MissingData, load, parse_args
+from paper_data import MissingData, load, parse_args
 
 FIGURES = [
     ("Figure_3", "fig08_connection_latency", fig08_connection_latency),

@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import lost_packets
 import send_holds
 
-rerun_numbers = importlib.import_module("rerun_numbers")
+paper_numbers = importlib.import_module("paper_numbers")
 
 CONFIGS = {"TCP": "tcp", **send_holds.CONFIGS}
 JITTERS_US = (0, 250, 1000, 4000, 16000)
@@ -210,7 +210,7 @@ def pooled_share(runs, count, total):
 
 def field_summary(runs, field):
     values = [run.get(field) for run in runs]
-    return rerun_numbers.mean_interval(values) | rerun_numbers.spread(values)
+    return paper_numbers.mean_interval(values) | paper_numbers.spread(values)
 
 
 def summarise_case(runs):
@@ -219,7 +219,7 @@ def summarise_case(runs):
         {"runs": len(runs)}
         | {field: field_summary(runs, field) for field in (*FIELDS, *measured)}
         | {
-            f"{field}_group_median": rerun_numbers.by_group(
+            f"{field}_group_median": paper_numbers.by_group(
                 runs, field, lambda values: float(np.median(values))
             )
             for field in FIELDS
@@ -241,7 +241,7 @@ def summarise_case(runs):
 
 def p_values(left, right):
     return {
-        field: rerun_numbers.mann_whitney(
+        field: paper_numbers.mann_whitney(
             [run.get(field) for run in left], [run.get(field) for run in right]
         )[1]
         for field in COMPARED

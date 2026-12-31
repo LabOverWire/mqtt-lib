@@ -7,7 +7,7 @@ from pathlib import Path
 FIGURES = Path(__file__).resolve().parent
 sys.path.insert(0, str(FIGURES.parent))
 
-rerun_numbers = importlib.import_module("rerun_numbers")
+paper_numbers = importlib.import_module("paper_numbers")
 lost_packets = importlib.import_module("lost_packets")
 hold_wait = importlib.import_module("hold_wait")
 
@@ -28,7 +28,7 @@ class MissingData(Exception):
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--results", type=Path, default=rerun_numbers.DEFAULT_RESULTS)
+    parser.add_argument("--results", type=Path, default=paper_numbers.DEFAULT_RESULTS)
     parser.add_argument("--out", type=Path, default=FIGURES / "output")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     return parser.parse_args()
@@ -37,7 +37,7 @@ def parse_args():
 def load(results, phases, jobs):
     if not results.is_dir():
         raise MissingData(f"results directory not found: {results}")
-    data = rerun_numbers.collect(results, jobs, phases)["phases"]
+    data = paper_numbers.collect(results, jobs, phases)["phases"]
     if CAPTURE_PHASES <= set(phases):
         data["lost_packets"] = lost_packets.workloads(results)
     if JITTER_PHASE in phases:

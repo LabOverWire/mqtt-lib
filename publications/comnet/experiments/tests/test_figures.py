@@ -8,11 +8,11 @@ import pytest
 EXPERIMENTS = Path(__file__).resolve().parent.parent
 ANALYSIS = EXPERIMENTS / "analysis"
 FIGURES = ANALYSIS / "figures"
-SMOKE = EXPERIMENTS / "results-revision" / "smoke-rerun"
+SMOKE = EXPERIMENTS / "results" / "smoke-rerun"
 sys.path.insert(0, str(ANALYSIS))
 
 limits_model = importlib.import_module("limits_model")
-rerun_numbers = importlib.import_module("rerun_numbers")
+paper_numbers = importlib.import_module("paper_numbers")
 
 SCRIPTS = [
     "fig08_connection_latency.py",
@@ -126,8 +126,9 @@ def test_bounds_within_one_percent_coincide():
     )
 
 
+@pytest.mark.skipif(not SMOKE.exists(), reason="smoke data is not in this checkout")
 def test_limits_cells_carry_both_bounds_and_the_binding_limit():
-    numbers = rerun_numbers.collect(SMOKE, phases=("limits",))
+    numbers = paper_numbers.collect(SMOKE, phases=("limits",))
     assert set(numbers["phases"]) == {"limits"}
     models = [
         entry["summary"]["model"]
@@ -149,8 +150,9 @@ def test_limits_cells_carry_both_bounds_and_the_binding_limit():
     assert {model["binding"] for model in models} == set(limits_model.BINDING_LIMITS)
 
 
+@pytest.mark.skipif(not SMOKE.exists(), reason="smoke data is not in this checkout")
 def test_limits_cells_name_the_limit_the_blocked_counters_show():
-    numbers = rerun_numbers.collect(SMOKE, phases=("limits",))
+    numbers = paper_numbers.collect(SMOKE, phases=("limits",))
     credit = model_cell(
         numbers, "limits_router_quic-ppub_topics8_streams100_delay10_loss2pct"
     )

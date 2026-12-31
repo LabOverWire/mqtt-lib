@@ -26,7 +26,7 @@ comnet/
     ├── bench/               Patch that adds publish jitter to the benchmark client
     ├── analysis/            Numbers, statistical tests and figures
     ├── tests/               Tests of the analysis code and of the measurement plans
-    └── results-revision/    Measurement data (not in git, see "Data")
+    └── results/    Measurement data (not in git, see "Data")
 ```
 
 The sections below name the files that the paper's results depend on. Files in `experiments/` that they do not name are not used by the paper.
@@ -58,7 +58,7 @@ The manuscript's Table 2 gives the complete list of parameters.
 
 ## Data
 
-The measurement data is archived on Zenodo: [10.5281/zenodo.19098819](https://doi.org/10.5281/zenodo.19098819). Extract it so that `experiments/results-revision/` exists. Its `README.md` describes the directory layout, the files of one run, the columns of `manifest.csv` and the software versions.
+The measurement data is archived on Zenodo: [10.5281/zenodo.19098819](https://doi.org/10.5281/zenodo.19098819). Extract it so that `experiments/results/` exists. Its `README.md` describes the directory layout, the files of one run, the columns of `manifest.csv` and the software versions.
 
 The data has one directory per phase and VM group, named `<id>_<phase>_g<group>`. A phase is one measurement plan. The same plan ran on each group, in an order randomized separately for each.
 
@@ -67,19 +67,19 @@ The data has one directory per phase and VM group, named `<id>_<phase>_g<group>`
 The analysis needs Python 3 with `numpy`, `scipy` and `matplotlib`. Run from `experiments/`.
 
 ```bash
-python3 analysis/rerun_numbers.py --results results-revision --out <dir> --jobs 6
+python3 analysis/paper_numbers.py --results results --out <dir> --jobs 6
 ```
 
 writes `numbers.json` and `numbers.md` to `<dir>`: every case of every phase with its per-run values, its summary, the pairwise tests and the derived ratios.
 
 ```bash
-python3 analysis/figures/generate_all.py --results results-revision --out <dir> --jobs 6
+python3 analysis/figures/generate_all.py --results results --out <dir> --jobs 6
 ```
 
 writes each figure as PDF and PNG, plus a copy `Figure_<n>.pdf` named after its number in the paper. It reads the packet captures, so it takes about 20 minutes.
 
 ```bash
-python3 analysis/rerun_consistency.py --results results-revision --jobs 6
+python3 analysis/paper_consistency.py --results results --jobs 6
 ```
 
 compares cases that were measured in more than one phase.
@@ -105,7 +105,7 @@ runs the tests of the analysis code.
 | 11 | `fig_transport_limits.py` (`limit_sweep`) | `limits` |
 | 12 | `fig_transport_limits.py` (`model_collapse`) | `limits` |
 
-`generate_all.py` runs all of them. `rerun_data.py` loads the phases, and `style.py` and `strip_panels.py` hold the shared colours, labels and panel layout. The flow-control bounds of Figures 11 and 12 come from `analysis/limits_model.py`.
+`generate_all.py` runs all of them. `paper_data.py` loads the phases, and `style.py` and `strip_panels.py` hold the shared colours, labels and panel layout. The flow-control bounds of Figures 11 and 12 come from `analysis/limits_model.py`.
 
 ### Tables
 
@@ -118,7 +118,7 @@ runs the tests of the analysis code.
 
 ### Packet-level analyses
 
-These modules read the packet captures and the per-message traces. Each takes `--results results-revision`.
+These modules read the packet captures and the per-message traces. Each takes `--results results`.
 
 | Module in `analysis/` | Result in the paper |
 |---|---|

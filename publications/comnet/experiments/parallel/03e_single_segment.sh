@@ -54,7 +54,7 @@ if revision_phase "$PHASE"; then
         REVISION_BUILD_SHA="${REVISION_BUILD_SHA:-dry-run}"
     fi
     : "${REVISION_BUILD_SHA:?Set REVISION_BUILD_SHA to the sha256 of the revision mqttv5 build installed on broker, pub and sub}"
-    RESULTS_DIR="${RESULTS_OVERRIDE:-${ROOT_DIR}/results-revision}"
+    RESULTS_DIR="${RESULTS_OVERRIDE:-${ROOT_DIR}/results}"
     PLAN_RUNS="${RUNS_OVERRIDE:-$(python3 "${SCRIPT_DIR}/03e_plan.py" --group "$GROUP" --phase "$PHASE" --default-runs)}"
 fi
 case "$PHASE" in

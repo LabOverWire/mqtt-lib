@@ -11,7 +11,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
 import hold_wait
-import rerun_numbers
+import paper_numbers
 
 BROKERS = {
     "EMQX": ("emqx-control", "emqx-substreams", "emqx-substreams-wildcard"),
@@ -97,7 +97,7 @@ def summarise(results: Path, jobs=1):
         },
         "EMQX_against_mqtt5": {
             f"{loss}% loss": {
-                f"{left} against {right}": rerun_numbers.mann_whitney(
+                f"{left} against {right}": paper_numbers.mann_whitney(
                     runs[left, loss], runs[right, loss]
                 )[1]
                 for left in BROKERS["EMQX"]

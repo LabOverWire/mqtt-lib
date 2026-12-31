@@ -4,7 +4,7 @@ set -u
 GROUP="${1:?usage: $0 <group> <phase>[:runs] ...}"
 shift
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG_DIR="${SCRIPT_DIR}/../results-revision/campaign-logs"
+LOG_DIR="${SCRIPT_DIR}/../results/campaign-logs"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-8}"
 : "${REVISION_BUILD_SHA:?Set REVISION_BUILD_SHA}"
 : "${GCP_PROJECT:?Set GCP_PROJECT}"

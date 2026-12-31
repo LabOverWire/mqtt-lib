@@ -12,7 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
 import lost_packets
-import rerun_numbers
+import paper_numbers
 
 ARMS = {
     "TCP": "tcp",
@@ -35,7 +35,7 @@ BROKER_PORT = 14567
 DATA_BYTES = 200
 GROUP_GAP_NS = 2_000_000
 LATE_MS = 29.5
-WARMUP_NS = int(rerun_numbers.WARMUP_S * 1_000_000_000)
+WARMUP_NS = int(paper_numbers.WARMUP_S * 1_000_000_000)
 
 Message = collections.namedtuple("Message", "seq published_ns latency_ms")
 

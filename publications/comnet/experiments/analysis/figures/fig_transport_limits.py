@@ -14,7 +14,7 @@ from limits_model import (
     STREAM_CREDIT,
     STREAM_WINDOW,
 )
-from rerun_data import MissingData, find, interval, run
+from paper_data import MissingData, find, interval, run
 from style import (
     STRATEGY_COLORS,
     STRATEGY_LABELS,

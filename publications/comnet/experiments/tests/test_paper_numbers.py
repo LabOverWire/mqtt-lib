@@ -9,11 +9,11 @@ import pytest
 
 EXPERIMENTS = Path(__file__).resolve().parent.parent
 ANALYSIS = EXPERIMENTS / "analysis"
-SMOKE = EXPERIMENTS / "results-revision" / "smoke-rerun"
+SMOKE = EXPERIMENTS / "results" / "smoke-rerun"
 sys.path.insert(0, str(ANALYSIS))
 
-rerun_numbers = importlib.import_module("rerun_numbers")
-rerun_consistency = importlib.import_module("rerun_consistency")
+paper_numbers = importlib.import_module("paper_numbers")
+paper_consistency = importlib.import_module("paper_consistency")
 
 PARAM_HEADER = [
     "label",
@@ -226,7 +226,7 @@ def synthetic(tmp_path_factory):
     fixture.connection("01b_connlat_g1", "conn-tcp", 1, 50_000, 52_000)
     fixture.connection("01b_connlat_g1", "conn-tcp", 2, 54_000, 56_000)
     fixture.finish()
-    return root, rerun_numbers.collect(root)
+    return root, paper_numbers.collect(root)
 
 
 def cell(numbers, phase, cell_id):
@@ -285,7 +285,7 @@ def test_missing_run_is_reported_and_does_not_fail(synthetic):
     assert broken["n"] == 0 and broken["summary"] == {}
     assert broken["errors"][0]["label"] == "holref_router_quic-ppub_qos0_loss1pct_run1"
     assert "FileNotFoundError" in broken["errors"][0]["error"]
-    assert "could not be read" in rerun_numbers.markdown(numbers)
+    assert "could not be read" in paper_numbers.markdown(numbers)
 
 
 def test_unique_throughput_ratio_and_degradation(synthetic):
@@ -318,7 +318,7 @@ def test_unique_throughput_ratio_and_degradation(synthetic):
         ("tls qos=1 inflight=256", "tls qos=0 inflight=64", 0.5)
     ]
     saturated = "Runs the subscriber-saturation rule would exclude (1)"
-    assert saturated in rerun_numbers.markdown(numbers)
+    assert saturated in paper_numbers.markdown(numbers)
 
 
 def test_connection_latency_per_cell(synthetic):
@@ -333,7 +333,7 @@ def test_connection_latency_per_cell(synthetic):
 
 def test_consistency_lines_on_known_differences(synthetic):
     _, numbers = synthetic
-    lines = rerun_consistency.report(numbers)
+    lines = paper_consistency.report(numbers)
     text = "\n".join(lines)
     payload = next(
         line for line in lines if "holpayload 256 B" in line and " tcp " in line
@@ -358,7 +358,7 @@ def test_consistency_lines_on_known_differences(synthetic):
 
 def test_kruskal_wallis_over_the_series_of_the_reference_cell(synthetic):
     _, numbers = synthetic
-    series = [line for line in rerun_consistency.report(numbers) if "SERIES" in line]
+    series = [line for line in paper_consistency.report(numbers) if "SERIES" in line]
     assert series == [
         "SERIES reference cell p99 tcp loss 1%:"
         " holref QoS 0 n=3 median=61.00 ms"
@@ -376,7 +376,7 @@ def test_kruskal_wallis_adds_the_series_without_publish_jitter(tmp_path):
         fixture.hol("02r_holjitter_g1", "holjitter", "tcp", 1, run, p99, "jitter=0")
     fixture.hol("02r_holjitter_g1", "holjitter", "tcp", 1, 1, (90, 90), "jitter=250")
     fixture.finish()
-    lines = rerun_consistency.series_lines(rerun_numbers.collect(tmp_path))
+    lines = paper_consistency.series_lines(paper_numbers.collect(tmp_path))
     assert lines == [
         "SERIES reference cell p99 tcp loss 1% with holjitter jitter 0:"
         " holref QoS 0 n=3 median=61.00 ms"
@@ -399,20 +399,20 @@ def test_all_run_means_keep_the_runs_left_out_for_pacing(tmp_path):
             rate=1000,
         )
     fixture.finish()
-    numbers = rerun_numbers.collect(tmp_path)
+    numbers = paper_numbers.collect(tmp_path)
     summary = next(iter(numbers["phases"]["cleanrate"]["cells"].values()))["summary"]
     assert summary["unique"]["n"] == 1 and summary["unique"]["mean"] == 1000.0
     assert summary["unique_all_runs"]["n"] == 2
     assert summary["unique_all_runs"]["mean"] == 750.0
     assert len(summary["pacing_excluded"]) == 1
-    text = rerun_numbers.markdown(numbers)
+    text = paper_numbers.markdown(numbers)
     assert "**All runs, including those left out for pacing**" in text
     assert "| router quic-main rate=1000 | 0 | 2 | 750 ±3177 | - |" in text
 
 
 def test_all_run_table_is_absent_when_no_run_is_left_out(synthetic):
     _, numbers = synthetic
-    assert "All runs, including" not in rerun_numbers.markdown(numbers)
+    assert "All runs, including" not in paper_numbers.markdown(numbers)
 
 
 def run_script(name, *args):
@@ -428,28 +428,28 @@ def run_script(name, *args):
 def test_command_line_writes_both_files(synthetic, tmp_path):
     root, numbers = synthetic
     result = run_script(
-        "rerun_numbers.py", "--results", root, "--out", tmp_path, "--jobs", 2
+        "paper_numbers.py", "--results", root, "--out", tmp_path, "--jobs", 2
     )
     assert result.returncode == 0, result.stderr
     written = json.loads((tmp_path / "numbers.json").read_text())
     assert written["phases"].keys() == numbers["phases"].keys()
     assert written["phases"]["tput"] == numbers["phases"]["tput"]
     text = (tmp_path / "numbers.md").read_text()
-    for title, _ in rerun_numbers.SECTIONS:
+    for title, _ in paper_numbers.SECTIONS:
         assert f"## {title}" in text
     assert "## Experiment 4: single-connection limits\n\nNo data yet." in text
     assert (
         "| router tcp qos=0 | 1 | 3 | g1:2 g2:1 | 61.0 | 61.0 | 60.0 | 62.0 | 61.8 |"
         in text
     )
-    checked = run_script("rerun_consistency.py", "--numbers", tmp_path / "numbers.json")
+    checked = run_script("paper_consistency.py", "--numbers", tmp_path / "numbers.json")
     assert checked.returncode == 0, checked.stderr
-    assert checked.stdout.splitlines() == rerun_consistency.report(numbers)
+    assert checked.stdout.splitlines() == paper_consistency.report(numbers)
 
 
 @pytest.mark.skipif(not SMOKE.exists(), reason="smoke data is not in this checkout")
 def test_smoke_data_covers_every_cell_type(tmp_path):
-    result = run_script("rerun_numbers.py", "--results", SMOKE, "--out", tmp_path)
+    result = run_script("paper_numbers.py", "--results", SMOKE, "--out", tmp_path)
     assert result.returncode == 0, result.stderr
     numbers = json.loads((tmp_path / "numbers.json").read_text())
     manifests = {
@@ -500,7 +500,7 @@ def test_smoke_data_covers_every_cell_type(tmp_path):
     assert all(info["host_timeouts"] >= 0 for info in sampled.values())
     for entry in numbers["phases"]["holemqx"]["cells"].values():
         assert entry["summary"]["layout"] == {
-            "expected": rerun_numbers.EMQX_LAYOUT[entry["key"]["config"]],
+            "expected": paper_numbers.EMQX_LAYOUT[entry["key"]["config"]],
             "ok": 1,
             "checked": 1,
         }
@@ -518,7 +518,7 @@ def test_smoke_data_covers_every_cell_type(tmp_path):
         assert model["predicted"] == min(
             model["stream_bound"], model["connection_bound"]
         )
-        assert model["binding"] in rerun_numbers.limits_model.BINDING_LIMITS
+        assert model["binding"] in paper_numbers.limits_model.BINDING_LIMITS
         assert 0.7 < model["measured_over_predicted"] < 1.1
     latency = numbers["phases"]["connlat"]["cells"].values()
     assert all(
@@ -527,7 +527,7 @@ def test_smoke_data_covers_every_cell_type(tmp_path):
     )
     text = (tmp_path / "numbers.md").read_text()
     assert text.count("\n### ") == 12
-    checked = run_script("rerun_consistency.py", "--numbers", tmp_path / "numbers.json")
+    checked = run_script("paper_consistency.py", "--numbers", tmp_path / "numbers.json")
     assert checked.returncode == 0, checked.stderr
     assert checked.stdout.splitlines()[-1].startswith("SUMMARY PASS=")
     assert "NOTE tputmethod has no router mode" in checked.stdout
@@ -569,7 +569,7 @@ def test_burst_spread_is_the_gap_between_first_and_last_send_of_a_burst(tmp_path
             [1, 0, T0 + 5_000_020_000, 0],
         ],
     )
-    spread = rerun_numbers.burst_spread(trace)
+    spread = paper_numbers.burst_spread(trace)
     assert spread["bursts"] == 4
     assert spread["median_ms"] == pytest.approx(0.015)
     assert spread["max_ms"] == pytest.approx(0.03)
@@ -588,7 +588,7 @@ def test_burst_spread_of_a_case_is_summarised_and_printed(synthetic):
         "median_of_run_medians": 0.0,
         "max": 0.0,
     }
-    text = rerun_numbers.markdown(numbers)
+    text = paper_numbers.markdown(numbers)
     assert "**Spread of the scheduled send times within a burst**" in text
     assert "| router tcp qos=0 | 1 | 1 | 0.000 | 0.000 |" in text
 
@@ -600,13 +600,13 @@ def test_pairwise_test_on_co_delayed_topics():
             hol_cell("quic-ptopic", [2.0, 2.2, 2.4, 2.6]),
         ]
     )
-    rows = rerun_numbers.pairwise(cells, "K")
+    rows = paper_numbers.pairwise(cells, "K")
     assert len(rows) == 1
     row = rows[0]
     assert (row["a"], row["b"]) == ("quic-ctl", "quic-ptopic")
     assert (row["median_a"], row["median_b"]) == pytest.approx((5.3, 2.3))
     assert row["u"] == 16.0 and row["p"] == pytest.approx(2 / 70)
-    assert rerun_numbers.pairwise(cells) == []
+    assert paper_numbers.pairwise(cells) == []
 
 
 def test_adjacent_steps_compare_neighbouring_values_of_one_parameter():
@@ -619,7 +619,7 @@ def test_adjacent_steps_compare_neighbouring_values_of_one_parameter():
             hol_cell("tcp", [6.0, 6.1, 6.2], {"topics": "32", "holrate": "500"}),
         ]
     )
-    rows = rerun_numbers.adjacent_steps(cells)
+    rows = paper_numbers.adjacent_steps(cells)
     steps = [(r["arm"], r["varied"], r["low"], r["high"]) for r in rows]
     assert steps == [("quic-ppub", "topics", 2, 16), ("quic-ppub", "topics", 16, 32)]
     last = rows[1]
@@ -637,11 +637,11 @@ def test_tests_on_co_delayed_topics_are_printed():
             hol_cell("tcp", [6.0, 6.1, 6.2], {"topics": "32"}),
         ]
     )
-    pairs = rerun_numbers.pairwise_table(rerun_numbers.pairwise(cells, "K"), 2)
+    pairs = paper_numbers.pairwise_table(paper_numbers.pairwise(cells, "K"), 2)
     assert "| router loss=1 topics=32 | quic-ppub | tcp | 3 | 3 | 4.00 | 6.10 |" in (
         "\n".join(pairs)
     )
-    steps = rerun_numbers.adjacent_table(rerun_numbers.adjacent_steps(cells))
+    steps = paper_numbers.adjacent_table(paper_numbers.adjacent_steps(cells))
     assert (
         "| router quic-ppub | 1 | - | topics | 16 | 32 | 3 | 3 | 5.10 | 4.23 "
         "| 1.70 | 7.00 | 6.0 | 0.7 |" in steps
@@ -651,7 +651,7 @@ def test_tests_on_co_delayed_topics_are_printed():
 def test_wildcard_subscriber_of_per_topic_delivery_has_a_stream_per_topic(tmp_path):
     trace = tmp_path / "run_messages.csv"
     write_trace(trace, [[t, s, T0, 3 + 2 * t] for t in range(8) for s in range(3)])
-    layout = rerun_numbers.stream_layout(trace, "mqtt5-pertopic-wildcard", 8)
+    layout = paper_numbers.stream_layout(trace, "mqtt5-pertopic-wildcard", 8)
     assert layout == {
         "expected": "per-topic",
         "data_streams": 8,
@@ -659,5 +659,5 @@ def test_wildcard_subscriber_of_per_topic_delivery_has_a_stream_per_topic(tmp_pa
         "ok": True,
     }
     write_trace(trace, [[t, s, T0, 4] for t in range(8) for s in range(3)])
-    assert not rerun_numbers.stream_layout(trace, "mqtt5-pertopic-wildcard", 8)["ok"]
-    assert "emqxpackets" in rerun_numbers.LAYOUT_PHASES
+    assert not paper_numbers.stream_layout(trace, "mqtt5-pertopic-wildcard", 8)["ok"]
+    assert "emqxpackets" in paper_numbers.LAYOUT_PHASES

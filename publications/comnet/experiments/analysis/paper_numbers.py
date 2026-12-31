@@ -21,12 +21,12 @@ sys.path.insert(0, str(ANALYSIS / "figures"))
 
 excess = importlib.import_module("hol_excess_decomposition")
 limits_model = importlib.import_module("limits_model")
-revision_runs = importlib.import_module("revision_runs")
+run_records = importlib.import_module("run_records")
 accept = importlib.import_module("single_segment_accept")
 fold = importlib.import_module("single_segment_fold")
 tail_rto = importlib.import_module("tail_rto_correlation")
 
-DEFAULT_RESULTS = ANALYSIS.parent / "results-revision"
+DEFAULT_RESULTS = ANALYSIS.parent / "results"
 DIRECTORY = re.compile(r"^\d\d[a-z]_[a-z0-9_]+_g(\d+)$")
 RUN_SUFFIX = re.compile(r"_run(\d+)$")
 LABEL_PAYLOAD = re.compile(r"_p(\d+)_loss")
@@ -254,7 +254,7 @@ def hol_run(directory, label, key):
     config = load_json(path)["config"]
     messages = directory / f"{label}_messages.csv"
     traced = messages.exists()
-    summary = revision_runs.run_summary(path, with_order=traced)
+    summary = run_records.run_summary(path, with_order=traced)
     results = load_json(path)["results"]
     medians = [t["p50_us"] / 1000 for t in results["topics"] if t.get("p50_us")]
     record = {
@@ -1404,7 +1404,7 @@ def phase_markdown(phase, data):
 
 
 def markdown(numbers):
-    lines = ["# Rerun numbers", "", f"Source: `{numbers['results']}`", ""]
+    lines = ["# Numbers", "", f"Source: `{numbers['results']}`", ""]
     for title, phases in SECTIONS:
         lines += [f"## {title}", ""]
         present = [phase for phase in phases if phase in numbers["phases"]]

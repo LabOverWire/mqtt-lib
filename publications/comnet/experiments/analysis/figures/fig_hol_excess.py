@@ -4,7 +4,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 
 sys.path.insert(0, str(Path(__file__).parent))
-from rerun_data import HOL_ARMS, MissingData, find, interval, run
+from paper_data import HOL_ARMS, MissingData, find, interval, run
 from style import (
     TRANSPORT_COLORS,
     TRANSPORT_LABELS,

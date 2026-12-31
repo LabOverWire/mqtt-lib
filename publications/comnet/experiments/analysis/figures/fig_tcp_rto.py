@@ -5,7 +5,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
-from rerun_data import find, good_runs, run, values
+from paper_data import find, good_runs, run, values
 from style import TRANSPORT_COLORS, apply_style, save_figure
 
 PHASES = ("holrto", "holref")

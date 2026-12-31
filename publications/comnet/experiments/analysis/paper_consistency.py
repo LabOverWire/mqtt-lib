@@ -13,7 +13,7 @@ from scipy import stats
 ANALYSIS = Path(__file__).resolve().parent
 sys.path.insert(0, str(ANALYSIS))
 
-rerun_numbers = importlib.import_module("rerun_numbers")
+paper_numbers = importlib.import_module("paper_numbers")
 
 RELATIVE_LIMIT = 0.10
 P_LIMIT = 0.01
@@ -307,14 +307,14 @@ def report(numbers):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--results", type=Path, default=rerun_numbers.DEFAULT_RESULTS)
+    parser.add_argument("--results", type=Path, default=paper_numbers.DEFAULT_RESULTS)
     parser.add_argument("--numbers", type=Path)
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     args = parser.parse_args()
     if args.numbers:
         numbers = json.loads(args.numbers.read_text())
     else:
-        numbers = rerun_numbers.collect(args.results, args.jobs)
+        numbers = paper_numbers.collect(args.results, args.jobs)
     print("\n".join(report(numbers)))
 
 

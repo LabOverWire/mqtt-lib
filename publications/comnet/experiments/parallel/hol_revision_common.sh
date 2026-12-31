@@ -2,7 +2,7 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common_parallel.sh"
 
-RESULTS_DIR="${RESULTS_OVERRIDE:-${ROOT_DIR}/results-revision}"
+RESULTS_DIR="${RESULTS_OVERRIDE:-${ROOT_DIR}/results}"
 python3 -I "${SCRIPT_DIR}/results_guard.py" "$RESULTS_DIR" "${ROOT_DIR}/results-v5"
 mkdir -p "$RESULTS_DIR"
 RUNS_PER_DATAPOINT="${RUNS_OVERRIDE:-15}"

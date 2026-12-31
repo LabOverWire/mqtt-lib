@@ -6,7 +6,7 @@ import numpy as np
 from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
 
 sys.path.insert(0, str(Path(__file__).parent))
-from rerun_data import MissingData, find, interval, run
+from paper_data import MissingData, find, interval, run
 from style import (
     THROUGHPUT_COLORS,
     THROUGHPUT_LABELS,
