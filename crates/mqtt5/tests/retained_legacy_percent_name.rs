@@ -212,3 +212,124 @@ async fn undecodable_name_that_is_not_the_old_name_of_its_topic_is_skipped() {
         ]
     );
 }
+
+#[tokio::test]
+async fn legacy_percent_name_in_another_letter_case_is_served_under_its_topic() {
+    let dir = tempfile::tempdir().expect("dir");
+    let retained_dir = write_legacy(
+        dir.path(),
+        &[("Sale_slash_50%off.json", "sale/50%off", "deal")],
+    );
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    let all = served(&backend).await;
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(all, pairs(&[SERVED[2]]));
+    assert_eq!(names(&retained_dir), vec!["sale%2F50%25off.json"]);
+}
+
+#[tokio::test]
+async fn store_opened_by_a_version_3_release_serves_its_legacy_percent_files() {
+    let dir = tempfile::tempdir().expect("dir");
+    let retained_dir = write_legacy(
+        dir.path(),
+        &[
+            LEGACY_FILES[0],
+            LEGACY_FILES[1],
+            ("plain%2F50off.json", "plain/50off", "control"),
+        ],
+    );
+    std::fs::write(dir.path().join(".storage_version"), "3").expect("version");
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    let all = served(&backend).await;
+    let one = single(&backend, "sale/50%off").await;
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(all, pairs(&SERVED[..3]));
+    assert_eq!(one.as_deref(), Some("deal"));
+    assert_eq!(
+        names(&retained_dir),
+        vec![
+            "plain%2F50off.json",
+            "rate%2F100%25.json",
+            "sale%2F50%25off.json"
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".storage_version")).expect("version"),
+        "3"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_leaves_a_corrupt_undecodable_name_alone_after_a_complete_migration() {
+    let dir = tempfile::tempdir().expect("dir");
+    let retained_dir = write_legacy(dir.path(), &[]);
+    std::fs::write(dir.path().join(".storage_version"), "3").expect("version");
+    std::fs::write(retained_dir.join("bad%zz.json"), b"not json").expect("write");
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    backend.cleanup_expired().await.expect("cleanup");
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(names(&retained_dir), vec!["bad%zz.json"]);
+}
+
+#[cfg(unix)]
+async fn outcomes_with_unreadable_waiting_copy(
+    legacy_name: &str,
+    topic: &str,
+    current_name: &str,
+) -> (bool, bool, bool, Vec<(String, String)>) {
+    let dir = tempfile::tempdir().expect("dir");
+    let retained_dir = dir.path().join("retained");
+    std::fs::create_dir_all(&retained_dir).expect("retained dir");
+    std::fs::write(dir.path().join(".storage_version"), "1").expect("version");
+    let mut old = retained(topic, "old");
+    old.stored_at_secs -= 60;
+    std::fs::write(
+        retained_dir.join(legacy_name),
+        serde_json::to_vec(&old).expect("json"),
+    )
+    .expect("write");
+    std::fs::create_dir(retained_dir.join(current_name)).expect("blocker");
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    std::fs::remove_dir(retained_dir.join(current_name)).expect("unblock");
+    std::fs::write(
+        retained_dir.join(current_name),
+        serde_json::to_vec(&retained(topic, "current")).expect("json"),
+    )
+    .expect("write current");
+    let waiting = retained_dir.join(".migrating").join(legacy_name);
+    let unreadable = Mode::set(&waiting, 0o000, 0o644);
+    let get_failed = backend.get_retained_message(topic).await.is_err();
+    let filtered = served(&backend).await;
+    let store_failed = backend
+        .store_retained_message(topic, retained(topic, "new"))
+        .await
+        .is_err();
+    let remove_failed = backend.remove_retained_message(topic).await.is_err();
+    drop(unreadable);
+    backend.shutdown().await.expect("shutdown");
+    (get_failed, store_failed, remove_failed, filtered)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_waiting_legacy_copy_without_percent_blocks_its_topic() {
+    let outcome = outcomes_with_unreadable_waiting_copy(
+        "plain_slash_50off.json",
+        "plain/50off",
+        "plain%2F50off.json",
+    )
+    .await;
+    assert_eq!(outcome, (true, true, true, Vec::new()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_waiting_legacy_copy_with_percent_blocks_its_topic() {
+    let outcome = outcomes_with_unreadable_waiting_copy(
+        "sale_slash_50%off.json",
+        "sale/50%off",
+        "sale%2F50%25off.json",
+    )
+    .await;
+    assert_eq!(outcome, (true, true, true, Vec::new()));
+}
