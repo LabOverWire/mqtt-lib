@@ -26,7 +26,7 @@ Most tests require only a TCP listener. The counts below show how many tests gat
 | Shared subscriptions | 13 |
 | WebSocket | 3 |
 | Assigned client IDs | 2 |
-| Clients publishing to `$SYS` | 1 |
+| Clients publishing to `$`-prefixed topics | 1 |
 | Broker publishes its own `$SYS` topics | 1 |
 
 ## Mosquitto 2.x

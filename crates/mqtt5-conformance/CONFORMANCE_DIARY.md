@@ -64,6 +64,14 @@
 
 **Results**: conformance lib 356 passed (251 broker, 105 client), `manifest_load` 13 passed, integration files pass; `conf_client_d` 11 passed. fmt and the workspace pedantic clippy run are clean.
 
+### Explicit `$` prefix test off `$SYS` (2026-12-30)
+
+**Trigger**: #246. The broker now refuses client publishes and wills on `$SYS` and `$SYS/...` by default (as an authorization denial; `allow_client_sys_publish` turns this off), following the MQTT 5 §4.7.2 SHOULD for topics the server reserves. Other `$` topics stay open to clients, because embedders such as MQDB take client requests on their own `$` topics.
+
+`dollar_topics_matched_by_explicit_prefix` (MQTT-4.5.0-1) published on `$SYS/conformance/<id>` and failed against our broker once that was refused. It now publishes on `$conformance/<id>` and subscribes to `$conformance/#`, which still needs `dollar_sys_publish` (the capability means clients may publish to `$`-prefixed topics), so the in-process fixture, `external-mqtt5.toml` and the full-broker profile keep declaring it. MQTT-4.7.2-1 is unchanged: it uses the broker's own `$SYS` messages under `sys_topics_published`.
+
+`BROKER_SETUP.md` listed the test gated on `dollar_sys_publish` as "Clients publishing to `$SYS`". The row now reads "Clients publishing to `$`-prefixed topics", matching the README and the fixtures.
+
 ### Capability flags as `Support` (2026-12-27)
 
 **Trigger**: #312, `#[allow(clippy::struct_excessive_bools)]` on `Capabilities` and `TransportSupport`.
