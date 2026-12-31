@@ -2070,7 +2070,7 @@ level = "Must"
 applies_to = "Both"
 text = "The multi-level wildcard character (#) MUST be specified either on its own or following a topic level separator. In either case it MUST be the last character specified in the Topic Filter."
 status = "Tested"
-test_names = ["multi_level_wildcard_must_be_last", "multi_level_wildcard_must_be_full_level", "valid_wildcard_filters_accepted"]
+test_names = ["multi_level_wildcard_must_be_last", "multi_level_wildcard_must_be_full_level", "valid_wildcard_filters_accepted", "client_sends_no_misplaced_multi_level_wildcard"]
 
 [[sections."4.7".statements]]
 id = "MQTT-4.7.1-2"
@@ -2078,7 +2078,7 @@ level = "Must"
 applies_to = "Both"
 text = "The single-level wildcard (+) can be used at any level in the Topic Filter, including first and last levels. Where it is used, it MUST occupy an entire level of the filter."
 status = "Tested"
-test_names = ["single_level_wildcard_must_be_full_level", "valid_wildcard_filters_accepted"]
+test_names = ["single_level_wildcard_must_be_full_level", "valid_wildcard_filters_accepted", "client_sends_no_partial_level_single_level_wildcard"]
 
 [[sections."4.7".statements]]
 id = "MQTT-4.7.2-1"
@@ -2094,7 +2094,7 @@ level = "Must"
 applies_to = "Both"
 text = "All Topic Names and Topic Filters MUST be at least one character long."
 status = "Tested"
-test_names = ["topic_filter_must_not_be_empty", "publish_topic_must_not_be_empty_without_alias"]
+test_names = ["topic_filter_must_not_be_empty", "publish_topic_must_not_be_empty_without_alias", "client_sends_no_empty_topic_or_filter"]
 
 [[sections."4.7".statements]]
 id = "MQTT-4.7.3-2"
@@ -2102,7 +2102,7 @@ level = "Must"
 applies_to = "Both"
 text = "Topic Names and Topic Filters MUST NOT include the null character (Unicode U+0000)."
 status = "Tested"
-test_names = ["null_char_in_topic_name_rejected"]
+test_names = ["null_char_in_topic_name_rejected", "client_sends_no_null_character_in_topic_or_filter"]
 
 # ===========================================================================
 # Section 4.8 — Subscriptions (Shared Subscriptions)
@@ -2114,15 +2114,15 @@ level = "MustNot"
 applies_to = "Both"
 text = "The wildcard characters can be used in Topic Filters, but MUST NOT be used within a Topic Name"
 status = "Tested"
-test_names = ["publish_topic_must_not_contain_wildcards"]
+test_names = ["publish_topic_must_not_contain_wildcards", "client_sends_no_wildcard_in_topic_name"]
 
 [[sections."4.7".statements]]
 id = "MQTT-4.7.3-3"
 level = "MustNot"
 applies_to = "Both"
 text = "Topic Names and Topic Filters are UTF-8 Encoded Strings; they MUST NOT encode to more than 65,535 bytes"
-status = "Untested"
-test_names = []
+status = "Tested"
+test_names = ["client_sends_no_topic_or_filter_over_65535_bytes"]
 
 [[sections."4.7".statements]]
 id = "MQTT-4.7.3-4"
@@ -2147,7 +2147,7 @@ level = "Must"
 applies_to = "Both"
 text = "A Shared Subscription's Topic Filter MUST start with $share/ and MUST contain a ShareName that is at least one character long."
 status = "Tested"
-test_names = ["shared_sub_valid_format_accepted"]
+test_names = ["shared_sub_valid_format_accepted", "client_sends_no_shared_subscription_without_share_name"]
 
 [[sections."4.8".statements]]
 id = "MQTT-4.8.2-2"
@@ -2155,7 +2155,7 @@ level = "Must"
 applies_to = "Both"
 text = "The ShareName MUST NOT contain the characters /, + or #."
 status = "Tested"
-test_names = ["shared_sub_share_name_with_wildcard_rejected", "shared_sub_incomplete_format_rejected"]
+test_names = ["shared_sub_share_name_with_wildcard_rejected", "shared_sub_incomplete_format_rejected", "client_sends_no_malformed_share_name"]
 
 [[sections."4.8".statements]]
 id = "MQTT-4.8.2-3"
@@ -2205,7 +2205,7 @@ level = "Must"
 applies_to = "Both"
 text = "The Client or Server MUST set its initial send quota to a non-zero value not exceeding the Receive Maximum"
 status = "Tested"
-test_names = ["flow_control_quota_enforced", "deferred_qos2_slot_held_until_pubcomp", "receive_maximum_limits_outbound_publishes", "send_quota_reinitialized_on_new_connection"]
+test_names = ["flow_control_quota_enforced", "deferred_qos2_slot_held_until_pubcomp", "receive_maximum_limits_outbound_publishes", "send_quota_reinitialized_on_new_connection", "initial_send_quota_is_non_zero_and_within_receive_maximum"]
 
 [[sections."4.9".statements]]
 id = "MQTT-4.9.0-2"
@@ -2213,7 +2213,7 @@ level = "MustNot"
 applies_to = "Both"
 text = "Each time the Client or Server sends a PUBLISH packet at QoS > 0, it decrements the send quota. If the send quota reaches zero, the Client or Server MUST NOT send any more PUBLISH packets with QoS > 0."
 status = "Tested"
-test_names = ["flow_control_quota_enforced", "deferred_qos2_slot_held_until_pubcomp", "receive_maximum_limits_outbound_publishes", "session_resume_with_smaller_receive_maximum"]
+test_names = ["flow_control_quota_enforced", "deferred_qos2_slot_held_until_pubcomp", "receive_maximum_limits_outbound_publishes", "session_resume_with_smaller_receive_maximum", "queued_messages_flushed_within_server_receive_maximum", "initial_send_quota_is_non_zero_and_within_receive_maximum", "other_packets_processed_at_zero_send_quota"]
 
 [[sections."4.9".statements]]
 id = "MQTT-4.9.0-3"
@@ -2221,7 +2221,7 @@ level = "Must"
 applies_to = "Both"
 text = "The Client and Server MUST continue to process and respond to all other MQTT Control Packets even if the quota is zero"
 status = "Tested"
-test_names = ["flow_control_other_packets_at_zero_quota", "deferred_qos2_zero_quota_still_serves_control_plane"]
+test_names = ["flow_control_other_packets_at_zero_quota", "deferred_qos2_zero_quota_still_serves_control_plane", "other_packets_processed_at_zero_send_quota"]
 
 # ===========================================================================
 # Section 4.12 -- Enhanced Authentication
@@ -2253,9 +2253,9 @@ id = "MQTT-4.12.0-3"
 level = "Must"
 applies_to = "Both"
 text = "This packet MUST contain a Reason Code of 0x18 (Continue authentication)"
-status = "Untested"
-test_names = []
-note = "Cited test(s) are not in the conformance registry and never execute under the CLI: auth_continue_has_correct_reason_code. Most exist in tests/ as plain tokio tests needing a per-test fixture the shared SutHandle cannot provide"
+status = "Tested"
+test_names = ["connect_challenge_answered_with_0x18_and_connect_method", "reauthentication_uses_0x19_and_original_method"]
+note = "Client side only. The Server half is tested outside the registry, by the plain test auth_continue_has_correct_reason_code"
 
 [[sections."4.12".statements]]
 id = "MQTT-4.12.0-4"
@@ -2271,9 +2271,9 @@ id = "MQTT-4.12.0-5"
 level = "Must"
 applies_to = "Both"
 text = "If the initial CONNECT packet included an Authentication Method property then all AUTH packets, and any successful CONNACK packet MUST include an Authentication Method Property with the same value as in the CONNECT packet"
-status = "Untested"
-test_names = []
-note = "Cited test(s) are not in the conformance registry and never execute under the CLI: auth_method_consistent_in_flow. Most exist in tests/ as plain tokio tests needing a per-test fixture the shared SutHandle cannot provide"
+status = "Tested"
+test_names = ["connect_challenge_answered_with_0x18_and_connect_method", "client_auth_keeps_connect_method", "reauthentication_uses_0x19_and_original_method"]
+note = "Client side only: the AUTH packets the Client sends. The Server half is tested outside the registry, by the plain test auth_method_consistent_in_flow"
 
 [[sections."4.12".statements]]
 id = "MQTT-4.12.0-6"
@@ -2289,16 +2289,15 @@ level = "MustNot"
 applies_to = "Both"
 text = "If the Client does not include an Authentication Method in the CONNECT, the Client MUST NOT send an AUTH packet to the Server"
 status = "Tested"
-test_names = ["unsolicited_auth_rejected"]
+test_names = ["unsolicited_auth_rejected", "no_auth_sent_without_authentication_method", "no_auth_answer_without_announced_method_during_connect", "no_auth_answer_without_announced_method_after_connack"]
 
 [[sections."4.12".statements]]
 id = "MQTT-4.12.1-1"
 level = "Must"
 applies_to = "Client"
 text = "If the Client supplied an Authentication Method in the CONNECT packet it can initiate a re-authentication at any time after receiving a CONNACK. It does this by sending an AUTH packet with a Reason Code of 0x19 (Re-authentication). The Client MUST set the Authentication Method to the same value as the Authentication Method originally used to authenticate the Network Connection."
-status = "NotApplicable"
-test_names = []
-note = "Client-side behavior"
+status = "Tested"
+test_names = ["reauthentication_uses_0x19_and_original_method"]
 
 [[sections."4.12".statements]]
 id = "MQTT-4.12.1-2"
@@ -2306,7 +2305,7 @@ level = "Must"
 applies_to = "Both"
 text = "If the re-authentication fails, the Client or Server SHOULD send DISCONNECT with an appropriate Reason Code and MUST close the Network Connection."
 status = "Tested"
-test_names = ["reauthentication_uses_auth_and_disconnect_reason_codes"]
+test_names = ["reauthentication_uses_auth_and_disconnect_reason_codes", "disconnect_during_reauthentication_closes_connection", "failed_reauthentication_closes_connection"]
 note = "Client side only: a re-authentication the Client aborts must close the Network Connection. The Server half is tested outside the registry, by plain tests including reauth_failure_disconnects"
 
 # ===========================================================================
@@ -2331,7 +2330,7 @@ level = "Must"
 applies_to = "Both"
 text = "The CONNACK and DISCONNECT packets allow a Reason Code of 0x80 or greater to indicate that the Network Connection will be closed. If a Reason Code of 0x80 or greater is specified, then the Network Connection MUST be closed whether or not the CONNACK or DISCONNECT is sent."
 status = "Tested"
-test_names = ["protocol_error_disconnect_closes_connection", "reason_string_on_puback_with_problem_information_0_disconnects", "user_property_on_suback_with_problem_information_0_disconnects", "reason_string_on_reauth_with_problem_information_0_disconnects", "network_connection_closed_after_malformed_packet"]
+test_names = ["protocol_error_disconnect_closes_connection", "reason_string_on_puback_with_problem_information_0_disconnects", "user_property_on_suback_with_problem_information_0_disconnects", "reason_string_on_reauth_with_problem_information_0_disconnects", "network_connection_closed_after_malformed_packet", "network_connection_closed_after_refusing_connack", "network_connection_closed_after_server_disconnect", "network_connection_closed_after_server_disconnect_while_reconnecting", "connack_failure_during_authentication_closes_connection", "disconnect_during_reauthentication_closes_connection"]
 
 # ===========================================================================
 # Section 6.0 -- Using WebSocket as a Network Transport
