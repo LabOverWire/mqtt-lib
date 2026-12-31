@@ -563,6 +563,7 @@ config.sharedSubscriptionAvailable = true;      // default: true
 config.serverKeepAliveSecs = 120;               // default: null (use client value)
 config.allowAnonymous = false;                  // default: false
 config.maxOutboundRatePerClient = 0;            // default: 0 (unlimited)
+config.allowClientSysPublish = false;           // default: false (client PUBLISH and wills on $SYS refused)
 
 config.changeOnlyDeliveryEnabled = true;
 config.addChangeOnlyDeliveryPattern('sensors/#');

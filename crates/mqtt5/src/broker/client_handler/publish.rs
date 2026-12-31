@@ -26,6 +26,10 @@ use crate::broker::router::RoutableMessage;
 
 use super::{write_until_stalled, ClientHandler, InflightPublish, WRITE_BATCH_BYTES};
 
+pub(super) fn refuses_sys_topic(allow_client_sys_publish: bool, topic: &str) -> bool {
+    !allow_client_sys_publish && (topic == "$SYS" || topic.starts_with("$SYS/"))
+}
+
 fn acknowledged_packet_id(publish: &PublishPacket) -> Result<u16> {
     publish.packet_id.ok_or_else(|| {
         MqttError::ProtocolError("PUBLISH with QoS above 0 has no packet identifier".to_string())
@@ -85,13 +89,15 @@ impl ClientHandler {
         let payload_size = publish.payload.len();
         self.stats.publish_received(payload_size);
 
-        let authorized = self
-            .auth_provider
-            .authorize_publish(
-                Identity::new(&client_id, self.user_id.as_deref()).with_roles(&self.roles),
-                &publish.topic_name,
-            )
-            .await;
+        let authorized =
+            !refuses_sys_topic(self.config.allow_client_sys_publish, &publish.topic_name)
+                && self
+                    .auth_provider
+                    .authorize_publish(
+                        Identity::new(&client_id, self.user_id.as_deref()).with_roles(&self.roles),
+                        &publish.topic_name,
+                    )
+                    .await;
 
         if !authorized {
             warn!(

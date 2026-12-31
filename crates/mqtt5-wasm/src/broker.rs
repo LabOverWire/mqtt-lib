@@ -51,6 +51,7 @@ pub struct WasmBrokerConfig {
     max_bandwidth_per_client: u64,
     load_balancer_backends: Vec<String>,
     session_sweep_interval_secs: u32,
+    allow_client_sys_publish: bool,
 }
 
 #[wasm_bindgen(js_class = "BrokerConfig")]
@@ -79,6 +80,7 @@ impl WasmBrokerConfig {
             max_bandwidth_per_client: 0,
             load_balancer_backends: Vec::new(),
             session_sweep_interval_secs: 3600,
+            allow_client_sys_publish: false,
         }
     }
 
@@ -192,6 +194,11 @@ impl WasmBrokerConfig {
         self.session_sweep_interval_secs = value;
     }
 
+    #[wasm_bindgen(setter, js_name = "allowClientSysPublish")]
+    pub fn set_allow_client_sys_publish(&mut self, value: bool) {
+        self.allow_client_sys_publish = value;
+    }
+
     fn into_broker_config(self) -> BrokerConfig {
         let mut config = BrokerConfig {
             max_clients: self.max_clients as usize,
@@ -226,6 +233,7 @@ impl WasmBrokerConfig {
             } else {
                 Some(LoadBalancerConfig::new(self.load_balancer_backends))
             },
+            allow_client_sys_publish: self.allow_client_sys_publish,
             ..Default::default()
         };
         config.storage_config.cleanup_interval =
@@ -255,6 +263,7 @@ impl WasmBrokerConfig {
         self.max_bandwidth_per_client.hash(&mut hasher);
         self.load_balancer_backends.hash(&mut hasher);
         self.session_sweep_interval_secs.hash(&mut hasher);
+        self.allow_client_sys_publish.hash(&mut hasher);
         hasher.finish()
     }
 }

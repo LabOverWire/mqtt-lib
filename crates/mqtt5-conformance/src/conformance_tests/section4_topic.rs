@@ -203,8 +203,9 @@ async fn dollar_topics_not_matched_by_root_wildcards(sut: SutHandle) {
     .await;
 }
 
-/// `[MQTT-4.5.0-1]` On a broker that allows publishing to `$SYS`, a
-/// subscription to `$SYS/#` must receive a message published under `$SYS`.
+/// `[MQTT-4.5.0-1]` On a broker that lets clients publish to `$`-prefixed
+/// topics, a subscription to `$conformance/#` must receive a message
+/// published under `$conformance`.
 #[conformance_test(
     ids = ["MQTT-4.5.0-1"],
     requires = ["transport.tcp", "dollar_sys_publish"],
@@ -213,9 +214,9 @@ async fn dollar_topics_matched_by_explicit_prefix(sut: SutHandle) {
     let subscriber = TestClient::connect_with_prefix(&sut, "dollar-explicit")
         .await
         .unwrap();
-    let sys_topic = format!("$SYS/conformance/{}", unique_client_id("explicit"));
+    let dollar_topic = format!("$conformance/{}", unique_client_id("explicit"));
     let subscription = subscriber
-        .subscribe("$SYS/#", SubscribeOptions::default())
+        .subscribe("$conformance/#", SubscribeOptions::default())
         .await
         .expect("subscribe failed");
 
@@ -224,7 +225,7 @@ async fn dollar_topics_matched_by_explicit_prefix(sut: SutHandle) {
     let publisher = TestClient::connect_with_prefix(&sut, "dollar-explpub")
         .await
         .unwrap();
-    publisher.publish(&sys_topic, b"payload").await.unwrap();
+    publisher.publish(&dollar_topic, b"payload").await.unwrap();
 
     subscription.wait_for_messages(1, TIMEOUT).await;
 
@@ -233,8 +234,8 @@ async fn dollar_topics_matched_by_explicit_prefix(sut: SutHandle) {
     let msgs = subscription.snapshot();
     let found = msgs
         .iter()
-        .find(|m| m.topic == sys_topic)
-        .expect("$SYS/# must match the $SYS publish");
+        .find(|m| m.topic == dollar_topic)
+        .expect("$conformance/# must match the $conformance publish");
     assert_eq!(found.payload, b"payload");
 }
 
