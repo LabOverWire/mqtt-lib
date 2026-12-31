@@ -756,17 +756,36 @@ impl FileBackend {
         })
     }
 
+    fn legacy_file_stem(topic: &str) -> String {
+        topic
+            .replace('/', "_slash_")
+            .replace('+', "_plus_")
+            .replace('#', "_hash_")
+            .replace('$', "_dollar_")
+    }
+
+    fn held_topic(message: Option<&RetainedMessage>, name_path: &Path) -> Option<String> {
+        let held = message
+            .map(|message| &message.topic)
+            .filter(|topic| is_valid_topic_name(topic));
+        let stem = name_path.file_stem().and_then(|stem| stem.to_str());
+        match held {
+            Some(topic) if stem == Some(Self::legacy_file_stem(topic).as_str()) => {
+                Some(topic.clone())
+            }
+            held => {
+                let named_topic = Self::retained_topic(name_path)?;
+                Some(held.cloned().unwrap_or(named_topic))
+            }
+        }
+    }
+
     fn migrated_topic(
         content_path: &Path,
         name_path: &Path,
     ) -> Option<(String, Option<RetainedMessage>)> {
-        let named_topic = Self::retained_topic(name_path)?;
         let stored = Self::stored_retained_message(content_path);
-        let topic = stored
-            .as_ref()
-            .map(|message| message.topic.clone())
-            .filter(|topic| is_valid_topic_name(topic))
-            .unwrap_or(named_topic);
+        let topic = Self::held_topic(stored.as_ref(), name_path)?;
         Some((topic, stored))
     }
 
@@ -1160,18 +1179,11 @@ impl FileBackend {
     }
 
     async fn read_unmigrated(&self, path: &Path) -> Result<Option<(String, RetainedMessage)>> {
-        let Some(named_topic) = Self::retained_topic(path) else {
-            return Ok(None);
-        };
         Ok(self
             .read_retained(path.to_path_buf())
             .await?
-            .map(|message| {
-                let topic = Some(&message.topic)
-                    .filter(|topic| is_valid_topic_name(topic))
-                    .cloned()
-                    .unwrap_or(named_topic);
-                (topic, message)
+            .and_then(|message| {
+                Self::held_topic(Some(&message), path).map(|topic| (topic, message))
             }))
     }
 
@@ -1206,7 +1218,7 @@ impl FileBackend {
             if stem.is_some_and(|stem| {
                 !stem.starts_with('~')
                     && Self::filename_to_topic(stem)
-                        .is_some_and(|topic| Self::retained_file_stem(&topic) != stem)
+                        .is_none_or(|topic| Self::retained_file_stem(&topic) != stem)
             }) {
                 unmigrated.push(path);
             }
