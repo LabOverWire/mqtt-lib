@@ -126,6 +126,7 @@ These modules read the packet captures and the per-message traces. Each takes `-
 | `loss_groups.py` | Share of loss bursts that delayed one topic with per-publish streams |
 | `send_holds.py` | Bursts that the broker held while the congestion window was full |
 | `hold_wait.py` | Split of the mean latency into hold and wait under publish jitter (Figure 7) |
+| `round_pacing.py` | Packet groups of each publish round in the `holgrid` captures and late messages of `holpayload` on the clean link (Experiment 2, payload size) |
 | `spike_threshold.py` | Co-delayed topics with a lower spike threshold (Threats to Validity) |
 
 ## Running the measurements
