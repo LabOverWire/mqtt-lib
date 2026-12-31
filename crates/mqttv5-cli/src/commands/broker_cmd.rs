@@ -21,6 +21,10 @@ fn parse_jwks_refresh_secs(s: &str) -> Result<u64, String> {
     }
 }
 
+fn jwks_cache_ttl_secs(refresh_secs: u64) -> u64 {
+    refresh_secs.saturating_mul(24).min(MAX_JWKS_REFRESH_SECS)
+}
+
 fn parse_storage_backend(
     s: &str,
 ) -> std::result::Result<mqtt5::broker::config::StorageBackend, String> {
@@ -847,7 +851,7 @@ fn build_federated_jwt_config(
             uri: jwks_issuer.uri.to_string(),
             fallback_key_file: jwks_issuer.fallback_key.to_path_buf(),
             refresh_interval_secs: cmd.jwt_jwks_refresh,
-            cache_ttl_secs: cmd.jwt_jwks_refresh * 24,
+            cache_ttl_secs: jwks_cache_ttl_secs(cmd.jwt_jwks_refresh),
         },
     )
     .with_auth_mode(auth_mode)
@@ -1197,7 +1201,46 @@ async fn load_config_from_file(config_path: &Path) -> Result<BrokerConfig> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_jwks_refresh_secs, MAX_JWKS_REFRESH_SECS};
+    use super::{jwks_cache_ttl_secs, parse_jwks_refresh_secs, MAX_JWKS_REFRESH_SECS};
+    use mqtt5::broker::auth_mechanisms::FederatedJwtAuthProvider;
+    use mqtt5::broker::config::{JwtIssuerConfig, JwtKeySource};
+    use std::path::PathBuf;
+
+    #[test]
+    fn jwks_cache_ttl_is_a_day_per_refresh_hour_capped_at_one_year() {
+        assert_eq!(jwks_cache_ttl_secs(3600), 86_400);
+        assert_eq!(
+            jwks_cache_ttl_secs(MAX_JWKS_REFRESH_SECS / 24),
+            MAX_JWKS_REFRESH_SECS
+        );
+        assert_eq!(
+            jwks_cache_ttl_secs(MAX_JWKS_REFRESH_SECS),
+            MAX_JWKS_REFRESH_SECS
+        );
+    }
+
+    #[test]
+    fn every_accepted_jwks_refresh_builds_a_federated_provider() {
+        for refresh in [
+            1,
+            3600,
+            MAX_JWKS_REFRESH_SECS / 24 + 1,
+            MAX_JWKS_REFRESH_SECS,
+        ] {
+            let issuer = JwtIssuerConfig::new(
+                "cli-issuer",
+                "https://issuer.test",
+                JwtKeySource::Jwks {
+                    uri: "https://127.0.0.1:32491/jwks".to_string(),
+                    fallback_key_file: PathBuf::from("missing-fallback.pem"),
+                    refresh_interval_secs: refresh,
+                    cache_ttl_secs: jwks_cache_ttl_secs(refresh),
+                },
+            );
+            let provider = FederatedJwtAuthProvider::new(vec![issuer]);
+            assert!(provider.is_ok(), "refresh {refresh}s was rejected");
+        }
+    }
 
     #[test]
     fn jwks_refresh_accepts_one_second_to_one_year() {

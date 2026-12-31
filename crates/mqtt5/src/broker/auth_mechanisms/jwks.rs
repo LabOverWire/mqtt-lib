@@ -3,7 +3,6 @@ use http_body_util::BodyExt;
 use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use ring::signature;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,7 +22,21 @@ pub struct JwkKey {
 struct CachedKeySet {
     keys: Vec<JwkKey>,
     fetched_at: Instant,
-    expires_at: Instant,
+    ttl: Duration,
+}
+
+impl CachedKeySet {
+    fn new(keys: Vec<JwkKey>, ttl: Duration) -> Self {
+        Self {
+            keys,
+            fetched_at: Instant::now(),
+            ttl,
+        }
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.fetched_at.elapsed() < self.ttl
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +102,28 @@ pub struct JwksEndpointConfig {
     pub request_timeout: Duration,
 }
 
+const MAX_JWKS_INTERVAL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+impl JwksEndpointConfig {
+    fn validate(&self) -> crate::error::Result<()> {
+        if self.refresh_interval < Duration::from_secs(1)
+            || self.refresh_interval > MAX_JWKS_INTERVAL
+        {
+            return Err(crate::error::MqttError::Configuration(format!(
+                "JWKS refresh interval for issuer {} must be between 1 second and 365 days, got {:?}",
+                self.issuer, self.refresh_interval
+            )));
+        }
+        if self.cache_ttl > MAX_JWKS_INTERVAL {
+            return Err(crate::error::MqttError::Configuration(format!(
+                "JWKS cache TTL for issuer {} must be at most 365 days, got {:?}",
+                self.issuer, self.cache_ttl
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Default for JwksEndpointConfig {
     fn default() -> Self {
         Self {
@@ -120,8 +155,16 @@ impl JwksCache {
         }
     }
 
-    pub fn add_endpoint(&mut self, config: JwksEndpointConfig) {
+    /// Adds a JWKS endpoint to refresh and cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error if the refresh interval is not between 1 second and
+    /// 365 days, or if the cache TTL is longer than 365 days.
+    pub fn add_endpoint(&mut self, config: JwksEndpointConfig) -> crate::error::Result<()> {
+        config.validate()?;
         self.endpoints.push(config);
+        Ok(())
     }
 
     /// Performs initial JWKS fetch for all configured endpoints.
@@ -134,15 +177,10 @@ impl JwksCache {
         for endpoint in &self.endpoints {
             match self.fetch_jwks_from_endpoint(endpoint).await {
                 Ok(keys) => {
-                    let cache_entry = CachedKeySet {
-                        keys,
-                        fetched_at: Instant::now(),
-                        expires_at: Instant::now() + endpoint.cache_ttl,
-                    };
-                    self.keys
-                        .write()
-                        .await
-                        .insert(endpoint.issuer.clone(), cache_entry);
+                    self.keys.write().await.insert(
+                        endpoint.issuer.clone(),
+                        CachedKeySet::new(keys, endpoint.cache_ttl),
+                    );
                     info!(issuer = %endpoint.issuer, "JWKS initial fetch successful");
                 }
                 Err(e) => {
@@ -194,12 +232,10 @@ impl JwksCache {
                                 if should_attempt {
                                     match fetch_jwks_http(&endpoint.uri, endpoint.request_timeout).await {
                                         Ok(jwks_keys) => {
-                                            let cache_entry = CachedKeySet {
-                                                keys: jwks_keys,
-                                                fetched_at: Instant::now(),
-                                                expires_at: Instant::now() + endpoint.cache_ttl,
-                                            };
-                                            keys.write().await.insert(endpoint.issuer.clone(), cache_entry);
+                                            keys.write().await.insert(
+                                                endpoint.issuer.clone(),
+                                                CachedKeySet::new(jwks_keys, endpoint.cache_ttl),
+                                            );
                                             circuit_breakers
                                                 .write()
                                                 .await
@@ -238,7 +274,7 @@ impl JwksCache {
     pub async fn get_key(&self, kid: &str, algorithm: &str) -> Option<JwkKey> {
         let keys_guard = self.keys.read().await;
         for cached in keys_guard.values() {
-            if cached.expires_at > Instant::now() {
+            if cached.is_fresh() {
                 for key in &cached.keys {
                     if key.kid == kid && key.algorithm == algorithm {
                         return Some(key.clone());
@@ -257,7 +293,7 @@ impl JwksCache {
     ) -> Option<JwkKey> {
         let keys_guard = self.keys.read().await;
         if let Some(cached) = keys_guard.get(issuer) {
-            if cached.expires_at > Instant::now() {
+            if cached.is_fresh() {
                 for key in &cached.keys {
                     if key.kid == kid && key.algorithm == algorithm {
                         return Some(key.clone());
@@ -271,7 +307,7 @@ impl JwksCache {
     pub async fn get_keys_for_issuer(&self, issuer: &str) -> Vec<JwkKey> {
         let keys_guard = self.keys.read().await;
         if let Some(cached) = keys_guard.get(issuer) {
-            if cached.expires_at > Instant::now() {
+            if cached.is_fresh() {
                 return cached.keys.clone();
             }
         }
@@ -453,8 +489,6 @@ fn rsa_jwk_to_der(n_b64: &str, e_b64: &str) -> Result<Vec<u8>, JwksError> {
     der.extend_from_slice(&n_der);
     der.extend_from_slice(&e_der);
 
-    let _ = signature::UnparsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, &der);
-
     debug!(
         n_len,
         e_len,
@@ -513,17 +547,12 @@ fn encode_der_integer(bytes: &[u8]) -> Vec<u8> {
     result
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn encode_der_length(buf: &mut Vec<u8>, len: usize) {
-    if len < 128 {
-        buf.push(len as u8);
-    } else if len < 256 {
-        buf.push(0x81);
-        buf.push(len as u8);
-    } else {
-        buf.push(0x82);
-        buf.push((len >> 8) as u8);
-        buf.push(len as u8);
+    let [.., high, low] = len.to_be_bytes();
+    match len {
+        0..=127 => buf.push(low),
+        128..=255 => buf.extend([0x81, low]),
+        _ => buf.extend([0x82, high, low]),
     }
 }
 
@@ -671,6 +700,84 @@ mod tests {
 
         let decoded = base64url_decode("SGVsbG8gV29ybGQ").unwrap();
         assert_eq!(decoded, b"Hello World");
+    }
+
+    fn endpoint(refresh_interval: Duration, cache_ttl: Duration) -> JwksEndpointConfig {
+        JwksEndpointConfig {
+            uri: "https://127.0.0.1:32490/jwks".to_string(),
+            issuer: "limits-issuer".to_string(),
+            refresh_interval,
+            cache_ttl,
+            request_timeout: Duration::from_secs(1),
+        }
+    }
+
+    #[test]
+    fn add_endpoint_rejects_refresh_interval_outside_one_second_to_365_days() {
+        let mut cache = JwksCache::new();
+        for refresh in [
+            Duration::ZERO,
+            Duration::from_millis(999),
+            MAX_JWKS_INTERVAL + Duration::from_secs(1),
+            Duration::from_secs(u64::MAX),
+        ] {
+            let outcome = cache.add_endpoint(endpoint(refresh, Duration::from_secs(60)));
+            assert!(
+                matches!(outcome, Err(crate::error::MqttError::Configuration(_))),
+                "refresh {refresh:?} gave {outcome:?}"
+            );
+        }
+        assert!(cache.endpoints.is_empty());
+    }
+
+    #[test]
+    fn add_endpoint_rejects_cache_ttl_over_365_days() {
+        let mut cache = JwksCache::new();
+        for ttl in [
+            MAX_JWKS_INTERVAL + Duration::from_secs(1),
+            Duration::from_secs(u64::MAX),
+        ] {
+            let outcome = cache.add_endpoint(endpoint(Duration::from_secs(60), ttl));
+            assert!(
+                matches!(outcome, Err(crate::error::MqttError::Configuration(_))),
+                "cache ttl {ttl:?} gave {outcome:?}"
+            );
+        }
+        assert!(cache.endpoints.is_empty());
+    }
+
+    #[test]
+    fn add_endpoint_accepts_the_bounds() {
+        let mut cache = JwksCache::new();
+        for (refresh, ttl) in [
+            (Duration::from_secs(1), Duration::ZERO),
+            (MAX_JWKS_INTERVAL, MAX_JWKS_INTERVAL),
+        ] {
+            cache.add_endpoint(endpoint(refresh, ttl)).unwrap();
+        }
+        assert_eq!(cache.endpoints.len(), 2);
+    }
+
+    #[test]
+    fn cached_key_set_freshness_never_overflows() {
+        assert!(CachedKeySet::new(Vec::new(), Duration::from_secs(u64::MAX)).is_fresh());
+        assert!(CachedKeySet::new(Vec::new(), Duration::MAX).is_fresh());
+        assert!(!CachedKeySet::new(Vec::new(), Duration::ZERO).is_fresh());
+    }
+
+    #[test]
+    fn der_length_encoding_matches_short_and_long_forms() {
+        let encode = |len| {
+            let mut buf = Vec::new();
+            encode_der_length(&mut buf, len);
+            buf
+        };
+        assert_eq!(encode(0), [0x00]);
+        assert_eq!(encode(127), [0x7f]);
+        assert_eq!(encode(128), [0x81, 0x80]);
+        assert_eq!(encode(255), [0x81, 0xff]);
+        assert_eq!(encode(256), [0x82, 0x01, 0x00]);
+        assert_eq!(encode(0x1234), [0x82, 0x12, 0x34]);
     }
 
     #[tokio::test]

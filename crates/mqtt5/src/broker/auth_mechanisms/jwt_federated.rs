@@ -100,7 +100,7 @@ impl FederatedJwtAuthProvider {
                         refresh_interval: Duration::from_secs(*refresh_interval_secs),
                         cache_ttl: Duration::from_secs(*cache_ttl_secs),
                         request_timeout: Duration::from_secs(10),
-                    });
+                    })?;
 
                     match load_fallback_verifier(fallback_key_file) {
                         Ok(verifier) => Some(verifier),
