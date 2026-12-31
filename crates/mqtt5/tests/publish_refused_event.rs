@@ -21,6 +21,8 @@ use tokio::sync::{mpsc, Mutex};
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE: Duration = Duration::from_millis(500);
+const SLOW_HANDLER: Duration = Duration::from_millis(1000);
+const SLOW_HANDLER_FLOOR: Duration = Duration::from_millis(900);
 
 struct DenyTopics;
 
@@ -97,6 +99,9 @@ impl BrokerEventHandler for Recorder {
         event: ClientPublishRefusedEvent,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
+            if event.topic.starts_with("denied/slow") {
+                tokio::time::sleep(SLOW_HANDLER).await;
+            }
             self.refused.send(event).await.unwrap();
         })
     }
@@ -209,6 +214,7 @@ async fn refused_qos0_publish_fires_on_publish_refused() {
         .unwrap();
 
     let event = broker.next_refused().await;
+    assert!(broker.no_refused().await);
     assert_eq!(&*event.client_id, "refused-qos0");
     assert_eq!(&*event.topic, "denied/qos0");
     assert_eq!(event.qos, QoS::AtMostOnce);
@@ -229,6 +235,7 @@ async fn refused_qos1_publish_fires_on_publish_refused_and_is_still_refused() {
         PublishOutcome::Rejected(PublishRejection::Refused(ReasonCode::NotAuthorized))
     );
     let event = broker.next_refused().await;
+    assert!(broker.no_refused().await);
     assert_eq!(&*event.topic, "denied/qos1");
     assert_eq!(event.qos, QoS::AtLeastOnce);
     assert_eq!(
@@ -250,6 +257,7 @@ async fn refused_qos2_publish_fires_on_publish_refused_and_is_still_refused() {
         PublishOutcome::Rejected(PublishRejection::Refused(ReasonCode::NotAuthorized))
     );
     let event = broker.next_refused().await;
+    assert!(broker.no_refused().await);
     assert_eq!(&*event.topic, "denied/qos2");
     assert_eq!(event.qos, QoS::ExactlyOnce);
     client.disconnect().await.unwrap();
@@ -261,16 +269,51 @@ async fn refused_mqtt311_publish_fires_on_publish_refused_before_the_close() {
     let client = broker
         .client(ConnectOptions::new("refused-v311").with_protocol_version(ProtocolVersion::V311))
         .await;
+    let published = Instant::now();
     let handle = client
-        .begin_publish("denied/v311", b"request".to_vec(), at(QoS::AtLeastOnce))
+        .begin_publish(
+            "denied/slow-v311",
+            b"request".to_vec(),
+            at(QoS::AtLeastOnce),
+        )
         .await
         .unwrap();
 
+    tokio::time::sleep(SLOW_HANDLER / 2).await;
+    assert!(client.is_connected().await);
     let event = broker.next_refused().await;
     assert_eq!(&*event.client_id, "refused-v311");
-    assert_eq!(&*event.topic, "denied/v311");
+    assert_eq!(&*event.topic, "denied/slow-v311");
     assert_eq!(event.qos, QoS::AtLeastOnce);
+    let closed = tokio::time::timeout(EVENT_TIMEOUT, async {
+        while client.is_connected().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(closed.is_ok());
+    assert!(published.elapsed() >= SLOW_HANDLER_FLOOR);
+    assert!(broker.no_refused().await);
     drop(handle);
+}
+
+#[tokio::test]
+async fn slow_refused_handler_delays_the_not_authorized_puback() {
+    let broker = Broker::start().await;
+    let client = broker.client(ConnectOptions::new("refused-slow")).await;
+    let published = Instant::now();
+
+    let result = outcome(&client, "denied/slow-qos1", at(QoS::AtLeastOnce)).await;
+    let acknowledged = published.elapsed();
+    assert_eq!(
+        result,
+        PublishOutcome::Rejected(PublishRejection::Refused(ReasonCode::NotAuthorized))
+    );
+    assert!(acknowledged >= SLOW_HANDLER_FLOOR);
+    let event = broker.next_refused().await;
+    assert_eq!(&*event.topic, "denied/slow-qos1");
+    assert!(broker.no_refused().await);
+    client.disconnect().await.unwrap();
 }
 
 #[tokio::test]
@@ -303,6 +346,7 @@ async fn refused_request_carries_response_topic_correlation_data_roles_and_user_
         PublishOutcome::Rejected(PublishRejection::Refused(ReasonCode::NotAuthorized))
     );
     let event = broker.next_refused().await;
+    assert!(broker.no_refused().await);
     assert_eq!(
         event.response_topic.as_deref(),
         Some("resp/refused-request")
@@ -337,6 +381,7 @@ async fn refused_sys_topic_publish_fires_on_publish_refused() {
         PublishOutcome::Rejected(PublishRejection::Refused(ReasonCode::NotAuthorized))
     );
     let event = broker.next_refused().await;
+    assert!(broker.no_refused().await);
     assert_eq!(&*event.topic, "$SYS/chat");
     assert_eq!(event.reason_code, ReasonCode::NotAuthorized);
     assert!(!event.is_will);
@@ -351,6 +396,7 @@ async fn refused_will_fires_on_publish_refused_as_a_will() {
     drop_with_will(&broker, "refused-will", will, 0).await;
 
     let event = broker.next_refused().await;
+    assert!(broker.no_refused().await);
     assert_eq!(&*event.client_id, "refused-will");
     assert_eq!(&*event.topic, "denied/will");
     assert_eq!(&event.payload[..], b"gone");
@@ -370,6 +416,7 @@ async fn refused_sys_topic_will_fires_on_publish_refused_as_a_will() {
     .await;
 
     let event = broker.next_refused().await;
+    assert!(broker.no_refused().await);
     assert_eq!(&*event.topic, "$SYS/will");
     assert!(event.is_will);
 }
@@ -383,6 +430,7 @@ async fn refused_delayed_will_fires_on_publish_refused_as_a_will() {
     drop_with_will(&broker, "refused-delayed", will, 10).await;
 
     let event = broker.next_refused().await;
+    assert!(broker.no_refused().await);
     assert!(dropped.elapsed() >= Duration::from_millis(900));
     assert_eq!(&*event.client_id, "refused-delayed");
     assert_eq!(&*event.topic, "denied/delayed");
