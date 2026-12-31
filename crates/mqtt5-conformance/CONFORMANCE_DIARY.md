@@ -48,6 +48,8 @@
 
 `dollar_topics_matched_by_explicit_prefix` (MQTT-4.5.0-1) published on `$SYS/conformance/<id>` and failed against our broker once that was refused. It now publishes on `$conformance/<id>` and subscribes to `$conformance/#`, which still needs `dollar_sys_publish` (the capability means clients may publish to `$`-prefixed topics), so the in-process fixture, `external-mqtt5.toml` and the full-broker profile keep declaring it. MQTT-4.7.2-1 is unchanged: it uses the broker's own `$SYS` messages under `sys_topics_published`.
 
+`BROKER_SETUP.md` listed the test gated on `dollar_sys_publish` as "Clients publishing to `$SYS`". The row now reads "Clients publishing to `$`-prefixed topics", matching the README and the fixtures.
+
 ### Capability flags as `Support` (2026-12-27)
 
 **Trigger**: #312, `#[allow(clippy::struct_excessive_bools)]` on `Capabilities` and `TransportSupport`.

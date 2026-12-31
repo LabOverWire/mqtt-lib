@@ -146,8 +146,12 @@ async fn v311_qos1_publish_on_sys_closes_connection_and_qos0_is_dropped() {
     q1.write_all(&publish_packet(4, 1, "$SYS/v311", None, 9))
         .await
         .unwrap();
-    let answer = read_packet(&mut q1).await;
-    assert_eq!(answer, None, "QoS 1 connection closed without PUBACK");
+    let mut first_byte = [0u8; 1];
+    let read = tokio::time::timeout(WAIT, q1.read(&mut first_byte)).await;
+    assert!(
+        matches!(read, Ok(Ok(0))),
+        "QoS 1 connection closed without PUBACK, got {read:?}"
+    );
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(*count.lock().unwrap(), 0);
