@@ -404,6 +404,7 @@ impl ClientHandler {
             let event = ClientPublishEvent {
                 client_id: client_id.to_string().into(),
                 user_id: self.user_id.as_deref().map(Arc::from),
+                roles: Arc::clone(&self.roles),
                 topic: publish.topic_name.clone().into(),
                 payload: publish.payload.clone(),
                 qos: publish.qos,
