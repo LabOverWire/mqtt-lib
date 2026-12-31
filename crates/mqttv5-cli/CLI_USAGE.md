@@ -161,7 +161,7 @@ Storage version 3 changes how retained message files are named, so that topics t
 | `--jwt-clock-skew <SECS>` | JWT clock skew tolerance | `60` |
 | `--jwt-jwks-uri <URL>` | JWKS endpoint URL for federated JWT auth | None |
 | `--jwt-fallback-key <FILE>` | Fallback key file when JWKS is unavailable | None |
-| `--jwt-jwks-refresh <SECS>` | JWKS refresh interval | `3600` |
+| `--jwt-jwks-refresh <SECS>` | JWKS refresh interval, from 1 second to one year. Fetched keys are cached for 24 times this interval, at most one year | `3600` |
 | `--jwt-role-claim <PATH>` | Claim path for extracting roles (e.g., `roles`, `realm_access.roles`) | None |
 | `--jwt-role-map <MAP>` | Role mapping `claim_value:mqtt_role`, can be specified multiple times | None |
 | `--jwt-default-roles <ROLES>` | Default roles for authenticated JWT users (comma-separated) | None |
