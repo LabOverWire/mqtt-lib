@@ -64,6 +64,8 @@
 
 **Results**: conformance lib 356 passed (251 broker, 105 client), `manifest_load` 13 passed, integration files pass; `conf_client_d` 11 passed. fmt and the workspace pedantic clippy run are clean.
 
+**Review round 1**: `failed_reauthentication_closes_connection` sends AUTH with 0x87, which is not an Authenticate Reason Code, so its doc and message now say the re-authentication fails on an invalid AUTH rather than on a failure Reason Code, and the citation of MQTT-4.12.1-2 stands. The manifest text of MQTT-4.8.2-2 was cut after its first sentence and now carries the full normative text, including the "/" and Topic Filter that must follow the ShareName, which the split of the Shared Subscription cases relies on. The MQTT-4.12.1-2 note now names the three ways a re-authentication fails in the tests.
+
 ### Explicit `$` prefix test off `$SYS` (2026-12-30)
 
 **Trigger**: #246. The broker now refuses client publishes and wills on `$SYS` and `$SYS/...` by default (as an authorization denial; `allow_client_sys_publish` turns this off), following the MQTT 5 §4.7.2 SHOULD for topics the server reserves. Other `$` topics stay open to clients, because embedders such as MQDB take client requests on their own `$` topics.

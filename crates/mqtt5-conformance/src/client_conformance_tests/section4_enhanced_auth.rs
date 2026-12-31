@@ -264,8 +264,9 @@ async fn disconnect_during_reauthentication_closes_connection(sut: ClientSutHand
     );
 }
 
-/// [MQTT-4.12.1-2] A Server AUTH with a failure Reason Code during a
-/// re-authentication fails it, and the Client closes the Network Connection.
+/// [MQTT-4.12.1-2] A Server AUTH whose Reason Code is not an Authenticate
+/// Reason Code (0x87) fails a re-authentication, and the Client closes the
+/// Network Connection.
 #[client_conformance_test(ids = ["MQTT-4.12.1-2"], requires = ["client.enhanced_auth"])]
 async fn failed_reauthentication_closes_connection(sut: ClientSutHandle) {
     let mut s = authenticated(&sut, "auth-reauth-fail", Duration::from_secs(60)).await;
@@ -274,7 +275,7 @@ async fn failed_reauthentication_closes_connection(sut: ClientSutHandle) {
     let close = s.conn.observe_close(Duration::from_secs(4)).await;
     assert!(
         close.closed,
-        "[MQTT-4.12.1-2] after a failed re-authentication (AUTH 0x87) the client left the network connection open for 4s (is_connected={})",
+        "[MQTT-4.12.1-2] after a server AUTH with the invalid Reason Code 0x87 during re-authentication the client left the network connection open for 4s (is_connected={})",
         s.client.is_connected().await
     );
 }

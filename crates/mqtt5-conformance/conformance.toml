@@ -2153,7 +2153,7 @@ test_names = ["shared_sub_valid_format_accepted", "client_sends_no_shared_subscr
 id = "MQTT-4.8.2-2"
 level = "Must"
 applies_to = "Both"
-text = "The ShareName MUST NOT contain the characters /, + or #."
+text = "The ShareName MUST NOT contain the characters \"/\", \"+\" or \"#\", but MUST be followed by a \"/\" character. This \"/\" character MUST be followed by a Topic Filter."
 status = "Tested"
 test_names = ["shared_sub_share_name_with_wildcard_rejected", "shared_sub_incomplete_format_rejected", "client_sends_no_malformed_share_name"]
 
@@ -2306,7 +2306,7 @@ applies_to = "Both"
 text = "If the re-authentication fails, the Client or Server SHOULD send DISCONNECT with an appropriate Reason Code and MUST close the Network Connection."
 status = "Tested"
 test_names = ["reauthentication_uses_auth_and_disconnect_reason_codes", "disconnect_during_reauthentication_closes_connection", "failed_reauthentication_closes_connection"]
-note = "Client side only: a re-authentication the Client aborts must close the Network Connection. The Server half is tested outside the registry, by plain tests including reauth_failure_disconnects"
+note = "Client side only: a re-authentication that fails, because the Client aborts it, the Server sends DISCONNECT 0x87, or the Server answers with an invalid AUTH Reason Code, must close the Network Connection. The Server half is tested outside the registry, by plain tests including reauth_failure_disconnects"
 
 # ===========================================================================
 # Section 4.13 -- Handling Errors
