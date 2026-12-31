@@ -208,12 +208,14 @@ async fn jwks_fetch_works_without_a_process_level_provider() {
         let _ = listener.accept().await;
     });
     let mut cache = JwksCache::new();
-    cache.add_endpoint(JwksEndpointConfig {
-        uri: format!("https://localhost:{port}/jwks"),
-        issuer: "provider-issuer".to_string(),
-        request_timeout: Duration::from_secs(2),
-        ..Default::default()
-    });
+    cache
+        .add_endpoint(JwksEndpointConfig {
+            uri: format!("https://localhost:{port}/jwks"),
+            issuer: "provider-issuer".to_string(),
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        })
+        .unwrap();
     let fetched = tokio::spawn(async move { cache.initial_fetch().await.map(|()| cache) }).await;
     accepting.abort();
     let cache = fetched
