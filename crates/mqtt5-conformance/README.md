@@ -110,8 +110,10 @@ The client test modules live in `src/client_conformance_tests/`:
 | `section3_auth` | 3.15 | AUTH reserved flags and the Reason Codes of a re-authentication |
 | `section4_qos` | 4.3-4.5 | QoS 1 and QoS 2 sender and receiver rules, first transmission DUP, packet identifier reuse |
 | `section4_ordering` | 4.4, 4.6 | Acknowledgement order, and resend order after a session resumes |
-| `section4_flow_control` | 3.3.4, 4.9 | Receive Maximum and send quota |
-| `section4_error_handling` | 4.13 | Closing the connection after a malformed packet |
+| `section4_topics` | 4.7, 4.8.2 | Topic Names, Topic Filters and Shared Subscription filters the client must not send |
+| `section4_flow_control` | 3.3.4, 4.9 | Receive Maximum, send quota, and other packets at a send quota of zero |
+| `section4_enhanced_auth` | 4.12 | AUTH Reason Codes and Authentication Method in the connect and in a re-authentication, no AUTH without a method, and closing after a failed re-authentication |
+| `section4_error_handling` | 4.13 | Closing the connection after a malformed packet, a refusing CONNACK or a server DISCONNECT |
 
 `tests/` holds `manifest_load.rs`, which checks the manifest against the registry, and 8 files of plain tokio tests run by `cargo test`.
 
@@ -264,4 +266,4 @@ Each `ConformanceTest` carries a `requires` array of `Requirement` values. Befor
 | `manifest.rs` | `ConformanceManifest` — TOML-based statement tracking, coverage statistics |
 | `report.rs` | `ConformanceReport` — text and JSON report generation |
 | `conformance_tests/` | 24 broker test modules organized by specification section |
-| `client_conformance_tests/` | 13 client test modules organized by specification section |
+| `client_conformance_tests/` | 15 client test modules organized by specification section |
