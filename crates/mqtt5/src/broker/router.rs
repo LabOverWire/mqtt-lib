@@ -265,6 +265,45 @@ type SubscriptionIdentity<'a> = (&'a str, Option<&'a str>, Option<u64>);
 type ShareGroups<'a> = HashMap<(&'a str, &'a str), Vec<&'a Subscription>>;
 type ShareGroupCounters = HashMap<String, HashMap<String, Arc<AtomicUsize>>>;
 
+/// A shared subscription that [`MessageRouter::shared_subscriptions_for`] reports this router
+/// would serve for a topic.
+///
+/// `group` is the share name and `filter` the topic filter without the `$share/{group}/`
+/// prefix, so `$share/g/sh/+` is reported as group `g` with filter `sh/+`.
+/// `has_online_member` is true when a connected member would receive the publish, and false
+/// when every member is offline and the publish would only be queued for a persistent session.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub struct SharedSubscriptionServed {
+    pub group: String,
+    pub filter: String,
+    pub has_online_member: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ShareSelection<'a> {
+    All,
+    Groups(&'a HashSet<String>),
+    Subscriptions(&'a HashSet<(String, String)>),
+}
+
+impl ShareSelection<'_> {
+    fn serves(self, group: &str, filter: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Groups(groups) => groups.contains(group),
+            Self::Subscriptions(subscriptions) => {
+                subscriptions.contains(&(group.to_owned(), filter.to_owned()))
+            }
+        }
+    }
+}
+
+enum ShareGroupMembers<'a> {
+    Online(Vec<&'a Subscription>),
+    Offline(&'a Subscription),
+}
+
 impl Subscription {
     fn identity(&self) -> SubscriptionIdentity<'_> {
         (&self.client_id, self.share_group.as_deref(), self.flow_id)
@@ -1859,13 +1898,27 @@ impl MessageRouter {
                 mqtt.qos = publish.qos as u8,
                 mqtt.retain = publish.retain,
             );
-            self.route_message_internal(publish, publishing_client_id, true, deadline, true, None)
-                .instrument(span)
-                .await;
+            self.route_message_internal(
+                publish,
+                publishing_client_id,
+                true,
+                deadline,
+                true,
+                ShareSelection::All,
+            )
+            .instrument(span)
+            .await;
         }
         #[cfg(not(feature = "opentelemetry"))]
-        self.route_message_internal(publish, publishing_client_id, true, deadline, true, None)
-            .await;
+        self.route_message_internal(
+            publish,
+            publishing_client_id,
+            true,
+            deadline,
+            true,
+            ShareSelection::All,
+        )
+        .await;
     }
 
     /// Routes a publish message to local subscribers only, without forwarding to bridges.
@@ -1877,7 +1930,8 @@ impl MessageRouter {
         publish: &PublishPacket,
         publishing_client_id: Option<&str>,
     ) {
-        self.route_local(publish, publishing_client_id, None).await;
+        self.route_local(publish, publishing_client_id, ShareSelection::All)
+            .await;
     }
 
     /// Routes a publish message to local subscribers only, serving only the shared
@@ -1888,22 +1942,88 @@ impl MessageRouter {
     /// no message is queued for its offline members. Nothing is forwarded to bridges.
     ///
     /// A cluster that forwards a publish to several nodes uses this so that each
-    /// shared subscription group is served by exactly one node.
+    /// shared subscription group is served by exactly one node. Every matching filter of a
+    /// listed group is served, so a cluster that assigns `$share/g/sh/+` and `$share/g/sh/x`
+    /// to different nodes uses [`Self::route_message_local_only_with_share_subscriptions`].
     pub async fn route_message_local_only_with_share_groups(
         &self,
         publish: &PublishPacket,
         publishing_client_id: Option<&str>,
         share_groups: &HashSet<String>,
     ) {
-        self.route_local(publish, publishing_client_id, Some(share_groups))
-            .await;
+        self.route_local(
+            publish,
+            publishing_client_id,
+            ShareSelection::Groups(share_groups),
+        )
+        .await;
+    }
+
+    /// Routes a publish message to local subscribers only, serving only the shared
+    /// subscriptions listed in `share_subscriptions` as `(group, topic_filter)` pairs.
+    ///
+    /// MQTT identifies a shared subscription by its share name and topic filter, so
+    /// `$share/g/sh/+` and `$share/g/sh/x` are two subscriptions, listed as `("g", "sh/+")`
+    /// and `("g", "sh/x")`. A matching `$share` subscription whose pair is not listed gets
+    /// nothing, and no message is queued for its offline members. Plain subscribers receive
+    /// the message as with [`Self::route_message_local_only`], and nothing is forwarded to
+    /// bridges.
+    ///
+    /// A cluster that assigns each shared subscription to one node uses this when two
+    /// filters of one group match the same topic, where
+    /// [`Self::route_message_local_only_with_share_groups`] would serve both.
+    pub async fn route_message_local_only_with_share_subscriptions(
+        &self,
+        publish: &PublishPacket,
+        publishing_client_id: Option<&str>,
+        share_subscriptions: &HashSet<(String, String)>,
+    ) {
+        self.route_local(
+            publish,
+            publishing_client_id,
+            ShareSelection::Subscriptions(share_subscriptions),
+        )
+        .await;
+    }
+
+    /// Lists the shared subscriptions this router would serve for a publish on `topic`.
+    ///
+    /// Each entry is a matching `(group, topic_filter)` subscription with a connected member,
+    /// or whose members are all offline and would be queued a message. Offline members are
+    /// queued only when the router has storage and the delivery is above
+    /// [`QoS::AtMostOnce`], so an offline-only subscription is listed only when the router has
+    /// storage, and an [`QoS::AtMostOnce`] publish is not queued for it. Per-publish options
+    /// such as No Local can still skip the chosen member. The list is sorted by group, then
+    /// filter.
+    pub async fn shared_subscriptions_for(&self, topic: &str) -> Vec<SharedSubscriptionServed> {
+        let exact = self.exact_subscriptions.read().await;
+        let wildcard = self.wildcard_subscriptions.read().await;
+        let clients = self.clients.read().await;
+        let (share_groups, _) = Self::collect_matching_subscriptions(&exact, &wildcard, topic);
+        let mut served: Vec<SharedSubscriptionServed> = share_groups
+            .iter()
+            .filter_map(|((group, filter), group_subs)| {
+                let has_online_member = match Self::share_group_members(group_subs, &clients)? {
+                    ShareGroupMembers::Online(_) => true,
+                    ShareGroupMembers::Offline(_) if self.storage.is_some() => false,
+                    ShareGroupMembers::Offline(_) => return None,
+                };
+                Some(SharedSubscriptionServed {
+                    group: (*group).to_owned(),
+                    filter: (*filter).to_owned(),
+                    has_online_member,
+                })
+            })
+            .collect();
+        served.sort();
+        served
     }
 
     async fn route_local(
         &self,
         publish: &PublishPacket,
         publishing_client_id: Option<&str>,
-        selected_groups: Option<&HashSet<String>>,
+        selection: ShareSelection<'_>,
     ) {
         let deadline = default_route_deadline();
         #[cfg(feature = "opentelemetry")]
@@ -1922,7 +2042,7 @@ impl MessageRouter {
                 false,
                 deadline,
                 true,
-                selected_groups,
+                selection,
             )
             .instrument(span)
             .await;
@@ -1934,14 +2054,21 @@ impl MessageRouter {
             false,
             deadline,
             true,
-            selected_groups,
+            selection,
         )
         .await;
     }
 
     pub async fn route_sys_message(&self, publish: &PublishPacket) {
-        self.route_message_internal(publish, None, true, default_route_deadline(), false, None)
-            .await;
+        self.route_message_internal(
+            publish,
+            None,
+            true,
+            default_route_deadline(),
+            false,
+            ShareSelection::All,
+        )
+        .await;
     }
 
     async fn route_message_internal(
@@ -1951,7 +2078,7 @@ impl MessageRouter {
         forward_to_bridges: bool,
         deadline: Option<Instant>,
         retained_limits_apply: bool,
-        selected_groups: Option<&HashSet<String>>,
+        selection: ShareSelection<'_>,
     ) {
         if forward_to_bridges {
             trace!("Routing message to topic: {}", publish.topic_name);
@@ -1993,9 +2120,7 @@ impl MessageRouter {
 
             let (mut share_groups, regular_subs) =
                 Self::collect_matching_subscriptions(&exact, &wildcard, &publish.topic_name);
-            if let Some(selected) = selected_groups {
-                share_groups.retain(|(group, _), _| selected.contains(*group));
-            }
+            share_groups.retain(|(group, filter), _| selection.serves(group, filter));
 
             let mut plans = self
                 .plan_share_groups(&share_groups, publish, &clients, publishing_client_id)
@@ -2207,43 +2332,57 @@ impl MessageRouter {
     ) -> Vec<DeliveryPlan> {
         let mut plans = Vec::new();
         for ((group_name, topic_filter), group_subs) in share_groups {
-            let online_subs: Vec<&&Subscription> = group_subs
-                .iter()
-                .filter(|sub| clients.contains_key(&sub.client_id))
-                .collect();
-
-            if !online_subs.is_empty() {
-                let counter = self
-                    .share_group_counters
-                    .read()
-                    .await
-                    .get(*group_name)
-                    .and_then(|filters| filters.get(*topic_filter))
-                    .cloned();
-                if let Some(counter) = counter {
-                    let start = counter.fetch_add(1, Ordering::Relaxed) % online_subs.len();
-                    let chosen_sub = (0..online_subs.len())
-                        .map(|offset| online_subs[(start + offset) % online_subs.len()])
-                        .find(|sub| {
-                            clients
-                                .get(&sub.client_id)
-                                .is_some_and(|info| !info.queue.behind())
-                        })
-                        .unwrap_or(online_subs[start]);
-                    if let Some(plan) = self
-                        .plan_delivery(chosen_sub, publish, clients, publishing_client_id)
+            match Self::share_group_members(group_subs, clients) {
+                Some(ShareGroupMembers::Online(online_subs)) => {
+                    let counter = self
+                        .share_group_counters
+                        .read()
                         .await
-                    {
-                        plans.push(plan);
+                        .get(*group_name)
+                        .and_then(|filters| filters.get(*topic_filter))
+                        .cloned();
+                    if let Some(counter) = counter {
+                        let start = counter.fetch_add(1, Ordering::Relaxed) % online_subs.len();
+                        let chosen_sub = (0..online_subs.len())
+                            .map(|offset| online_subs[(start + offset) % online_subs.len()])
+                            .find(|sub| {
+                                clients
+                                    .get(&sub.client_id)
+                                    .is_some_and(|info| !info.queue.behind())
+                            })
+                            .unwrap_or(online_subs[start]);
+                        if let Some(plan) = self
+                            .plan_delivery(chosen_sub, publish, clients, publishing_client_id)
+                            .await
+                        {
+                            plans.push(plan);
+                        }
                     }
                 }
-            } else if !group_subs.is_empty() {
-                let sub = group_subs[0];
-                let qos = Self::effective_qos(publish.qos, sub.qos);
-                plans.extend(self.plan_queued(sub, publish, qos));
+                Some(ShareGroupMembers::Offline(sub)) => {
+                    let qos = Self::effective_qos(publish.qos, sub.qos);
+                    plans.extend(self.plan_queued(sub, publish, qos));
+                }
+                None => {}
             }
         }
         plans
+    }
+
+    fn share_group_members<'a>(
+        group_subs: &[&'a Subscription],
+        clients: &HashMap<String, ClientInfo>,
+    ) -> Option<ShareGroupMembers<'a>> {
+        let online_subs: Vec<&'a Subscription> = group_subs
+            .iter()
+            .copied()
+            .filter(|sub| clients.contains_key(&sub.client_id))
+            .collect();
+        if online_subs.is_empty() {
+            group_subs.first().copied().map(ShareGroupMembers::Offline)
+        } else {
+            Some(ShareGroupMembers::Online(online_subs))
+        }
     }
 
     async fn forward_to_bridges(&self, publish: &PublishPacket) {
