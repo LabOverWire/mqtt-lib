@@ -474,6 +474,11 @@ fn infer_algorithm(kty: &str, crv: Option<&str>) -> String {
 fn rsa_jwk_to_der(n_b64: &str, e_b64: &str) -> Result<Vec<u8>, JwksError> {
     let n = base64url_decode(n_b64)?;
     let e = base64url_decode(e_b64)?;
+    if n.is_empty() || e.is_empty() {
+        return Err(JwksError::ParseError(
+            "RSA key with an empty modulus or exponent".to_string(),
+        ));
+    }
 
     let n_len = n.len();
     let e_len = e.len();
@@ -530,7 +535,7 @@ fn encode_der_integer(bytes: &[u8]) -> Vec<u8> {
         trimmed = &trimmed[1..];
     }
 
-    let needs_padding = trimmed[0] & 0x80 != 0;
+    let needs_padding = trimmed.first().is_some_and(|byte| byte & 0x80 != 0);
     let len = if needs_padding {
         trimmed.len() + 1
     } else {
@@ -548,11 +553,16 @@ fn encode_der_integer(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn encode_der_length(buf: &mut Vec<u8>, len: usize) {
-    let [.., high, low] = len.to_be_bytes();
-    match len {
-        0..=127 => buf.push(low),
-        128..=255 => buf.extend([0x81, low]),
-        _ => buf.extend([0x82, high, low]),
+    let bytes = len.to_be_bytes();
+    let significant = &bytes[bytes.iter().take_while(|byte| **byte == 0).count()..];
+    match significant {
+        [low] if *low < 0x80 => buf.push(*low),
+        [] => buf.push(0),
+        _ => {
+            let [.., count] = significant.len().to_be_bytes();
+            buf.push(0x80 | count);
+            buf.extend_from_slice(significant);
+        }
     }
 }
 
@@ -778,6 +788,16 @@ mod tests {
         assert_eq!(encode(255), [0x81, 0xff]);
         assert_eq!(encode(256), [0x82, 0x01, 0x00]);
         assert_eq!(encode(0x1234), [0x82, 0x12, 0x34]);
+        assert_eq!(encode(0xffff), [0x82, 0xff, 0xff]);
+        assert_eq!(encode(0x1_0000), [0x83, 0x01, 0x00, 0x00]);
+        assert_eq!(encode(0x0123_4567), [0x84, 0x01, 0x23, 0x45, 0x67]);
+    }
+
+    #[test]
+    fn rsa_key_with_an_empty_modulus_or_exponent_is_refused() {
+        assert!(rsa_jwk_to_der("", "AQAB").is_err());
+        assert!(rsa_jwk_to_der("AQAB", "").is_err());
+        assert!(rsa_jwk_to_der("AQAB", "AQAB").is_ok());
     }
 
     #[tokio::test]
