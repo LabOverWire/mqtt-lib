@@ -42,6 +42,20 @@
 
 ## Diary Entries
 
+### Client SUT mode, phase 2: `conf_client_offline_queue.rs` (2026-12-31)
+
+**Trigger**: #166 part 2, fifth step. `conf_client_offline_queue.rs` held 18 client tests with their own fake broker for the offline queue and the replay of unacknowledged messages across reconnects. Most of their checks are on mqtt5 API results (`PublishHandle` outcomes, `PublishResult`, `MqttError::NotConnected`, handles settling `Abandoned` when the client is dropped), which the `ClientUnderTest` adapter does not expose. Only the wire part of five of them falls under a numbered client statement.
+
+**Port**: 5 tests, no adapter changes.
+- `section3_connack`: `maximum_packet_size_applies_to_messages_queued_while_offline` (MQTT-3.2.2-15), and `maximum_qos_applies_to_unacknowledged_publish_on_resume` (MQTT-3.2.2-11), `retain_available_applies_to_unacknowledged_publish_on_resume` (MQTT-3.2.2-14) and `maximum_packet_size_applies_to_unacknowledged_publish_on_resume` (MQTT-3.2.2-15). The last three leave a PUBLISH unacknowledged, resume with Session Present 1 and a CONNACK that lowers a limit, and check that the PUBLISH is not resent in breach of it. The original test checked Retain Available and Maximum Packet Size on one connection; they are split so each statement has its own test.
+- `section3_connect`: `clean_start_discards_unacknowledged_publish` (MQTT-3.1.2-4). The manifest had this statement as `applies_to = "Server"`, but its normative text reads "the Client and Server MUST discard any existing Session", so it is now `Both` and Tested, which makes 206 of 251 Tested.
+- Each test also sends a conforming marker PUBLISH and requires it on the wire as a setup check, so a client that sends nothing does not pass by silence. For the resume tests that marker is itself an unacknowledged PUBLISH, which MQTT-4.4.0-1 requires the client to resend.
+- MQTT-3.2.2-14 and MQTT-3.2.2-11 already had tests for messages queued while offline (`retain_available_applies_to_messages_queued_while_offline`, `maximum_qos_applies_to_messages_queued_while_offline`), and MQTT-3.3.4-7 has `queued_messages_flushed_within_server_receive_maximum`, so the queued Retain Available, Maximum QoS and Receive Maximum flush tests were not ported again. The Session Present 0 QoS 2 case is covered by `session_state_discarded_when_session_not_present` (MQTT-3.2.2-5).
+- Not ported: the re-queue of unacknowledged QoS 1 messages as new DUP 0 PUBLISH packets after Session Present 0 is a library choice that no client statement asks for; under the strict reading used by the MQTT-3.2.2-5 test, which expects no PUBLISH of the discarded session at all, it would even count against the client, so it stays an mqtt5 test.
+- All 18 tests stay in `conf_client_offline_queue.rs`, since each of them also checks an API outcome the suite cannot see. The one message that cited a statement (MQTT-3.1.2-4) no longer names it.
+
+**Controls**: one mqtt5 build with four mutations, each target test failing on the assertion for its statement: Retain Available ignored when replaying (`admits_unchanged`), Maximum QoS checked one level too high when replaying, the replay and flush size check fed a tenth of the encoded size (`SessionReplay::check_size`), and unacknowledged QoS 1 messages re-queued after a Clean Start 1 reconnect (`requeue_lost_session`).
+
 ### Client SUT mode, phase 2: `conf_client_d.rs` (2026-12-30)
 
 **Trigger**: #166 part 2, fourth step. `conf_client_d.rs` held 28 client tests with their own fake broker: topic and Shared Subscription validation (4.7, 4.8.2), send quota (4.9), enhanced authentication (4.12), closing after an error Reason Code (4.13) and WebSocket framing (6.0).

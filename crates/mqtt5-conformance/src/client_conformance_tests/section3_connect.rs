@@ -1,6 +1,6 @@
 use super::common::{
-    accept_next, begin, drop_connection, parse_publish, read_connect, received_after, start,
-    subscribe_and_ack, SHORT, TIMEOUT,
+    accept_next, begin, drop_connection, parse_publish, publishes_until_quiet, read_connect,
+    received_after, start, subscribe_and_ack, wait_connected, SHORT, TIMEOUT,
 };
 use crate::client_conformance_test;
 use crate::client_sut::{AuthSpec, ClientSutHandle, ConnectSpec, PublishSpec, WillSpec};
@@ -174,6 +174,50 @@ async fn server_keep_alive_overrides_client_value(sut: ClientSutHandle) {
     assert!(
         ping.is_some(),
         "[MQTT-3.1.2-21] [MQTT-3.2.2-21] Server Keep Alive=1 but no PINGREQ within 1.6s (client used its own 60s)"
+    );
+}
+
+/// [MQTT-3.1.2-4] A Client that connects with Clean Start 1 discards its
+/// Session State, so a PUBLISH left unacknowledged on the previous connection
+/// is not sent again.
+#[client_conformance_test(ids = ["MQTT-3.1.2-4"], requires = ["client.automatic_reconnect"])]
+async fn clean_start_discards_unacknowledged_publish(sut: ClientSutHandle) {
+    let mut s = start(
+        &sut,
+        ConnectSpec::new("cs-discard").reconnecting(),
+        false,
+        &[],
+    )
+    .await;
+    s.result.as_ref().unwrap();
+    let unacknowledged = tokio::spawn(s.client.publish("t/old", b"o", PublishSpec::qos(1)));
+    s.conn
+        .next_of_type(PUBLISH, TIMEOUT)
+        .await
+        .expect("setup: the first PUBLISH was not sent");
+    let (client, broker) = drop_connection(s).await;
+    let (mut conn, connect) = accept_next(&broker, false, &[]).await;
+    assert!(
+        parse_connect(connect.bytes()).flags & 0x02 != 0,
+        "setup: the reconnect CONNECT does not have Clean Start 1"
+    );
+    wait_connected(&client, true).await;
+    let marker = tokio::spawn(client.publish("t/marker", b"m", PublishSpec::qos(1)));
+    let topics: Vec<String> = publishes_until_quiet(&mut conn, Duration::from_millis(1500))
+        .await
+        .iter()
+        .map(|p| parse_publish(p).topic)
+        .collect();
+    drop(client);
+    unacknowledged.abort();
+    marker.abort();
+    assert!(
+        !topics.iter().any(|topic| topic == "t/old"),
+        "[MQTT-3.1.2-4] the PUBLISH left unacknowledged before the Clean Start 1 reconnect was sent again (topics {topics:?})"
+    );
+    assert!(
+        topics.iter().any(|topic| topic == "t/marker"),
+        "setup: no PUBLISH was sent on the Clean Start 1 connection (topics {topics:?})"
     );
 }
 

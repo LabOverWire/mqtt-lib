@@ -166,10 +166,10 @@ test_names = ["connect_reserved_flag_must_be_zero"]
 [[sections."3.1".statements]]
 id = "MQTT-3.1.2-4"
 level = "Must"
-applies_to = "Server"
+applies_to = "Both"
 text = "If a CONNECT packet is received with Clean Start is set to 1, the Client and Server MUST discard any existing Session and start a new Session."
-status = "Untested"
-test_names = []
+status = "Tested"
+test_names = ["clean_start_discards_unacknowledged_publish"]
 
 [[sections."3.1".statements]]
 id = "MQTT-3.1.2-5"
@@ -648,7 +648,7 @@ level = "Must"
 applies_to = "Client"
 text = "If a Client receives a Maximum QoS from a Server, it MUST NOT send PUBLISH packets at a QoS level exceeding the Maximum QoS level specified."
 status = "Tested"
-test_names = ["maximum_qos_limits_live_publish", "maximum_qos_applies_to_messages_queued_while_offline", "maximum_qos_newly_imposed_on_reconnect"]
+test_names = ["maximum_qos_limits_live_publish", "maximum_qos_applies_to_messages_queued_while_offline", "maximum_qos_newly_imposed_on_reconnect", "maximum_qos_applies_to_unacknowledged_publish_on_resume"]
 
 [[sections."3.2".statements]]
 id = "MQTT-3.2.2-12"
@@ -674,7 +674,7 @@ level = "Must"
 applies_to = "Client"
 text = "A Client receiving Retain Available set to 0 from the Server MUST NOT send a PUBLISH packet with the RETAIN flag set to 1."
 status = "Tested"
-test_names = ["retain_available_0_client_must_not_send_retain", "retain_available_applies_to_messages_queued_while_offline"]
+test_names = ["retain_available_0_client_must_not_send_retain", "retain_available_applies_to_messages_queued_while_offline", "retain_available_applies_to_unacknowledged_publish_on_resume"]
 
 [[sections."3.2".statements]]
 id = "MQTT-3.2.2-15"
@@ -682,7 +682,7 @@ level = "Must"
 applies_to = "Client"
 text = "The Client MUST NOT send packets exceeding Maximum Packet Size to the Server."
 status = "Tested"
-test_names = ["maximum_packet_size_newly_imposed_on_reconnect", "automatic_puback_respects_tiny_maximum_packet_size", "automatic_pubrec_respects_tiny_maximum_packet_size", "oversized_subscribe_not_sent", "oversized_unsubscribe_not_sent"]
+test_names = ["maximum_packet_size_newly_imposed_on_reconnect", "maximum_packet_size_applies_to_messages_queued_while_offline", "maximum_packet_size_applies_to_unacknowledged_publish_on_resume", "automatic_puback_respects_tiny_maximum_packet_size", "automatic_pubrec_respects_tiny_maximum_packet_size", "oversized_subscribe_not_sent", "oversized_unsubscribe_not_sent"]
 
 [[sections."3.2".statements]]
 id = "MQTT-3.2.2-16"
