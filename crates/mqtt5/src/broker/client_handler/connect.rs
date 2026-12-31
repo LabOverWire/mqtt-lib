@@ -305,7 +305,7 @@ impl ClientHandler {
                     EnhancedAuthStatus::Success => {
                         self.auth_state = AuthState::Completed;
                         self.user_id = result.user_id;
-                        self.roles = result.roles.map(Vec::from_iter).unwrap_or_default();
+                        self.roles = result.roles.map(Arc::from_iter).unwrap_or_default();
                         self.connack_auth_data = result.auth_data;
                     }
                     EnhancedAuthStatus::Continue => {
@@ -369,7 +369,7 @@ impl ClientHandler {
             }
 
             self.user_id = auth_result.user_id;
-            self.roles = Vec::new();
+            self.roles = Arc::default();
         }
 
         Ok(AuthOutcome::Authenticated(Box::new(connect)))
