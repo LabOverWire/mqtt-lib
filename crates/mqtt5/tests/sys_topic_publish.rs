@@ -2,12 +2,14 @@
 mod common;
 
 use common::TestBroker;
+use mqtt5::broker::config::{BrokerConfig, StorageBackend, StorageConfig};
 use mqtt5::types::Message;
 use mqtt5::{
     ConnectOptions, Delivery, MqttClient, PublishOptions, PublishOutcome, PublishRejection, QoS,
     WillMessage,
 };
 use mqtt5_protocol::protocol::v5::reason_codes::ReasonCode;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -191,4 +193,63 @@ async fn delayed_will_on_sys_topic_is_not_delivered() {
     assert_eq!(received(&topics, "$SYS/delayed"), 0);
     watcher.disconnect().await.unwrap();
     control.disconnect().await.unwrap();
+}
+
+async fn broker_allowing_client_sys_publish() -> TestBroker {
+    let config = BrokerConfig::default()
+        .with_bind_address("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .with_storage(StorageConfig {
+            backend: StorageBackend::Memory,
+            enable_persistence: false,
+            ..Default::default()
+        })
+        .with_allow_client_sys_publish(true);
+    TestBroker::start_with_config(config).await
+}
+
+#[tokio::test]
+async fn allowed_client_publish_on_sys_topic_is_delivered() {
+    let broker = broker_allowing_client_sys_publish().await;
+    let (watcher, topics) = watch(&broker, "allowed", "$SYS/app/status").await;
+
+    let outcome = publish_outcome(&broker, "$SYS/app/status").await;
+    tokio::time::sleep(SETTLE).await;
+
+    assert!(matches!(
+        outcome,
+        PublishOutcome::Delivered(Delivery::AtLeastOnce { .. })
+    ));
+    assert_eq!(received(&topics, "$SYS/app/status"), 1);
+    watcher.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn allowed_wills_on_sys_topic_are_delivered() {
+    let broker = broker_allowing_client_sys_publish().await;
+    let (watcher, topics) = watch(&broker, "allowed-will", "$SYS/app/+").await;
+
+    drop_with_will(
+        &broker,
+        "allowed-now",
+        WillMessage::new("$SYS/app/now", b"gone".to_vec()),
+        0,
+    )
+    .await;
+    let mut delayed = WillMessage::new("$SYS/app/later", b"gone".to_vec());
+    delayed.properties.will_delay_interval = Some(1);
+    drop_with_will(&broker, "allowed-later", delayed, 10).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+
+    assert_eq!(received(&topics, "$SYS/app/now"), 1);
+    assert_eq!(received(&topics, "$SYS/app/later"), 1);
+    watcher.disconnect().await.unwrap();
+}
+
+#[test]
+fn config_file_key_allows_client_sys_publish_and_defaults_to_refusing() {
+    let defaults: BrokerConfig = serde_json::from_str("{}").unwrap();
+    assert!(!defaults.allow_client_sys_publish);
+    let allowed: BrokerConfig =
+        serde_json::from_str(r#"{"allow_client_sys_publish": true}"#).unwrap();
+    assert!(allowed.allow_client_sys_publish);
 }

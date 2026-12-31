@@ -346,7 +346,14 @@ let config = BrokerConfig::default()
 
 The equivalent config-file keys are `sys_topics_enabled` (bool) and `sys_topics_interval` (duration, e.g. `"60s"`).
 
-Clients cannot publish on `$SYS` or `$SYS/...`: the broker refuses such a PUBLISH with Not authorized (QoS 1 and 2 on MQTT 5) and drops a will on those topics, whatever the auth provider or ACL allows. Other `$` topics are not restricted.
+By default clients cannot publish on `$SYS` or `$SYS/...`: the broker refuses such a PUBLISH as if the auth provider had denied it (Not authorized at QoS 1 and 2 on MQTT 5, a closed connection at QoS 1 and 2 on MQTT 3.1.1, dropped at QoS 0) and drops a will on those topics, whatever the auth provider or ACL allows. Other `$` topics are not restricted. An application that takes client requests on `$SYS` topics can let the auth provider and ACL decide instead:
+
+```rust
+let config = BrokerConfig::default()
+    .with_allow_client_sys_publish(true);
+```
+
+The config-file key is `allow_client_sys_publish` (bool, default `false`).
 
 ## Client
 

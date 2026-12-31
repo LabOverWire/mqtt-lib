@@ -914,22 +914,32 @@ async fn takeover_does_not_resume_a_session_the_new_connection_starts_clean() {
     );
 }
 
-async fn dropped_will_count(topic: &str, client_id: &str, delay: Option<u32>) -> usize {
-    let broker = broker();
-    let (watcher, count) = watch_topic(&broker, client_id, topic).await;
+fn sys_allowing_broker() -> WasmBroker {
+    let mut config = WasmBrokerConfig::new();
+    config.set_allow_anonymous(true);
+    config.set_allow_client_sys_publish(true);
+    WasmBroker::with_config(config).unwrap()
+}
+
+async fn dropped_will_count(
+    broker: &WasmBroker,
+    topic: &str,
+    client_id: &str,
+    delay: Option<u32>,
+) -> usize {
+    let (watcher, count) = watch_topic(broker, client_id, topic).await;
     let mut will = WillMessage::new(topic, "offline");
     will.properties.will_delay_interval = delay;
     let session_expiry = if delay.is_some() { SESSION_EXPIRY } else { 0 };
-    let conn = RawClient::connect(&broker, client_id, true, session_expiry, Some(will)).await;
+    let conn = RawClient::connect(broker, client_id, true, session_expiry, Some(will)).await;
     conn.close_without_disconnect();
     sleep(2500).await;
     watcher.disconnect().await.unwrap();
     count.get()
 }
 
-async fn published_count(topic: &str, client_id: &str) -> usize {
-    let broker = broker();
-    let (watcher, count) = watch_topic(&broker, client_id, topic).await;
+async fn published_count(broker: &WasmBroker, topic: &str, client_id: &str) -> usize {
+    let (watcher, count) = watch_topic(broker, client_id, topic).await;
     let publisher = WasmMqttClient::new(format!("{client_id}-publisher"));
     publisher
         .connect_message_port_with_options(
@@ -948,11 +958,11 @@ async fn published_count(topic: &str, client_id: &str) -> usize {
 #[wasm_bindgen_test]
 async fn will_on_sys_topic_is_dropped() {
     assert_eq!(
-        dropped_will_count("$SYS/will", "wasm-sys-will", None).await,
+        dropped_will_count(&broker(), "$SYS/will", "wasm-sys-will", None).await,
         0
     );
     assert_eq!(
-        dropped_will_count("$x/will", "wasm-dollar-will", None).await,
+        dropped_will_count(&broker(), "$x/will", "wasm-dollar-will", None).await,
         1
     );
 }
@@ -960,17 +970,40 @@ async fn will_on_sys_topic_is_dropped() {
 #[wasm_bindgen_test]
 async fn delayed_will_on_sys_topic_is_dropped() {
     assert_eq!(
-        dropped_will_count("$SYS/delayed", "wasm-sys-delayed", Some(1)).await,
+        dropped_will_count(&broker(), "$SYS/delayed", "wasm-sys-delayed", Some(1)).await,
         0
     );
     assert_eq!(
-        dropped_will_count("$x/delayed", "wasm-dollar-delayed", Some(1)).await,
+        dropped_will_count(&broker(), "$x/delayed", "wasm-dollar-delayed", Some(1)).await,
         1
     );
 }
 
 #[wasm_bindgen_test]
 async fn client_publish_on_sys_topic_is_not_delivered() {
-    assert_eq!(published_count("$SYS/chat", "wasm-sys-pub").await, 0);
-    assert_eq!(published_count("$x/chat", "wasm-dollar-pub").await, 1);
+    assert_eq!(
+        published_count(&broker(), "$SYS/chat", "wasm-sys-pub").await,
+        0
+    );
+    assert_eq!(
+        published_count(&broker(), "$x/chat", "wasm-dollar-pub").await,
+        1
+    );
+}
+
+#[wasm_bindgen_test]
+async fn allowed_client_publish_and_wills_on_sys_topic_are_delivered() {
+    let broker = sys_allowing_broker();
+    assert_eq!(
+        published_count(&broker, "$SYS/app/status", "wasm-allowed-pub").await,
+        1
+    );
+    assert_eq!(
+        dropped_will_count(&broker, "$SYS/app/now", "wasm-allowed-will", None).await,
+        1
+    );
+    assert_eq!(
+        dropped_will_count(&broker, "$SYS/app/later", "wasm-allowed-delayed", Some(1)).await,
+        1
+    );
 }

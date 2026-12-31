@@ -389,6 +389,12 @@ impl WasmClientHandler {
         Identity::new(client_id, self.user_id.as_deref()).with_roles(&self.roles)
     }
 
+    pub(super) fn allows_client_sys_publish(&self) -> bool {
+        self.config
+            .read()
+            .is_ok_and(|config| config.allow_client_sys_publish)
+    }
+
     pub(super) fn set_roles(&mut self, roles: Vec<String>) {
         self.delivery_roles.borrow_mut().clone_from(&roles);
         self.roles = roles;
