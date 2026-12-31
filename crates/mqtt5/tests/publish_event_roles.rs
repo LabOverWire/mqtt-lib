@@ -254,3 +254,17 @@ async fn a_publish_event_after_reauthentication_carries_the_new_roles() {
     assert!(may_publish(&broker, before.identity(), "resp/alice").await);
     assert!(!may_publish(&broker, after.identity(), "resp/alice").await);
 }
+
+#[tokio::test]
+async fn a_publish_event_after_a_session_takeover_carries_the_new_connection_roles() {
+    let broker = broker(32503).await;
+    let first = connected(&broker, "alice", "alice", &["writer"]).await;
+    request(&first, "$DB/users/create", "resp/alice").await;
+    let first_event = broker.next_event().await;
+    let second = connected(&broker, "alice", "alice", &["auditor"]).await;
+    request(&second, "audit/log", "resp/alice").await;
+    let second_event = broker.next_event().await;
+    assert_eq!(&*first_event.roles, ["writer".to_string()]);
+    assert_eq!(&*second_event.roles, ["auditor".to_string()]);
+    assert!(!may_publish(&broker, second_event.identity(), "resp/alice").await);
+}

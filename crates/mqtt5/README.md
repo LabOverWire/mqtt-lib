@@ -275,7 +275,7 @@ Available hooks: `on_client_connect`, `on_client_subscribe`, `on_client_unsubscr
 
 The `ClientPublishEvent` includes MQTT 5.0 request/response fields (`response_topic`, `correlation_data`) enabling event handlers to see where clients want responses sent and echo back correlation data.
 
-The `ClientPublishEvent` also carries `roles`, the roles the publishing connection's credentials gave it (for example federated JWT roles), as they were when the publish arrived. Another connection of the same user has its own roles. To check a topic with the identity the broker authorized the publish with, for example a request's response topic, call `auth_provider.authorize_publish(event.identity(), topic)`, where `auth_provider` is `MqttBroker::auth_provider()`. `Identity::new(client_id, user_id)` has no roles and can give a different answer.
+The `ClientPublishEvent` also carries `roles`, the roles the publishing connection's credentials gave it (for example federated JWT roles), as they were when the publish arrived. Another connection of the same user has its own roles. To check a topic with the identity the broker authorized the publish with, for example a request's response topic, call `auth_provider.authorize_publish(event.identity(), topic)`, where `auth_provider` is `MqttBroker::auth_provider()`. `Identity::new(client_id, user_id)` has no roles and can give a different answer. After a configuration reload the broker authorizes with a provider built from the new configuration, but `auth_provider()` still returns the one built at startup, so the answers can differ (#529).
 
 ### Configuration
 
