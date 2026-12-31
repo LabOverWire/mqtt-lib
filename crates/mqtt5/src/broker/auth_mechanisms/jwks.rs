@@ -800,6 +800,20 @@ mod tests {
         assert!(rsa_jwk_to_der("AQAB", "AQAB").is_ok());
     }
 
+    #[test]
+    fn key_set_keeps_valid_keys_next_to_an_empty_rsa_key() {
+        let jwks_json = r#"{
+            "keys": [
+                {"kty": "RSA", "kid": "empty", "n": "", "e": "AQAB"},
+                {"kty": "RSA", "kid": "valid", "n": "AQAB", "e": "AQAB"}
+            ]
+        }"#;
+
+        let keys = parse_jwks_json(jwks_json).unwrap();
+        let kids: Vec<&str> = keys.iter().map(|key| key.kid.as_str()).collect();
+        assert_eq!(kids, ["valid"]);
+    }
+
     #[tokio::test]
     async fn test_jwks_cache_operations() {
         let cache = JwksCache::new();

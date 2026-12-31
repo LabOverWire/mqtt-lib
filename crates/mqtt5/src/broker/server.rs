@@ -403,9 +403,7 @@ async fn create_federated_jwt_provider(
             MqttError::Configuration(reason) => MqttError::Configuration(format!(
                 "Failed to create federated JWT provider: {reason}"
             )),
-            other => MqttError::Configuration(format!(
-                "Failed to create federated JWT provider: {other}"
-            )),
+            other => other,
         })?
         .with_clock_skew(federated_config.clock_skew_secs);
 
