@@ -399,8 +399,11 @@ async fn create_federated_jwt_provider(
     };
 
     let provider = FederatedJwtAuthProvider::new(federated_config.issuers.clone())
-        .map_err(|e| {
-            MqttError::Configuration(format!("Failed to create federated JWT provider: {e}"))
+        .map_err(|e| match e {
+            MqttError::Configuration(reason) => MqttError::Configuration(format!(
+                "Failed to create federated JWT provider: {reason}"
+            )),
+            other => other,
         })?
         .with_clock_skew(federated_config.clock_skew_secs);
 

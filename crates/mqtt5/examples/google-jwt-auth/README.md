@@ -160,6 +160,8 @@ EOF
   --ws-host 0.0.0.0:8080
 ```
 
+`refresh_interval_secs` (default 3600) must be between 1 and 31536000 (one year), and `cache_ttl_secs` (default 86400) must be at most 31536000. The broker refuses to start with a configuration error when either is out of range. A `cache_ttl_secs` of 0 is accepted and means fetched keys are never used, so only the fallback key verifies tokens.
+
 ## Troubleshooting
 
 ### "Not Authorized" on connect
