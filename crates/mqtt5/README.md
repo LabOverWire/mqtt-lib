@@ -353,7 +353,7 @@ let config = BrokerConfig::default()
     .with_allow_client_sys_publish(true);
 ```
 
-The config-file key is `allow_client_sys_publish` (bool, default `false`).
+The config-file key is `allow_client_sys_publish` (bool, default `false`). Changed by a configuration reload, it applies to connections accepted after the reload; a delayed will follows the setting in force when it was scheduled.
 
 ## Client
 
