@@ -123,6 +123,7 @@ pub struct BrokerConfig {
     #[serde(default)]
     pub echo_suppression_config: EchoSuppressionConfig,
     pub sys_topics_enabled: bool,
+    pub allow_client_sys_publish: bool,
     #[cfg_attr(not(target_arch = "wasm32"), serde(with = "humantime_serde"))]
     pub sys_topics_interval: Duration,
     #[serde(default)]
@@ -194,6 +195,7 @@ impl std::fmt::Debug for BrokerConfig {
             )
             .field("echo_suppression_config", &self.echo_suppression_config)
             .field("sys_topics_enabled", &self.sys_topics_enabled)
+            .field("allow_client_sys_publish", &self.allow_client_sys_publish)
             .field("sys_topics_interval", &self.sys_topics_interval)
             .field(
                 "max_outbound_rate_per_client",
@@ -252,6 +254,7 @@ impl Default for BrokerConfig {
             change_only_delivery_config: ChangeOnlyDeliveryConfig::default(),
             echo_suppression_config: EchoSuppressionConfig::default(),
             sys_topics_enabled: true,
+            allow_client_sys_publish: false,
             sys_topics_interval: Duration::from_secs(10),
             max_outbound_rate_per_client: 0,
             max_message_rate_per_client: 0,
@@ -437,6 +440,12 @@ impl BrokerConfig {
     #[must_use]
     pub fn with_sys_topics_enabled(mut self, enabled: bool) -> Self {
         self.sys_topics_enabled = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_allow_client_sys_publish(mut self, allow: bool) -> Self {
+        self.allow_client_sys_publish = allow;
         self
     }
 

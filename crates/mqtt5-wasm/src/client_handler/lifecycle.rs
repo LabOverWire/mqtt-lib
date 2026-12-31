@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tracing::{debug, warn};
 use wasm_bindgen_futures::spawn_local;
 
+use super::publish::refuses_sys_topic;
 use super::SharedWriter;
 
 use super::WasmClientHandler;
@@ -274,10 +275,11 @@ impl WasmClientHandler {
     }
 
     async fn authorize_will(&self, client_id: &str, publish: &PublishPacket) -> bool {
-        let authorized = self
-            .auth_provider
-            .authorize_publish(self.identity(client_id), &publish.topic_name)
-            .await;
+        let authorized = !refuses_sys_topic(self.allows_client_sys_publish(), &publish.topic_name)
+            && self
+                .auth_provider
+                .authorize_publish(self.identity(client_id), &publish.topic_name)
+                .await;
         if !authorized {
             warn!(
                 "Will for {} denied for topic {}",
@@ -411,6 +413,8 @@ impl WasmClientHandler {
         let roles = self.roles.clone();
         let client_id = client_id.to_string();
         let generation = self.generation;
+        let sys_topic_refused =
+            refuses_sys_topic(self.allows_client_sys_publish(), &publish.topic_name);
         spawn_local(async move {
             if let Either::Right(_) = select(Box::pin(sleep_secs(delay)), cancelled).await {
                 debug!(client_id, "Delayed will cancelled by a new connection");
@@ -420,12 +424,13 @@ impl WasmClientHandler {
                 debug!(client_id, "Delayed will cancelled by a new connection");
                 return;
             }
-            let authorized = auth_provider
-                .authorize_publish(
-                    Identity::new(&client_id, user_id.as_deref()).with_roles(&roles),
-                    &publish.topic_name,
-                )
-                .await;
+            let authorized = !sys_topic_refused
+                && auth_provider
+                    .authorize_publish(
+                        Identity::new(&client_id, user_id.as_deref()).with_roles(&roles),
+                        &publish.topic_name,
+                    )
+                    .await;
             if !authorized {
                 warn!(
                     "Delayed will for {client_id} denied for topic {}",
