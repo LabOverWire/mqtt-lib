@@ -124,8 +124,10 @@ These modules read the packet captures and the per-message traces. Each takes `-
 |---|---|
 | `lost_packets.py` | Topics carried by each lost packet against the topics that were delayed (Experiment 2) |
 | `loss_groups.py` | Share of loss bursts that delayed one topic with per-publish streams |
-| `send_holds.py` | Bursts that the broker held while the congestion window was full |
+| `send_holds.py` | Bursts that the broker held while the congestion window was full; `--hold-ms 15` gives the shares with the 15 ms criterion (Threats to Validity) |
+| `loss_repairs.py` | The two ways a loss is repaired at 125 msg/s with control-only delivery (Experiment 2, rate sweep) |
 | `hold_wait.py` | Split of the mean latency into hold and wait under publish jitter (Figure 7) |
+| `tail_hold.py` | Hold of the slowest 1% of each topic's messages in the two brokers (Experiment 2, comparison with EMQX) |
 | `round_pacing.py` | Packet groups of each publish round in the `holgrid` captures and late messages of `holpayload` on the clean link (Experiment 2, payload size) |
 | `spike_threshold.py` | Co-delayed topics with a lower spike threshold (Threats to Validity) |
 

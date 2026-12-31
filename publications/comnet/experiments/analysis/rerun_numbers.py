@@ -67,7 +67,10 @@ EMQX_LAYOUT = {
     "emqx-substreams": "per-topic",
     "mqtt5-pertopic": "per-topic",
     "emqx-substreams-wildcard": "wildcard",
+    "mqtt5-pertopic-wildcard": "per-topic",
 }
+LAYOUT_PHASES = ("holemqx", "emqxpackets")
+SEQUENCE_RESTART_NS = 1_000_000_000
 PACING_TOLERANCE = 0.02
 WARMUP_S = 5.0
 SKEW_MS = 20.0
@@ -202,6 +205,25 @@ def stream_layout(messages, config, topics):
     }
 
 
+def burst_spread(messages):
+    published = {}
+    with open(messages, newline="") as handle:
+        for row in csv.DictReader(handle):
+            published.setdefault(row["seq"], []).append(int(row["publish_ns"]))
+    spreads = []
+    for times in published.values():
+        times = np.sort(np.array(times, dtype=np.int64))
+        restarts = np.flatnonzero(np.diff(times) > SEQUENCE_RESTART_NS) + 1
+        spreads += [(burst[-1] - burst[0]) / 1e6 for burst in np.split(times, restarts)]
+    if not spreads:
+        return None
+    return {
+        "bursts": len(spreads),
+        "median_ms": float(np.median(spreads)),
+        "max_ms": float(max(spreads)),
+    }
+
+
 def co_occurrence(messages, topics):
     arrays = excess.load_topics(messages, topics)
     if not any(len(latency) for _, latency in arrays):
@@ -251,13 +273,14 @@ def hol_run(directory, label, key):
     }
     if traced:
         record |= co_occurrence(messages, config["topics"])
+        record["burst_spread"] = burst_spread(messages)
     quic = quic_stats(directory, label)
     if quic:
         record["quic"] = quic
     tcp_info = tcp_info_stats(directory, label)
     if tcp_info:
         record["tcp_info"] = tcp_info
-    if traced and key["config"] in EMQX_LAYOUT and key["phase"] == "holemqx":
+    if traced and key["config"] in EMQX_LAYOUT and key["phase"] in LAYOUT_PHASES:
         record["layout"] = stream_layout(messages, key["config"], config["topics"])
     return record
 
@@ -457,6 +480,13 @@ def hol_summary(runs):
             "rto_lift": spread(nested(sampled, "tcp_info", "rto_lift")),
             "timeouts_vs_p99": spearman(timeouts, [r["p99_ms"] for r in sampled]),
         }
+    spreads = [run["burst_spread"] for run in runs if run.get("burst_spread")]
+    if spreads:
+        summary["burst_spread_ms"] = {
+            "runs": len(spreads),
+            "median_of_run_medians": statistics.median(s["median_ms"] for s in spreads),
+            "max": max(s["max_ms"] for s in spreads),
+        }
     layouts = [run["layout"] for run in runs if run.get("layout")]
     if layouts:
         summary["layout"] = {
@@ -581,7 +611,17 @@ def mann_whitney(left, right):
     return float(result.statistic), float(result.pvalue)
 
 
-def pairwise(cells):
+def context_fields(key):
+    return {k: key[k] for k in ("mode", "loss", "payload", "rate")} | {
+        "params": {k: v for k, v in key["params"].items() if k != "rto"}
+    }
+
+
+def run_values(cell, field):
+    return finite(r.get(field) for r in cell["runs"] if "error" not in r)
+
+
+def pairwise(cells, field="p99_ms"):
     contexts = {}
     for cell in cells.values():
         if cell["key"]["workload"] == "hol":
@@ -589,27 +629,66 @@ def pairwise(cells):
     rows = []
     for members in contexts.values():
         for left, right in combinations(sorted(members, key=lambda c: c["id"]), 2):
-            a = finite(r.get("p99_ms") for r in left["runs"] if "error" not in r)
-            b = finite(r.get("p99_ms") for r in right["runs"] if "error" not in r)
+            a = run_values(left, field)
+            b = run_values(right, field)
             statistic, p_value = mann_whitney(a, b)
             if statistic is None:
                 continue
             rows.append(
                 {
-                    "context": {
-                        k: left["key"][k] for k in ("mode", "loss", "payload", "rate")
-                    }
-                    | {
-                        "params": {
-                            k: v for k, v in left["key"]["params"].items() if k != "rto"
-                        }
-                    },
+                    "context": context_fields(left["key"]),
                     "a": arm_of(left["key"]),
                     "b": arm_of(right["key"]),
                     "n_a": len(a),
                     "n_b": len(b),
                     "median_a": float(np.median(a)),
                     "median_b": float(np.median(b)),
+                    "u": statistic,
+                    "p": p_value,
+                }
+            )
+    return rows
+
+
+def adjacent_steps(cells, field="K"):
+    series = {}
+    for cell in cells.values():
+        key = cell["key"]
+        if key["workload"] != "hol":
+            continue
+        for name, value in key["params"].items():
+            if not value.isdigit():
+                continue
+            rest = {k: v for k, v in key["params"].items() if k != name}
+            fixed = json.dumps(
+                [key["mode"], key["config"], key["loss"], key["payload"], rest],
+                sort_keys=True,
+            )
+            series.setdefault((name, fixed), []).append((int(value), cell))
+    rows = []
+    for (name, _), members in series.items():
+        members.sort(key=lambda member: member[0])
+        for (low, left), (high, right) in zip(members, members[1:]):
+            a, b = run_values(left, field), run_values(right, field)
+            statistic, p_value = mann_whitney(a, b)
+            if statistic is None:
+                continue
+            key = left["key"]
+            rows.append(
+                {
+                    "arm": arm_of(key),
+                    "mode": key["mode"],
+                    "loss": key["loss"],
+                    "fixed": {k: v for k, v in key["params"].items() if k != name},
+                    "varied": name,
+                    "low": low,
+                    "high": high,
+                    "n_low": len(a),
+                    "n_high": len(b),
+                    "mean_low": statistics.fmean(a),
+                    "mean_high": statistics.fmean(b),
+                    "min_high": min(b),
+                    "max_high": max(b),
                     "u": statistic,
                     "p": p_value,
                 }
@@ -784,6 +863,8 @@ def collect(results, jobs=1, phases=None) -> dict:
         numbers["phases"][phase] = {
             "cells": dict(sorted(cells.items())),
             "pairwise": pairwise(cells),
+            "pairwise_co_delayed": pairwise(cells, "K"),
+            "adjacent_co_delayed": adjacent_steps(cells),
             "derived": derived(cells),
         }
     return clean_mapping(numbers)
@@ -897,7 +978,7 @@ def hol_table(cells):
     return table(header, rows)
 
 
-def pairwise_table(rows):
+def pairwise_table(rows, digits=1):
     header = ["context", "a", "b", "n a", "n b", "median a", "median b", "U", "p"]
     body = []
     for row in rows:
@@ -913,13 +994,77 @@ def pairwise_table(rows):
                 row["b"],
                 row["n_a"],
                 row["n_b"],
-                number(row["median_a"]),
-                number(row["median_b"]),
+                number(row["median_a"], digits),
+                number(row["median_b"], digits),
                 number(row["u"]),
                 f"{row['p']:.4g}",
             ]
         )
     return table(header, body)
+
+
+def adjacent_table(rows):
+    header = [
+        "arm",
+        "loss %",
+        "fixed",
+        "varied",
+        "from",
+        "to",
+        "n from",
+        "n to",
+        "mean from",
+        "mean to",
+        "min to",
+        "max to",
+        "U",
+        "p",
+    ]
+    body = [
+        [
+            f"{row['mode']} {row['arm']}",
+            row["loss"],
+            " ".join(f"{k}={v}" for k, v in row["fixed"].items()) or "-",
+            row["varied"],
+            row["low"],
+            row["high"],
+            row["n_low"],
+            row["n_high"],
+            number(row["mean_low"], 2),
+            number(row["mean_high"], 2),
+            number(row["min_high"], 2),
+            number(row["max_high"], 2),
+            number(row["u"]),
+            f"{row['p']:.4g}",
+        ]
+        for row in rows
+    ]
+    return table(header, body)
+
+
+def burst_spread_table(cells):
+    header = [
+        "cell",
+        "loss %",
+        "runs",
+        "median of run medians ms",
+        "max ms",
+    ]
+    rows = [
+        [
+            cell_name(cell["key"]),
+            cell["key"]["loss"],
+            cell["summary"]["burst_spread_ms"]["runs"],
+            number(cell["summary"]["burst_spread_ms"]["median_of_run_medians"], 3),
+            number(cell["summary"]["burst_spread_ms"]["max"], 3),
+        ]
+        for cell in cells
+        if cell["summary"].get("burst_spread_ms")
+    ]
+    if not rows:
+        return []
+    title = "**Spread of the scheduled send times within a burst**"
+    return [title, "", *table(header, rows)]
 
 
 def quic_table(cells):
@@ -1230,11 +1375,30 @@ def phase_markdown(phase, data):
         lines += limits_table(single)
     if hol:
         lines += hol_table(hol)
-        for extra in (quic_table(hol), tcp_info_table(hol), layout_table(hol)):
+        for extra in (
+            quic_table(hol),
+            tcp_info_table(hol),
+            layout_table(hol),
+            burst_spread_table(hol),
+        ):
             lines += extra
         if data["pairwise"]:
             lines += ["**Two-sided Mann-Whitney U on the per-run p99**", ""]
             lines += pairwise_table(data["pairwise"])
+        if data.get("pairwise_co_delayed"):
+            lines += [
+                "**Two-sided Mann-Whitney U on the per-run number of"
+                " co-delayed topics (K)**",
+                "",
+            ]
+            lines += pairwise_table(data["pairwise_co_delayed"], 2)
+        if data.get("adjacent_co_delayed"):
+            lines += [
+                "**Two-sided Mann-Whitney U on K between adjacent values of"
+                " one parameter**",
+                "",
+            ]
+            lines += adjacent_table(data["adjacent_co_delayed"])
     lines += derived_tables(data["derived"])
     return lines + flags(cells)
 

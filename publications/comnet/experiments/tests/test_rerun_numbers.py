@@ -531,3 +531,133 @@ def test_smoke_data_covers_every_cell_type(tmp_path):
     assert checked.returncode == 0, checked.stderr
     assert checked.stdout.splitlines()[-1].startswith("SUMMARY PASS=")
     assert "NOTE tputmethod has no router mode" in checked.stdout
+
+
+def hol_cell(config, values, params=None, phase="holsweep", field="K"):
+    key = {
+        "phase": phase,
+        "mode": "router",
+        "config": config,
+        "loss": 1,
+        "workload": "hol",
+        "payload": None,
+        "rate": None,
+        "params": params or {},
+    }
+    name = f"{config} {json.dumps(key['params'], sort_keys=True)}"
+    return name, {"id": name, "key": key, "runs": [{field: v} for v in values]}
+
+
+def write_trace(path, rows):
+    with open(path, "w", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(["topic_idx", "seq", "publish_ns", "stream_id"])
+        writer.writerows(rows)
+
+
+def test_burst_spread_is_the_gap_between_first_and_last_send_of_a_burst(tmp_path):
+    trace = tmp_path / "run_messages.csv"
+    write_trace(
+        trace,
+        [
+            [0, 0, T0, 0],
+            [1, 0, T0 + 30_000, 0],
+            [0, 1, T0 + 1_000_000, 0],
+            [1, 1, T0 + 1_010_000, 0],
+            [0, 2, T0 + 2_000_000, 0],
+            [0, 0, T0 + 5_000_000_000, 0],
+            [1, 0, T0 + 5_000_020_000, 0],
+        ],
+    )
+    spread = rerun_numbers.burst_spread(trace)
+    assert spread["bursts"] == 4
+    assert spread["median_ms"] == pytest.approx(0.015)
+    assert spread["max_ms"] == pytest.approx(0.03)
+
+
+def test_burst_spread_of_a_case_is_summarised_and_printed(synthetic):
+    _, numbers = synthetic
+    traced = cell(numbers, "holref", "holref_router_tcp_qos0_loss1pct")
+    assert traced["runs"][0]["burst_spread"] == {
+        "bursts": 20,
+        "median_ms": 0.0,
+        "max_ms": 0.0,
+    }
+    assert traced["summary"]["burst_spread_ms"] == {
+        "runs": 1,
+        "median_of_run_medians": 0.0,
+        "max": 0.0,
+    }
+    text = rerun_numbers.markdown(numbers)
+    assert "**Spread of the scheduled send times within a burst**" in text
+    assert "| router tcp qos=0 | 1 | 1 | 0.000 | 0.000 |" in text
+
+
+def test_pairwise_test_on_co_delayed_topics():
+    cells = dict(
+        [
+            hol_cell("quic-ctl", [5.0, 5.2, 5.4, 5.6]),
+            hol_cell("quic-ptopic", [2.0, 2.2, 2.4, 2.6]),
+        ]
+    )
+    rows = rerun_numbers.pairwise(cells, "K")
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row["a"], row["b"]) == ("quic-ctl", "quic-ptopic")
+    assert (row["median_a"], row["median_b"]) == pytest.approx((5.3, 2.3))
+    assert row["u"] == 16.0 and row["p"] == pytest.approx(2 / 70)
+    assert rerun_numbers.pairwise(cells) == []
+
+
+def test_adjacent_steps_compare_neighbouring_values_of_one_parameter():
+    cells = dict(
+        [
+            hol_cell("quic-ppub", [0.2, 0.3, 0.4], {"topics": "2", "holrate": "500"}),
+            hol_cell("quic-ppub", [5.0, 5.1, 5.2], {"topics": "16", "holrate": "500"}),
+            hol_cell("quic-ppub", [1.7, 4.0, 7.0], {"topics": "32", "holrate": "500"}),
+            hol_cell("quic-ppub", [0.1, 0.2, 0.3], {"topics": "8", "holrate": "125"}),
+            hol_cell("tcp", [6.0, 6.1, 6.2], {"topics": "32", "holrate": "500"}),
+        ]
+    )
+    rows = rerun_numbers.adjacent_steps(cells)
+    steps = [(r["arm"], r["varied"], r["low"], r["high"]) for r in rows]
+    assert steps == [("quic-ppub", "topics", 2, 16), ("quic-ppub", "topics", 16, 32)]
+    last = rows[1]
+    assert last["fixed"] == {"holrate": "500"}
+    assert (last["min_high"], last["max_high"]) == (1.7, 7.0)
+    assert last["mean_low"] == pytest.approx(5.1)
+    assert last["u"] == 6.0 and last["p"] == pytest.approx(0.7)
+
+
+def test_tests_on_co_delayed_topics_are_printed():
+    cells = dict(
+        [
+            hol_cell("quic-ppub", [5.0, 5.1, 5.2], {"topics": "16"}),
+            hol_cell("quic-ppub", [1.7, 4.0, 7.0], {"topics": "32"}),
+            hol_cell("tcp", [6.0, 6.1, 6.2], {"topics": "32"}),
+        ]
+    )
+    pairs = rerun_numbers.pairwise_table(rerun_numbers.pairwise(cells, "K"), 2)
+    assert "| router loss=1 topics=32 | quic-ppub | tcp | 3 | 3 | 4.00 | 6.10 |" in (
+        "\n".join(pairs)
+    )
+    steps = rerun_numbers.adjacent_table(rerun_numbers.adjacent_steps(cells))
+    assert (
+        "| router quic-ppub | 1 | - | topics | 16 | 32 | 3 | 3 | 5.10 | 4.23 "
+        "| 1.70 | 7.00 | 6.0 | 0.7 |" in steps
+    )
+
+
+def test_wildcard_subscriber_of_per_topic_delivery_has_a_stream_per_topic(tmp_path):
+    trace = tmp_path / "run_messages.csv"
+    write_trace(trace, [[t, s, T0, 3 + 2 * t] for t in range(8) for s in range(3)])
+    layout = rerun_numbers.stream_layout(trace, "mqtt5-pertopic-wildcard", 8)
+    assert layout == {
+        "expected": "per-topic",
+        "data_streams": 8,
+        "topic_stream_pairs": 8,
+        "ok": True,
+    }
+    write_trace(trace, [[t, s, T0, 4] for t in range(8) for s in range(3)])
+    assert not rerun_numbers.stream_layout(trace, "mqtt5-pertopic-wildcard", 8)["ok"]
+    assert "emqxpackets" in rerun_numbers.LAYOUT_PHASES

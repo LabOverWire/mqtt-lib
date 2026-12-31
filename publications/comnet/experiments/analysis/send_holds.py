@@ -28,6 +28,7 @@ ETHERNET_BYTES = 14
 ACK_ONLY_BYTES = 60
 ON_ARRIVAL_NS = 1_500_000
 LEAD_NS = 200_000
+EARLY_NS = 500_000
 LAG_SEARCH_NS = 5_000_000
 SENT_SHARE = 0.75
 SETTLED_SHARE = 0.25
@@ -93,24 +94,26 @@ def clock_lag(arrivals, send_times, search_ns=LAG_SEARCH_NS):
 def send_holds(arrivals, send_times, send_sizes):
     sent = np.concatenate([[0], np.cumsum(send_sizes)])
     before = np.searchsorted(send_times, arrivals)
+    early = np.searchsorted(send_times, arrivals - EARLY_NS)
     burst_bytes = float(
         np.median(
             sent[np.searchsorted(send_times, arrivals + ON_ARRIVAL_NS)] - sent[before]
         )
     )
+    settled = SETTLED_SHARE * burst_bytes
     holds = np.zeros(len(arrivals), dtype=np.int64)
-    owed = 0.0
+    due = float(sent[before[0]])
     for index, arrival in enumerate(arrivals):
-        target = sent[before[index]] + owed + SENT_SHARE * burst_bytes
-        packet = int(np.searchsorted(sent, target, side="left")) - 1
+        if due - sent[early[index]] < settled:
+            due = float(sent[early[index]])
+        elif due - sent[before[index]] < settled:
+            due = float(sent[before[index]])
+        packet = int(np.searchsorted(sent, due + SENT_SHARE * burst_bytes)) - 1
         if packet >= len(send_times):
             holds[index] = send_times[-1] - arrival
         else:
             holds[index] = max(0, send_times[packet] - arrival)
-        if index + 1 < len(arrivals):
-            owed += burst_bytes - (sent[before[index + 1]] - sent[before[index]])
-            if owed < SETTLED_SHARE * burst_bytes:
-                owed = 0.0
+        due += burst_bytes
     return holds, burst_bytes
 
 
@@ -168,12 +171,12 @@ def share(mask, of):
     return float(mask[of].mean()) if of.any() else None
 
 
-def summarise_case(runs):
+def summarise_case(runs, hold_ns=HOLD_NS):
     holds = np.concatenate([r["holds"] for r in runs])
     delayed = np.concatenate([r["delayed"] for r in runs])
     outstanding = np.concatenate([r["outstanding"] for r in runs])
     since_ack = np.concatenate([r["since_ack"] for r in runs])
-    held = holds >= HOLD_NS
+    held = holds >= hold_ns
     several = delayed >= 2
     return {
         "runs": len(runs),
@@ -202,7 +205,7 @@ def summarise_case(runs):
     }
 
 
-def summarise(results: Path):
+def summarise(results: Path, hold_ns=HOLD_NS):
     out = {}
     for name, config in CONFIGS.items():
         for rate in RATES:
@@ -213,7 +216,7 @@ def summarise(results: Path):
             )
             if labels:
                 out[f"{name} {rate} msg/s"] = summarise_case(
-                    [analyse_run(label) for label in labels]
+                    [analyse_run(label) for label in labels], hold_ns
                 )
     return out
 
@@ -221,5 +224,10 @@ def summarise(results: Path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--results", type=Path, required=True)
+    parser.add_argument("--hold-ms", type=float, default=HOLD_NS / 1e6)
     arguments = parser.parse_args()
-    json.dump(summarise(arguments.results), sys.stdout, indent=1)
+    json.dump(
+        summarise(arguments.results, int(arguments.hold_ms * 1e6)),
+        sys.stdout,
+        indent=1,
+    )

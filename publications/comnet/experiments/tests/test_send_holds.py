@@ -78,3 +78,11 @@ def test_clock_lag_is_the_median_send_delay():
     arrivals = np.arange(40) * PERIOD
     times, _ = sends(set(), 0)
     assert send_holds.clock_lag(arrivals, times) == 300_000
+
+
+def test_a_burst_sent_just_before_its_estimated_arrival_is_not_held():
+    arrivals = np.arange(40) * PERIOD
+    times, sizes = sends(set(), 0)
+    times[80:83] = 10 * PERIOD - 100_000
+    holds, _ = send_holds.send_holds(arrivals, times, sizes)
+    assert holds.max() == 300_000

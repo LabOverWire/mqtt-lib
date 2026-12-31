@@ -104,7 +104,12 @@ def blocked_events(label):
     return total
 
 
-def split_run(label, published, latency_us, median_us, allowance_ns):
+Sends = collections.namedtuple(
+    "Sends", "packets typical arrivals payload was_lost measured message_bytes acks"
+)
+
+
+def first_transmissions(label, published, median_us, allowance_ns):
     router = lost_packets.read_packets(f"{label}_router.pcap")
     broker = collections.Counter(p.source for p in router).most_common(1)[0][0]
     port = collections.Counter(
@@ -131,14 +136,32 @@ def split_run(label, published, latency_us, median_us, allowance_ns):
     payload = sizes - lost_packets.PACKET_OVERHEAD
     message_bytes = MESSAGE_SHARE * payload[measured & ~was_lost].sum() / len(published)
     packets = first_sends(published, typical, sizes, message_bytes)
-    assigned = packets >= 0
-    hold = (typical[packets[assigned]] - published[assigned]) / 1e6
-    hold = hold - np.median(hold)
+    return Sends(
+        packets, typical, arrivals, payload, was_lost, measured, message_bytes, acks
+    )
+
+
+def message_holds(sends, published):
+    assigned = sends.packets >= 0
+    hold = (sends.typical[sends.packets[assigned]] - published[assigned]) / 1e6
+    return assigned, hold - np.median(hold)
+
+
+def split_run(label, published, latency_us, median_us, allowance_ns):
+    sends = first_transmissions(label, published, median_us, allowance_ns)
+    packets, payload, was_lost, measured = (
+        sends.packets,
+        sends.payload,
+        sends.was_lost,
+        sends.measured,
+    )
+    message_bytes = sends.message_bytes
+    assigned, hold = message_holds(sends, published)
     extra = (latency_us[assigned] - median_us) / 1000
     held = hold > HELD_MS
     held_packets = np.unique(packets[assigned][held])
     other_packets = np.setdiff1d(np.unique(packets[assigned][~held]), held_packets)
-    prompt = after_ack(arrivals - send_holds.PATH_DELAY_NS, acks)
+    prompt = after_ack(sends.arrivals - send_holds.PATH_DELAY_NS, sends.acks)
     return {
         "hold_ms": float(hold.mean()),
         "wait_ms": float(extra.mean() - hold.mean()),
