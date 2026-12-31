@@ -5,6 +5,7 @@ use crate::packet::disconnect::DisconnectPacket;
 use crate::packet::Packet;
 use crate::protocol::v5::reason_codes::ReasonCode;
 use std::collections::HashSet;
+use std::sync::Arc;
 use tracing::warn;
 
 use super::{AuthState, ClientHandler};
@@ -92,7 +93,7 @@ impl ClientHandler {
         let unchanged = self.user_id.as_deref() == Some(user_id.as_str());
         let owner = Some(user_id);
         self.user_id.clone_from(&owner);
-        self.roles = roles.map(Vec::from_iter).unwrap_or_default();
+        self.roles = roles.map(Arc::from_iter).unwrap_or_default();
         let Some(mut session) = self.session.take() else {
             return Ok(());
         };
@@ -147,7 +148,7 @@ impl ClientHandler {
 
                 if let Some(pending) = self.pending_connect.take() {
                     self.user_id = result.user_id;
-                    self.roles = result.roles.map(Vec::from_iter).unwrap_or_default();
+                    self.roles = result.roles.map(Arc::from_iter).unwrap_or_default();
                     self.connack_auth_data = result.auth_data;
                     self.authenticated_connect = Some(pending);
                 } else {

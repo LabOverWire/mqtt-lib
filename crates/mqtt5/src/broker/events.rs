@@ -1,3 +1,4 @@
+use crate::broker::auth::Identity;
 use bytes::Bytes;
 use mqtt5_protocol::packet::publish::PublishPacket;
 use mqtt5_protocol::packet::suback::SubAckReasonCode as ProtocolSubAckReasonCode;
@@ -91,6 +92,7 @@ pub struct ClientUnsubscribeEvent {
 pub struct ClientPublishEvent {
     pub client_id: Arc<str>,
     pub user_id: Option<Arc<str>>,
+    pub roles: Arc<[String]>,
     pub topic: Arc<str>,
     pub payload: Bytes,
     pub qos: QoS,
@@ -98,6 +100,13 @@ pub struct ClientPublishEvent {
     pub packet_id: Option<u16>,
     pub response_topic: Option<Arc<str>>,
     pub correlation_data: Option<Bytes>,
+}
+
+impl ClientPublishEvent {
+    #[must_use]
+    pub fn identity(&self) -> Identity<'_> {
+        Identity::new(&self.client_id, self.user_id.as_deref()).with_roles(&self.roles)
+    }
 }
 
 #[derive(Debug, Clone)]
