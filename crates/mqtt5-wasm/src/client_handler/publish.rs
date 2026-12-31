@@ -16,6 +16,10 @@ use super::SharedWriter;
 
 use super::WasmClientHandler;
 
+pub(super) fn refuses_sys_topic(allow_client_sys_publish: bool, topic: &str) -> bool {
+    !allow_client_sys_publish && (topic == "$SYS" || topic.starts_with("$SYS/"))
+}
+
 impl WasmClientHandler {
     pub(super) async fn handle_publish(
         &mut self,
@@ -31,10 +35,11 @@ impl WasmClientHandler {
         })?;
         self.stats.publish_received(publish.payload.len());
 
-        let authorized = self
-            .auth_provider
-            .authorize_publish(self.identity(client_id), &publish.topic_name)
-            .await;
+        let authorized = !refuses_sys_topic(self.allows_client_sys_publish(), &publish.topic_name)
+            && self
+                .auth_provider
+                .authorize_publish(self.identity(client_id), &publish.topic_name)
+                .await;
 
         if !authorized {
             warn!(

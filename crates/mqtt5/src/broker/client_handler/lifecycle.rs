@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
+use super::publish::refuses_sys_topic;
 use super::ClientHandler;
 
 impl ClientHandler {
@@ -111,6 +112,8 @@ impl ClientHandler {
         let client_id = client_id.to_string();
         let generation = self.generation;
         let skip_bridges = self.skip_bridge_forwarding;
+        let sys_topic_refused =
+            refuses_sys_topic(self.config.allow_client_sys_publish, &publish.topic_name);
         let mut shutting_down = self.router.will_settle_signal();
         tokio::spawn(async move {
             tokio::select! {
@@ -127,12 +130,13 @@ impl ClientHandler {
                 debug!(client_id, "Delayed will cancelled by a new connection");
                 return;
             }
-            let authorized = auth_provider
-                .authorize_publish(
-                    Identity::new(&client_id, user_id.as_deref()).with_roles(&roles),
-                    &publish.topic_name,
-                )
-                .await;
+            let authorized = !sys_topic_refused
+                && auth_provider
+                    .authorize_publish(
+                        Identity::new(&client_id, user_id.as_deref()).with_roles(&roles),
+                        &publish.topic_name,
+                    )
+                    .await;
             if !authorized {
                 warn!(
                     "Delayed will for {client_id} denied for topic {}",
@@ -150,13 +154,15 @@ impl ClientHandler {
     }
 
     async fn authorize_will(&self, client_id: &str, publish: &PublishPacket) -> bool {
-        let authorized = self
-            .auth_provider
-            .authorize_publish(
-                Identity::new(client_id, self.user_id.as_deref()).with_roles(&self.roles),
-                &publish.topic_name,
-            )
-            .await;
+        let authorized =
+            !refuses_sys_topic(self.config.allow_client_sys_publish, &publish.topic_name)
+                && self
+                    .auth_provider
+                    .authorize_publish(
+                        Identity::new(client_id, self.user_id.as_deref()).with_roles(&self.roles),
+                        &publish.topic_name,
+                    )
+                    .await;
         if !authorized {
             warn!(
                 "Will for {} denied for topic {}",

@@ -328,12 +328,11 @@ async fn dollar_will_past_the_count_limit(topic: &str) -> FiredWill {
 }
 
 #[tokio::test]
-async fn client_retained_wills_on_dollar_topics_are_held_to_the_count_limit() {
+async fn client_retained_will_on_a_dollar_topic_is_held_to_the_count_limit() {
     let held = FiredWill {
         delivered_live: true,
         stored: false,
     };
-    assert_eq!(dollar_will_past_the_count_limit("$SYS/will").await, held);
     assert_eq!(dollar_will_past_the_count_limit("$x/will").await, held);
 }
 
