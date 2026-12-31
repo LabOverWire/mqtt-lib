@@ -19,6 +19,7 @@ pub const AUTH: u8 = 15;
 pub const PROP_ASSIGNED_CLIENT_IDENTIFIER: u8 = 0x12;
 pub const PROP_SERVER_KEEP_ALIVE: u8 = 0x13;
 pub const PROP_AUTHENTICATION_METHOD: u8 = 0x15;
+pub const PROP_AUTHENTICATION_DATA: u8 = 0x16;
 pub const PROP_REASON_STRING: u8 = 0x1F;
 pub const PROP_RECEIVE_MAXIMUM: u8 = 0x21;
 pub const PROP_TOPIC_ALIAS_MAXIMUM: u8 = 0x22;
@@ -253,9 +254,19 @@ pub fn properties(props: &[u8]) -> Vec<u8> {
 
 #[must_use]
 pub fn connack(session_present: bool, props: &[u8]) -> Vec<u8> {
-    let mut body = vec![u8::from(session_present), 0x00];
+    connack_with_reason(session_present, 0x00, props)
+}
+
+#[must_use]
+pub fn connack_with_reason(session_present: bool, reason: u8, props: &[u8]) -> Vec<u8> {
+    let mut body = vec![u8::from(session_present), reason];
     body.extend(properties(props));
     wrap_fixed_header(0x20, &body)
+}
+
+#[must_use]
+pub fn disconnect(reason: u8) -> Vec<u8> {
+    wrap_fixed_header(0xE0, &[reason, 0x00])
 }
 
 #[must_use]

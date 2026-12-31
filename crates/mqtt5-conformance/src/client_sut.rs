@@ -32,6 +32,7 @@ pub struct ConnectSpec {
     pub will: Option<WillSpec>,
     pub credentials: Option<(String, Vec<u8>)>,
     pub authentication: Option<AuthSpec>,
+    pub announce_authentication_method: bool,
     pub request_problem_information: Option<bool>,
     pub receive_maximum: Option<u16>,
     pub topic_alias_maximum: Option<u16>,
@@ -51,6 +52,7 @@ impl ConnectSpec {
             will: None,
             credentials: None,
             authentication: None,
+            announce_authentication_method: true,
             request_problem_information: None,
             receive_maximum: None,
             topic_alias_maximum: None,
@@ -98,6 +100,13 @@ impl ConnectSpec {
     #[must_use]
     pub fn with_authentication(mut self, authentication: AuthSpec) -> Self {
         self.authentication = Some(authentication);
+        self
+    }
+
+    #[must_use]
+    pub fn with_unannounced_authentication(mut self, authentication: AuthSpec) -> Self {
+        self.authentication = Some(authentication);
+        self.announce_authentication_method = false;
         self
     }
 
@@ -321,8 +330,9 @@ mod inprocess {
         if let Some((username, password)) = &spec.credentials {
             options = options.with_credentials(username.clone(), password);
         }
-        if let Some(authentication) = &spec.authentication {
-            options.properties.authentication_method = Some(authentication.method.clone());
+        if spec.announce_authentication_method {
+            options.properties.authentication_method =
+                spec.authentication.as_ref().map(|a| a.method.clone());
         }
         options.properties.request_problem_information = spec.request_problem_information;
         if let Some(receive_maximum) = spec.receive_maximum {

@@ -42,6 +42,30 @@
 
 ## Diary Entries
 
+### Client SUT mode, phase 2: `conf_client_d.rs` (2026-12-30)
+
+**Trigger**: #166 part 2, fourth step. `conf_client_d.rs` held 28 client tests with their own fake broker: topic and Shared Subscription validation (4.7, 4.8.2), send quota (4.9), enhanced authentication (4.12), closing after an error Reason Code (4.13) and WebSocket framing (6.0).
+
+**Adapter changes**:
+- `ConnectSpec::with_unannounced_authentication` gives the client a challenge handler but no Authentication Method in its CONNECT, for the MQTT-4.12.0-7 tests with a client that could answer.
+- `scripted_broker` gains `connack_with_reason`, `disconnect` and `PROP_AUTHENTICATION_DATA`.
+
+**Port**: 22 tests. Two new modules, `section4_topics` (8) and `section4_enhanced_auth` (9), two tests in `section4_flow_control` and three in `section4_error_handling`. They cite 17 statements, and the existing `queued_messages_flushed_within_server_receive_maximum` now also cites MQTT-4.9.0-2, whose rule it already checked. 4 statements that had no test (MQTT-4.7.3-3, MQTT-4.12.0-3 and MQTT-4.12.0-5 Untested, MQTT-4.12.1-1 NotApplicable) are now Tested, so 205 of 251 are.
+- Every topic test also sends a valid control topic or filter and requires it on the wire, so a client that refuses everything cannot pass by silence. Any topic or filter on the wire other than the control one counts, so a mangled encoding of a refused one is caught too.
+- The Shared Subscription cases are split by statement: an empty ShareName (`$share//x`, `$share/`) is MQTT-4.8.2-1; a ShareName with `+` or `#`, or one not followed by `/` and a Topic Filter (`$share/g`, `$share/g/`), is MQTT-4.8.2-2, whose normative text includes that second sentence. `$share/g/a/#/b` moved to the MQTT-4.7.1-1 test, since its fault is the `#` in the filter.
+- The initial send quota test asserted exactly Receive Maximum. MQTT-4.9.0-1 asks for a non-zero quota not exceeding Receive Maximum, so the test now asserts at least one PUBLISH (MQTT-4.9.0-1) and at most two with Receive Maximum 2 (MQTT-4.9.0-2).
+- Citation corrections: the CONNACK 0x8C/0x87 mid-authentication test cited MQTT-4.12.0-1 and MQTT-4.12.0-4, whose subject is the Server; the Client's duty to close after a CONNACK of 0x80 or above is MQTT-4.13.2-1, which it now cites. The Server DISCONNECT 0x87 during re-authentication test cites MQTT-4.12.1-2 and MQTT-4.13.2-1.
+- Three tests stay in `conf_client_d.rs` besides the 8 WebSocket tests: the valid filter over-refusal test (no statement), the close and connect failure after an AUTH answering a CONNECT without Authentication Method (MQTT-4.12.0-6 binds the Server, so its message no longer names it), and the rejection of AUTH 0x19 during the connect (MQTT-4.12.0-2 binds the Server's AUTH, so its message no longer names it).
+- Removed as duplicates: the resume with smaller Receive Maximum test (`session_resume_with_smaller_receive_maximum`), the offline queue flush test (`queued_messages_flushed_within_server_receive_maximum`), the quota reinitialization after an unacknowledged publish (`send_quota_reinitialized_on_new_connection`) and the resend on resume test (`resent_publishes_keep_original_order`).
+
+**Left of `conf_client_d.rs`**: the WebSocket tests (MQTT-6.0.0-1, MQTT-6.0.0-2, MQTT-6.0.0-3 and a Ping control frame check) need a WebSocket transport in `ScriptedBroker`.
+
+**Controls**: 20 mutations of the mqtt5 client and codec in three builds, each mutation breaking a different rule, run against the new tests and the re-cited one. Every target failed on the assertion tagged with the broken rule. The topic validation mutations alone did not fail the MQTT-4.7.3-2 and MQTT-4.7.3-3 tests, because `encode_string` also refuses U+0000 and strings over 65,535 bytes; with that check removed and the length truncated as well, both failed (the over-long cases reached the wire as unparsable packets). The send quota mutations use the server Receive Maximum plus one (MQTT-4.9.0-2 in the initial quota, zero quota, resume and offline queue tests) and an initial quota of 0 (MQTT-4.9.0-1); the MQTT-4.9.0-3 mutation refuses SUBSCRIBE while no send quota is left. The close mutations ignore a server DISCONNECT, ignore an AUTH with a failure Reason Code, or keep the socket after a refusing CONNACK.
+
+**Results**: conformance lib 356 passed (251 broker, 105 client), `manifest_load` 13 passed, integration files pass; `conf_client_d` 11 passed. fmt and the workspace pedantic clippy run are clean.
+
+**Review round 1**: `failed_reauthentication_closes_connection` sends AUTH with 0x87, which is not an Authenticate Reason Code, so its doc and message now say the re-authentication fails on an invalid AUTH rather than on a failure Reason Code, and the citation of MQTT-4.12.1-2 stands. The manifest text of MQTT-4.8.2-2 was cut after its first sentence and now carries the full normative text, including the "/" and Topic Filter that must follow the ShareName, which the split of the Shared Subscription cases relies on. The MQTT-4.12.1-2 note now names the three ways a re-authentication fails in the tests.
+
 ### Explicit `$` prefix test off `$SYS` (2026-12-30)
 
 **Trigger**: #246. The broker now refuses client publishes and wills on `$SYS` and `$SYS/...` by default (as an authorization denial; `allow_client_sys_publish` turns this off), following the MQTT 5 §4.7.2 SHOULD for topics the server reserves. Other `$` topics stay open to clients, because embedders such as MQDB take client requests on their own `$` topics.
