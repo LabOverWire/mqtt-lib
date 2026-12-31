@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tracing::{debug, warn};
 use wasm_bindgen_futures::spawn_local;
 
+use super::events::fire_publish_refused;
 use super::publish::refuses_sys_topic;
 use super::SharedWriter;
 
@@ -285,6 +286,7 @@ impl WasmClientHandler {
                 "Will for {} denied for topic {}",
                 client_id, publish.topic_name
             );
+            self.fire_publish_refused(client_id, publish, true);
             return false;
         }
         true
@@ -411,6 +413,7 @@ impl WasmClientHandler {
         let auth_provider = Arc::clone(&self.auth_provider);
         let user_id = self.user_id.clone();
         let roles = self.roles.clone();
+        let refused_callback = self.event_callbacks.on_publish_refused.clone();
         let client_id = client_id.to_string();
         let generation = self.generation;
         let sys_topic_refused =
@@ -435,6 +438,12 @@ impl WasmClientHandler {
                 warn!(
                     "Delayed will for {client_id} denied for topic {}",
                     publish.topic_name
+                );
+                fire_publish_refused(
+                    refused_callback.borrow().clone(),
+                    &publish,
+                    Identity::new(&client_id, user_id.as_deref()).with_roles(&roles),
+                    true,
                 );
                 return;
             }

@@ -127,6 +127,10 @@ broker.onClientPublish((event) => {
   console.log(`Publish: ${event.topic} (${event.payloadSize} bytes, QoS ${event.qos})`);
 });
 
+broker.onPublishRefused((event) => {
+  console.log(`Refused: ${event.clientId} -> ${event.topic} (will: ${event.isWill})`);
+});
+
 broker.onClientSubscribe((event) => {
   console.log(`Subscribe: ${event.clientId} -> ${event.subscriptions.map(s => s.topic)}`);
 });
