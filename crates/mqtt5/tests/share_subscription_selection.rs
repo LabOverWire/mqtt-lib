@@ -154,8 +154,10 @@ async fn query_lists_online_and_offline_shared_subscriptions() {
 async fn query_omits_offline_subscriptions_whose_queued_member_subscribed_at_qos_0() {
     let (router, storage) = memory_router();
     connect_member_at(&router, "member-qos0", "$share/g/sh/+", QoS::AtMostOnce).await;
+    connect_member(&router, "member-qos1-second", "$share/g/sh/+").await;
     connect_member(&router, "member-qos1", "$share/q/sh/x").await;
     router.disconnect_client("member-qos0").await;
+    router.disconnect_client("member-qos1-second").await;
     router.disconnect_client("member-qos1").await;
 
     assert_eq!(
@@ -167,9 +169,11 @@ async fn query_omits_offline_subscriptions_whose_queued_member_subscribed_at_qos
     router
         .route_message_local_only_with_share_subscriptions(&publish, None, &selected)
         .await;
-    let queued_qos0 = storage.get_queued_messages("member-qos0").await.unwrap();
-    let queued_qos1 = storage.get_queued_messages("member-qos1").await.unwrap();
-    assert_eq!((queued_qos0.len(), queued_qos1.len()), (0, 1));
+    let mut queued = Vec::new();
+    for client_id in ["member-qos0", "member-qos1-second", "member-qos1"] {
+        queued.push(storage.get_queued_messages(client_id).await.unwrap().len());
+    }
+    assert_eq!(queued, [0, 0, 1]);
 }
 
 #[tokio::test]

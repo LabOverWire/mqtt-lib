@@ -270,7 +270,7 @@ type ShareGroupCounters = HashMap<String, HashMap<String, Arc<AtomicUsize>>>;
 ///
 /// `group` is the share name and `filter` the topic filter without the `$share/{group}/`
 /// prefix, so `$share/g/sh/+` is reported as group `g` with filter `sh/+`.
-/// `has_online_member` is true when a connected member would receive the publish, and false
+/// `has_online_member` is true when a connected member would be chosen for the publish, and false
 /// when every member is offline and the publish would be queued for the first member that
 /// subscribed instead.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1996,8 +1996,8 @@ impl MessageRouter {
     /// and of the member that would be queued, the first one subscribed. So an offline-only
     /// subscription is listed only when the router has storage and that member subscribed
     /// above [`QoS::AtMostOnce`], and an [`QoS::AtMostOnce`] publish is not queued for it.
-    /// Per-publish options such as No Local can still skip the chosen member. The list is
-    /// sorted by group, then filter.
+    /// Per-publish options such as No Local, and the outbound rate limit, can still skip the
+    /// chosen member. The list is sorted by group, then filter.
     pub async fn shared_subscriptions_for(&self, topic: &str) -> Vec<SharedSubscriptionServed> {
         let exact = self.exact_subscriptions.read().await;
         let wildcard = self.wildcard_subscriptions.read().await;
