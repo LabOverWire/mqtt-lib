@@ -520,6 +520,21 @@ broker.onClientPublish((event) => {
     console.log(`${event.clientId} published to ${event.topic}`);
 });
 
+broker.onPublishRefused((event) => {
+    // event.clientId: string
+    // event.userId: string | null
+    // event.roles: string[]
+    // event.topic: string
+    // event.qos: number
+    // event.reasonCode: number (135, Not authorized)
+    // event.payload: Uint8Array
+    // event.responseTopic: string | null
+    // event.correlationData: Uint8Array | null
+    // event.userProperties: Array<[string, string]>
+    // event.isWill: boolean
+    console.log(`${event.clientId} was refused a publish to ${event.topic}`);
+});
+
 broker.onClientSubscribe((event) => {
     // event.clientId: string
     // event.subscriptions: Array<{topic: string, qos: number}>

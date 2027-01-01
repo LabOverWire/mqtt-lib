@@ -9,7 +9,7 @@ mod subscribe;
 use crate::broker::WasmEventCallbacks;
 use crate::transport::{WasmReader, WasmWriter};
 use bytes::BytesMut;
-use events::{fire_event, set_prop};
+use events::{fire_event, fire_publish_refused, set_prop};
 use forwarder::Forwarder;
 use mqtt5::broker::auth::AuthProvider;
 use mqtt5::broker::auth::Identity;
@@ -697,6 +697,16 @@ impl WasmClientHandler {
             set_prop(obj, "retain", &retain.into());
             set_prop(obj, "payloadSize", &JsValue::from_f64(safe_size));
         });
+    }
+
+    pub(super) fn fire_publish_refused(
+        &self,
+        client_id: &str,
+        publish: &PublishPacket,
+        is_will: bool,
+    ) {
+        let callback = self.event_callbacks.on_publish_refused.borrow().clone();
+        fire_publish_refused(callback, publish, self.identity(client_id), is_will);
     }
 
     pub(super) fn fire_client_subscribe(&self, client_id: &str, subscriptions: &[(String, u8)]) {

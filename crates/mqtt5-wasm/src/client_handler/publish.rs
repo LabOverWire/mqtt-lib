@@ -34,6 +34,10 @@ impl WasmClientHandler {
             MqttError::ProtocolError("no client id for this connection".to_string())
         })?;
         self.stats.publish_received(publish.payload.len());
+        publish.properties.inject_sender(self.user_id.as_deref());
+        publish
+            .properties
+            .inject_client_id(Some(client_id.as_str()));
 
         let authorized = !refuses_sys_topic(self.allows_client_sys_publish(), &publish.topic_name)
             && self
@@ -46,6 +50,7 @@ impl WasmClientHandler {
                 "Client {client_id} not authorized to publish to {}",
                 publish.topic_name
             );
+            self.fire_publish_refused(client_id, &publish, false);
             return self.reject_publish(&publish, ReasonCode::NotAuthorized, writer);
         }
 
@@ -73,11 +78,6 @@ impl WasmClientHandler {
             warn!("Client {client_id} exceeded quota");
             return self.reject_publish(&publish, ReasonCode::QuotaExceeded, writer);
         }
-
-        publish.properties.inject_sender(self.user_id.as_deref());
-        publish
-            .properties
-            .inject_client_id(Some(client_id.as_str()));
 
         match publish.qos {
             QoS::AtMostOnce => {
