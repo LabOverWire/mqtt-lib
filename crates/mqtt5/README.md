@@ -271,11 +271,13 @@ let config = BrokerConfig::default()
     .with_event_handler(Arc::new(MetricsHandler));
 ```
 
-Available hooks: `on_client_connect`, `on_client_subscribe`, `on_client_unsubscribe`, `on_client_publish`, `on_client_disconnect`, `on_retained_set`, `on_message_delivered`.
+Available hooks: `on_client_connect`, `on_client_subscribe`, `on_client_unsubscribe`, `on_client_publish`, `on_publish_refused`, `on_client_disconnect`, `on_retained_set`, `on_message_delivered`.
 
 The `ClientPublishEvent` includes MQTT 5.0 request/response fields (`response_topic`, `correlation_data`) enabling event handlers to see where clients want responses sent and echo back correlation data.
 
 The `ClientPublishEvent` also carries `roles`, the roles the publishing connection's credentials gave it (for example federated JWT roles), as they were when the publish arrived. Another connection of the same user has its own roles. To check a topic with the identity the broker authorized the publish with, for example a request's response topic, call `auth_provider.authorize_publish(event.identity(), topic)`, where `auth_provider` is `MqttBroker::auth_provider()`. `Identity::new(client_id, user_id)` has no roles and can give a different answer. Each connection authorizes with the provider that was current when it was accepted. Without a provider installed with `with_auth_provider`, connections accepted after a configuration reload use a provider built from the new configuration, but `auth_provider()` still returns the one built at startup, so for those connections the answers can differ (#529). An installed provider is kept across reloads and is what `auth_provider()` returns.
+
+`on_publish_refused` receives a `ClientPublishRefusedEvent` for every publish the broker refuses by authorization, including the `$SYS` topics it refuses by default: a client PUBLISH at any QoS on MQTT 5 or 3.1.1, and a will, delayed or not (`is_will` is `true`). It carries the client id, user id, `roles` and `identity()`, the topic, payload, QoS, `reason_code` (`NotAuthorized`), `response_topic`, `correlation_data` and `user_properties`. For a client PUBLISH it fires before the broker sends the Not authorized acknowledgement or closes an MQTT 3.1.1 connection. The broker sends nothing more, so an application that wants to answer a refused request publishes an error reply to `response_topic` with the `correlation_data`. Like `on_client_publish`, the hook is awaited in the connection's task (in its own task for a delayed will), so a slow handler delays that connection: its Not authorized reply, or for a refused will its teardown and `on_client_disconnect`. For a delayed will refused while the broker shuts down, a slow handler holds up the shutdown's wait for pending wills, which gives up after 5 seconds.
 
 ### Configuration
 

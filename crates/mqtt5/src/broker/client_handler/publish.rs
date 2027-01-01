@@ -1,5 +1,7 @@
 use crate::broker::auth::Identity;
-use crate::broker::events::{ClientPublishEvent, MessageDeliveredEvent, PublishAction};
+use crate::broker::events::{
+    ClientPublishEvent, ClientPublishRefusedEvent, MessageDeliveredEvent, PublishAction,
+};
 use crate::broker::storage::{
     InflightDirection, InflightMessage, InflightPhase, QueueHandle, StorageBackend,
 };
@@ -16,6 +18,7 @@ use crate::protocol::v5::reason_codes::ReasonCode;
 use crate::transport::packet_io::encode_packet_to_buffer;
 use crate::QoS;
 use crate::Transport;
+use bytes::Bytes;
 use std::sync::Arc;
 use tracing::{debug, warn};
 
@@ -28,6 +31,55 @@ use super::{write_until_stalled, ClientHandler, InflightPublish, WRITE_BATCH_BYT
 
 pub(super) fn refuses_sys_topic(allow_client_sys_publish: bool, topic: &str) -> bool {
     !allow_client_sys_publish && (topic == "$SYS" || topic.starts_with("$SYS/"))
+}
+
+fn response_topic(publish: &PublishPacket) -> Option<Arc<str>> {
+    match publish.properties.get(PropertyId::ResponseTopic) {
+        Some(PropertyValue::Utf8String(topic)) => Some(Arc::from(topic.as_str())),
+        _ => None,
+    }
+}
+
+fn correlation_data(publish: &PublishPacket) -> Option<Bytes> {
+    match publish.properties.get(PropertyId::CorrelationData) {
+        Some(PropertyValue::BinaryData(data)) => Some(data.clone()),
+        _ => None,
+    }
+}
+
+fn user_properties(publish: &PublishPacket) -> Vec<(String, String)> {
+    publish
+        .properties
+        .get_all(PropertyId::UserProperty)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|value| match value {
+            PropertyValue::Utf8StringPair(key, value) => Some((key.clone(), value.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn publish_refused_event(
+    publish: &PublishPacket,
+    client_id: &str,
+    user_id: Option<&str>,
+    roles: &Arc<[String]>,
+    is_will: bool,
+) -> ClientPublishRefusedEvent {
+    ClientPublishRefusedEvent {
+        client_id: Arc::from(client_id),
+        user_id: user_id.map(Arc::from),
+        roles: Arc::clone(roles),
+        topic: Arc::from(publish.topic_name.as_str()),
+        payload: publish.payload.clone(),
+        qos: publish.qos,
+        reason_code: ReasonCode::NotAuthorized,
+        response_topic: response_topic(publish),
+        correlation_data: correlation_data(publish),
+        user_properties: user_properties(publish),
+        is_will,
+    }
 }
 
 fn acknowledged_packet_id(publish: &PublishPacket) -> Result<u16> {
@@ -88,6 +140,8 @@ impl ClientHandler {
 
         let payload_size = publish.payload.len();
         self.stats.publish_received(payload_size);
+        publish.properties.inject_sender(self.user_id.as_deref());
+        publish.properties.inject_client_id(Some(&client_id));
 
         let authorized =
             !refuses_sys_topic(self.config.allow_client_sys_publish, &publish.topic_name)
@@ -104,6 +158,17 @@ impl ClientHandler {
                 "Client {client_id} (user: {:?}) not authorized to publish to topic: {}",
                 self.user_id, publish.topic_name
             );
+            if let Some(ref handler) = self.config.event_handler {
+                handler
+                    .on_publish_refused(publish_refused_event(
+                        &publish,
+                        &client_id,
+                        self.user_id.as_deref(),
+                        &self.roles,
+                        false,
+                    ))
+                    .await;
+            }
             return self
                 .refuse_publish(
                     &publish,
@@ -132,9 +197,6 @@ impl ClientHandler {
                 return err;
             }
         }
-
-        publish.properties.inject_sender(self.user_id.as_deref());
-        publish.properties.inject_client_id(Some(&client_id));
 
         if !self
             .resource_monitor
@@ -385,28 +447,6 @@ impl ClientHandler {
 
     async fn fire_publish_event(&self, publish: &PublishPacket, client_id: &str) -> PublishAction {
         if let Some(ref handler) = self.config.event_handler {
-            let response_topic = publish
-                .properties
-                .get(PropertyId::ResponseTopic)
-                .and_then(|v| {
-                    if let PropertyValue::Utf8String(s) = v {
-                        Some(Arc::from(s.as_str()))
-                    } else {
-                        None
-                    }
-                });
-
-            let correlation_data = publish
-                .properties
-                .get(PropertyId::CorrelationData)
-                .and_then(|v| {
-                    if let PropertyValue::BinaryData(b) = v {
-                        Some(b.clone())
-                    } else {
-                        None
-                    }
-                });
-
             let event = ClientPublishEvent {
                 client_id: client_id.to_string().into(),
                 user_id: self.user_id.as_deref().map(Arc::from),
@@ -416,8 +456,8 @@ impl ClientHandler {
                 qos: publish.qos,
                 retain: publish.retain,
                 packet_id: publish.packet_id,
-                response_topic,
-                correlation_data,
+                response_topic: response_topic(publish),
+                correlation_data: correlation_data(publish),
             };
             handler.on_client_publish(event).await
         } else {

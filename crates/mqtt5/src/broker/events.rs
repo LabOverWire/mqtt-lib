@@ -110,6 +110,28 @@ impl ClientPublishEvent {
 }
 
 #[derive(Debug, Clone)]
+pub struct ClientPublishRefusedEvent {
+    pub client_id: Arc<str>,
+    pub user_id: Option<Arc<str>>,
+    pub roles: Arc<[String]>,
+    pub topic: Arc<str>,
+    pub payload: Bytes,
+    pub qos: QoS,
+    pub reason_code: ReasonCode,
+    pub response_topic: Option<Arc<str>>,
+    pub correlation_data: Option<Bytes>,
+    pub user_properties: Vec<(String, String)>,
+    pub is_will: bool,
+}
+
+impl ClientPublishRefusedEvent {
+    #[must_use]
+    pub fn identity(&self) -> Identity<'_> {
+        Identity::new(&self.client_id, self.user_id.as_deref()).with_roles(&self.roles)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ClientDisconnectEvent {
     pub client_id: Arc<str>,
     pub user_id: Option<Arc<str>>,
@@ -159,6 +181,14 @@ pub trait BrokerEventHandler: Send + Sync {
         _event: ClientPublishEvent,
     ) -> Pin<Box<dyn Future<Output = PublishAction> + Send + 'a>> {
         Box::pin(async { PublishAction::Continue })
+    }
+
+    fn on_publish_refused<'a>(
+        &'a self,
+        event: ClientPublishRefusedEvent,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        drop(event);
+        Box::pin(async {})
     }
 
     fn on_client_disconnect<'a>(

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
-use super::publish::refuses_sys_topic;
+use super::publish::{publish_refused_event, refuses_sys_topic};
 use super::ClientHandler;
 
 impl ClientHandler {
@@ -109,6 +109,7 @@ impl ClientHandler {
         let auth_provider = Arc::clone(&self.auth_provider);
         let user_id = self.user_id.clone();
         let roles = self.roles.clone();
+        let event_handler = self.config.event_handler.clone();
         let client_id = client_id.to_string();
         let generation = self.generation;
         let skip_bridges = self.skip_bridge_forwarding;
@@ -142,6 +143,17 @@ impl ClientHandler {
                     "Delayed will for {client_id} denied for topic {}",
                     publish.topic_name
                 );
+                if let Some(handler) = event_handler {
+                    handler
+                        .on_publish_refused(publish_refused_event(
+                            &publish,
+                            &client_id,
+                            user_id.as_deref(),
+                            &roles,
+                            true,
+                        ))
+                        .await;
+                }
                 return;
             }
             debug!(client_id, "Publishing delayed will");
@@ -168,6 +180,17 @@ impl ClientHandler {
                 "Will for {} denied for topic {}",
                 client_id, publish.topic_name
             );
+            if let Some(ref handler) = self.config.event_handler {
+                handler
+                    .on_publish_refused(publish_refused_event(
+                        publish,
+                        client_id,
+                        self.user_id.as_deref(),
+                        &self.roles,
+                        true,
+                    ))
+                    .await;
+            }
             return false;
         }
         true
