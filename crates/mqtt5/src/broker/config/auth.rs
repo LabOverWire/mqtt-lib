@@ -191,6 +191,36 @@ fn default_cache_ttl() -> u64 {
     86400
 }
 
+impl JwtKeySource {
+    /// Validates the key source configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a JWKS refresh interval or cache lifetime is out of range.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        if let Self::Jwks {
+            refresh_interval_secs,
+            cache_ttl_secs,
+            ..
+        } = self
+        {
+            let min = crate::broker::auth_mechanisms::jwks::MIN_JWKS_INTERVAL_SECS;
+            let max = crate::broker::auth_mechanisms::jwks::MAX_JWKS_INTERVAL_SECS;
+            if !(min..=max).contains(refresh_interval_secs) {
+                return Err(crate::error::MqttError::Configuration(format!(
+                    "JWKS refresh_interval_secs must be in {min}..={max} seconds, got {refresh_interval_secs}"
+                )));
+            }
+            if *cache_ttl_secs > max {
+                return Err(crate::error::MqttError::Configuration(format!(
+                    "JWKS cache_ttl_secs must be at most {max} seconds, got {cache_ttl_secs}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtIssuerConfig {
     pub name: String,
@@ -432,4 +462,20 @@ pub struct FederatedJwtConfig {
     pub issuers: Vec<JwtIssuerConfig>,
     #[serde(default = "default_clock_skew")]
     pub clock_skew_secs: u64,
+}
+
+impl FederatedJwtConfig {
+    /// Validates every issuer's key source configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any issuer has an out-of-range JWKS refresh interval or cache lifetime.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        for issuer in &self.issuers {
+            issuer.key_source.validate().map_err(|e| {
+                crate::error::MqttError::Configuration(format!("issuer '{}': {e}", issuer.name))
+            })?;
+        }
+        Ok(())
+    }
 }

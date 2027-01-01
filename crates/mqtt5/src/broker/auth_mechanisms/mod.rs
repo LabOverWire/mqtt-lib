@@ -4,7 +4,9 @@ pub mod jwt_federated;
 pub mod plain;
 pub mod scram;
 
-pub use jwks::{JwkKey, JwksCache, JwksEndpointConfig, JwksError};
+pub use jwks::{
+    JwkKey, JwksCache, JwksEndpointConfig, JwksError, MAX_JWKS_INTERVAL_SECS, MIN_JWKS_INTERVAL_SECS,
+};
 pub use jwt::{JwtAuthProvider, JwtClaims, JwtHeader, JwtVerifier};
 pub use jwt_federated::FederatedJwtAuthProvider;
 pub use plain::{PasswordCredentialStore, PlainAuthProvider};

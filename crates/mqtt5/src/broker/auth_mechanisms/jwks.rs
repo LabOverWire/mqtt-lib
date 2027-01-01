@@ -102,11 +102,18 @@ pub struct JwksEndpointConfig {
     pub request_timeout: Duration,
 }
 
-const MAX_JWKS_INTERVAL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+/// Minimum allowed JWKS refresh interval in seconds.
+pub const MIN_JWKS_INTERVAL_SECS: u64 = 1;
+
+/// Maximum allowed JWKS refresh interval and cache lifetime in seconds (365 days).
+pub const MAX_JWKS_INTERVAL_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// Maximum allowed JWKS refresh interval and cache lifetime.
+pub const MAX_JWKS_INTERVAL: Duration = Duration::from_secs(MAX_JWKS_INTERVAL_SECS);
 
 impl JwksEndpointConfig {
     fn validate(&self) -> crate::error::Result<()> {
-        if self.refresh_interval < Duration::from_secs(1)
+        if self.refresh_interval < Duration::from_secs(MIN_JWKS_INTERVAL_SECS)
             || self.refresh_interval > MAX_JWKS_INTERVAL
         {
             return Err(crate::error::MqttError::Configuration(format!(

@@ -544,6 +544,10 @@ impl BrokerConfig {
             ));
         }
 
+        if let Some(federated) = &self.auth_config.federated_jwt_config {
+            federated.validate()?;
+        }
+
         for ws in [&self.websocket_config, &self.websocket_tls_config]
             .into_iter()
             .flatten()
@@ -765,6 +769,36 @@ mod tests {
             .with_sys_topics_enabled(false)
             .with_sys_topics_interval(Duration::ZERO);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_federated_jwt_jwks_settings_validation() {
+        fn config_with(refresh: u64, ttl: u64) -> BrokerConfig {
+            let mut config = BrokerConfig::default();
+            config.auth_config.federated_jwt_config = Some(FederatedJwtConfig {
+                issuers: vec![JwtIssuerConfig::new(
+                    "g",
+                    "https://accounts.google.com",
+                    JwtKeySource::Jwks {
+                        uri: "https://www.googleapis.com/oauth2/v3/certs".to_string(),
+                        fallback_key_file: "fallback.pem".into(),
+                        refresh_interval_secs: refresh,
+                        cache_ttl_secs: ttl,
+                    },
+                )],
+                clock_skew_secs: 60,
+            });
+            config
+        }
+
+        const MAX_SECS: u64 = crate::broker::auth_mechanisms::jwks::MAX_JWKS_INTERVAL_SECS;
+        assert!(config_with(3600, 86400).validate().is_ok());
+        assert!(config_with(1, 0).validate().is_ok());
+        assert!(config_with(MAX_SECS, MAX_SECS).validate().is_ok());
+        assert!(config_with(0, 86400).validate().is_err());
+        assert!(config_with(MAX_SECS + 1, 86400).validate().is_err());
+        assert!(config_with(3600, MAX_SECS + 1).validate().is_err());
+        assert!(config_with(3600, u64::MAX).validate().is_err());
     }
 
     #[test]
