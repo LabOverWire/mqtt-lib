@@ -260,6 +260,39 @@ async fn store_opened_by_a_version_3_release_serves_its_legacy_percent_files() {
 }
 
 #[tokio::test]
+async fn store_opened_by_a_version_3_release_keeps_names_that_decode() {
+    let dir = tempfile::tempdir().expect("dir");
+    let retained_dir = write_legacy(dir.path(), &[LEGACY_FILES[3]]);
+    std::fs::write(dir.path().join(".storage_version"), "3\n").expect("version");
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(names(&retained_dir), vec!["plain_slash_50off.json"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".storage_version")).expect("version"),
+        "3\n"
+    );
+}
+
+#[tokio::test]
+async fn store_opened_by_a_version_3_release_with_nothing_to_rename_keeps_its_version_file() {
+    let dir = tempfile::tempdir().expect("dir");
+    let retained_dir = write_legacy(
+        dir.path(),
+        &[("plain%2F50off.json", "plain/50off", "control")],
+    );
+    std::fs::write(dir.path().join(".storage_version"), "3\n").expect("version");
+    let backend = FileBackend::new(dir.path()).await.expect("open");
+    let all = served(&backend).await;
+    backend.shutdown().await.expect("shutdown");
+    assert_eq!(all, pairs(&[SERVED[0]]));
+    assert_eq!(names(&retained_dir), vec!["plain%2F50off.json"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".storage_version")).expect("version"),
+        "3\n"
+    );
+}
+
+#[tokio::test]
 async fn cleanup_leaves_a_corrupt_undecodable_name_alone_after_a_complete_migration() {
     let dir = tempfile::tempdir().expect("dir");
     let retained_dir = write_legacy(dir.path(), &[]);
