@@ -1007,3 +1007,77 @@ async fn allowed_client_publish_and_wills_on_sys_topic_are_delivered() {
         1
     );
 }
+
+fn record_refused(broker: &WasmBroker) -> Rc<RefCell<Vec<(String, String, bool)>>> {
+    let refused = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&refused);
+    let callback = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+        let field = |name: &str| js_sys::Reflect::get(&event, &JsValue::from_str(name)).unwrap();
+        sink.borrow_mut().push((
+            field("clientId").as_string().unwrap(),
+            field("topic").as_string().unwrap(),
+            field("isWill").as_bool().unwrap(),
+        ));
+    });
+    broker.on_publish_refused(callback.into_js_value().unchecked_into());
+    refused
+}
+
+#[wasm_bindgen_test]
+async fn refused_sys_topic_publish_fires_on_publish_refused() {
+    let broker = broker();
+    let refused = record_refused(&broker);
+    assert_eq!(
+        published_count(&broker, "$x/chat", "wasm-refused-ok").await,
+        1
+    );
+    assert!(refused.borrow().is_empty());
+    assert_eq!(
+        published_count(&broker, "$SYS/chat", "wasm-refused-pub").await,
+        0
+    );
+    assert_eq!(
+        *refused.borrow(),
+        [(
+            "wasm-refused-pub-publisher".to_string(),
+            "$SYS/chat".to_string(),
+            false
+        )]
+    );
+}
+
+#[wasm_bindgen_test]
+async fn refused_sys_topic_will_fires_on_publish_refused_as_a_will() {
+    let broker = broker();
+    let refused = record_refused(&broker);
+    assert_eq!(
+        dropped_will_count(&broker, "$SYS/will", "wasm-refused-will", None).await,
+        0
+    );
+    assert_eq!(
+        *refused.borrow(),
+        [(
+            "wasm-refused-will".to_string(),
+            "$SYS/will".to_string(),
+            true
+        )]
+    );
+}
+
+#[wasm_bindgen_test]
+async fn refused_sys_topic_delayed_will_fires_on_publish_refused_as_a_will() {
+    let broker = broker();
+    let refused = record_refused(&broker);
+    assert_eq!(
+        dropped_will_count(&broker, "$SYS/delayed", "wasm-refused-delayed", Some(1)).await,
+        0
+    );
+    assert_eq!(
+        *refused.borrow(),
+        [(
+            "wasm-refused-delayed".to_string(),
+            "$SYS/delayed".to_string(),
+            true
+        )]
+    );
+}
