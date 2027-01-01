@@ -271,7 +271,8 @@ type ShareGroupCounters = HashMap<String, HashMap<String, Arc<AtomicUsize>>>;
 /// `group` is the share name and `filter` the topic filter without the `$share/{group}/`
 /// prefix, so `$share/g/sh/+` is reported as group `g` with filter `sh/+`.
 /// `has_online_member` is true when a connected member would receive the publish, and false
-/// when every member is offline and the publish would only be queued for a persistent session.
+/// when every member is offline and the publish would be queued for the first member that
+/// subscribed instead.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub struct SharedSubscriptionServed {
@@ -1991,10 +1992,12 @@ impl MessageRouter {
     /// Each entry is a matching `(group, topic_filter)` subscription with a connected member,
     /// or whose members are all offline and would be queued a message. Offline members are
     /// queued only when the router has storage and the delivery is above
-    /// [`QoS::AtMostOnce`], so an offline-only subscription is listed only when the router has
-    /// storage, and an [`QoS::AtMostOnce`] publish is not queued for it. Per-publish options
-    /// such as No Local can still skip the chosen member. The list is sorted by group, then
-    /// filter.
+    /// [`QoS::AtMostOnce`], and the delivery level is the lower of the levels of the publish
+    /// and of the member that would be queued, the first one subscribed. So an offline-only
+    /// subscription is listed only when the router has storage and that member subscribed
+    /// above [`QoS::AtMostOnce`], and an [`QoS::AtMostOnce`] publish is not queued for it.
+    /// Per-publish options such as No Local can still skip the chosen member. The list is
+    /// sorted by group, then filter.
     pub async fn shared_subscriptions_for(&self, topic: &str) -> Vec<SharedSubscriptionServed> {
         let exact = self.exact_subscriptions.read().await;
         let wildcard = self.wildcard_subscriptions.read().await;
@@ -2005,7 +2008,11 @@ impl MessageRouter {
             .filter_map(|((group, filter), group_subs)| {
                 let has_online_member = match Self::share_group_members(group_subs, &clients)? {
                     ShareGroupMembers::Online(_) => true,
-                    ShareGroupMembers::Offline(_) if self.storage.is_some() => false,
+                    ShareGroupMembers::Offline(sub)
+                        if self.storage.is_some() && sub.qos != QoS::AtMostOnce =>
+                    {
+                        false
+                    }
                     ShareGroupMembers::Offline(_) => return None,
                 };
                 Some(SharedSubscriptionServed {

@@ -6,6 +6,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 async fn connect_member(router: &MessageRouter, client_id: &str, filter: &str) -> LaneReceivers {
+    connect_member_at(router, client_id, filter, QoS::AtLeastOnce).await
+}
+
+async fn connect_member_at(
+    router: &MessageRouter,
+    client_id: &str,
+    filter: &str,
+    qos: QoS,
+) -> LaneReceivers {
     let (lanes, receivers) = DeliveryLanes::channel(10);
     let (disconnect_tx, _disconnect_rx) = tokio::sync::oneshot::channel();
     router
@@ -17,11 +26,7 @@ async fn connect_member(router: &MessageRouter, client_id: &str, filter: &str) -
         )
         .await;
     router
-        .subscribe(SubscriptionRequest::new(
-            client_id,
-            filter,
-            QoS::AtLeastOnce,
-        ))
+        .subscribe(SubscriptionRequest::new(client_id, filter, qos))
         .await
         .unwrap();
     receivers
@@ -143,6 +148,28 @@ async fn query_lists_online_and_offline_shared_subscriptions() {
         served_for(&router, "nothing/here").await.is_empty(),
         "a topic no shared subscription matches was reported as served"
     );
+}
+
+#[tokio::test]
+async fn query_omits_offline_subscriptions_whose_queued_member_subscribed_at_qos_0() {
+    let (router, storage) = memory_router();
+    connect_member_at(&router, "member-qos0", "$share/g/sh/+", QoS::AtMostOnce).await;
+    connect_member(&router, "member-qos1", "$share/q/sh/x").await;
+    router.disconnect_client("member-qos0").await;
+    router.disconnect_client("member-qos1").await;
+
+    assert_eq!(
+        served_for(&router, "sh/x").await,
+        vec![("q".to_string(), "sh/x".to_string(), false)]
+    );
+    let publish = PublishPacket::new("sh/x", &b"x"[..], QoS::ExactlyOnce);
+    let selected = HashSet::from([pair("g", "sh/+"), pair("q", "sh/x")]);
+    router
+        .route_message_local_only_with_share_subscriptions(&publish, None, &selected)
+        .await;
+    let queued_qos0 = storage.get_queued_messages("member-qos0").await.unwrap();
+    let queued_qos1 = storage.get_queued_messages("member-qos1").await.unwrap();
+    assert_eq!((queued_qos0.len(), queued_qos1.len()), (0, 1));
 }
 
 #[tokio::test]
