@@ -56,6 +56,8 @@
 
 **Controls**: one mqtt5 build with four mutations, each target test failing on the assertion for its statement: Retain Available ignored when replaying (`admits_unchanged`), Maximum QoS checked one level too high when replaying, the replay and flush size check fed a tenth of the encoded size (`SessionReplay::check_size`), and unacknowledged QoS 1 messages re-queued after a Clean Start 1 reconnect (`requeue_lost_session`).
 
+**Review fix**: `clean_start_discards_unacknowledged_publish` first connected with no Session Expiry Interval, so the session ended at the disconnect anyway and a client that kept its state on a Clean Start 1 reconnect only when the expiry was above 0 passed. It now connects with a Session Expiry Interval of 300; that client fails on the MQTT-3.1.2-4 assertion and the mqtt5 client passes.
+
 ### Client SUT mode, phase 2: `conf_client_d.rs` (2026-12-30)
 
 **Trigger**: #166 part 2, fourth step. `conf_client_d.rs` held 28 client tests with their own fake broker: topic and Shared Subscription validation (4.7, 4.8.2), send quota (4.9), enhanced authentication (4.12), closing after an error Reason Code (4.13) and WebSocket framing (6.0).

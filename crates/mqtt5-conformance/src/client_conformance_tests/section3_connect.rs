@@ -179,12 +179,16 @@ async fn server_keep_alive_overrides_client_value(sut: ClientSutHandle) {
 
 /// [MQTT-3.1.2-4] A Client that connects with Clean Start 1 discards its
 /// Session State, so a PUBLISH left unacknowledged on the previous connection
-/// is not sent again.
+/// is not sent again, even though a Session Expiry Interval above 0 kept the
+/// session past the disconnect.
 #[client_conformance_test(ids = ["MQTT-3.1.2-4"], requires = ["client.automatic_reconnect"])]
 async fn clean_start_discards_unacknowledged_publish(sut: ClientSutHandle) {
     let mut s = start(
         &sut,
-        ConnectSpec::new("cs-discard").reconnecting(),
+        ConnectSpec {
+            session_expiry_interval: Some(300),
+            ..ConnectSpec::new("cs-discard").reconnecting()
+        },
         false,
         &[],
     )
