@@ -23,6 +23,7 @@ pub struct WasmEventCallbacks {
     pub on_client_connect: Rc<RefCell<Option<js_sys::Function>>>,
     pub on_client_disconnect: Rc<RefCell<Option<js_sys::Function>>>,
     pub on_client_publish: Rc<RefCell<Option<js_sys::Function>>>,
+    pub on_publish_refused: Rc<RefCell<Option<js_sys::Function>>>,
     pub on_client_subscribe: Rc<RefCell<Option<js_sys::Function>>>,
     pub on_client_unsubscribe: Rc<RefCell<Option<js_sys::Function>>>,
     pub on_message_delivered: Rc<RefCell<Option<js_sys::Function>>>,
@@ -785,6 +786,11 @@ impl WasmBroker {
     #[wasm_bindgen(js_name = "onClientPublish")]
     pub fn on_client_publish(&self, callback: js_sys::Function) {
         *self.event_callbacks.on_client_publish.borrow_mut() = Some(callback);
+    }
+
+    #[wasm_bindgen(js_name = "onPublishRefused")]
+    pub fn on_publish_refused(&self, callback: js_sys::Function) {
+        *self.event_callbacks.on_publish_refused.borrow_mut() = Some(callback);
     }
 
     #[wasm_bindgen(js_name = "onClientSubscribe")]
