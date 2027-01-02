@@ -148,3 +148,25 @@ async fn legacy_name_with_non_ascii_level_in_another_form_ties_to_its_topic() {
     }
     assert!(failures.is_empty(), "older copy served: {failures:#?}");
 }
+
+#[tokio::test]
+async fn unreadable_copy_with_another_token_kind_does_not_hide_a_topic() {
+    let cases = [
+        ("Room_plus_b", "Room_slash_b", "%52oom_plus_b"),
+        ("Room$b", "Room_slash_b", "%52oom%24b"),
+        ("/sys/x", "_dollar_SYS_slash_x", "%2Fsys%2Fx"),
+        ("a/b", "a_dollar_b", "a%2Fb"),
+    ];
+    let mut failures = Vec::new();
+    for (topic, legacy_stem, v3_stem) in cases {
+        let (during, get) =
+            served_while_newer_legacy_copy_is_unreadable(topic, legacy_stem, v3_stem).await;
+        if during != vec![(topic.to_string(), "older".to_string())] || get != "Ok(Some(\"older\"))"
+        {
+            failures.push(format!(
+                "{topic} vs {legacy_stem}: filter={during:?} get={get}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "topic hidden: {failures:#?}");
+}

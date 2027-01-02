@@ -1319,8 +1319,13 @@ impl FileBackend {
     fn legacy_name_may_match(stem: &str, topic: &str) -> bool {
         fn segments(name: &str) -> Vec<String> {
             let mut lowered = name.to_ascii_lowercase();
-            for token in ["_slash_", "_plus_", "_hash_", "_dollar_"] {
-                lowered = lowered.replace(token, "\u{0}");
+            for (token, separator) in [
+                ("_slash_", "\u{0}/\u{0}"),
+                ("_plus_", "\u{0}+\u{0}"),
+                ("_hash_", "\u{0}#\u{0}"),
+                ("_dollar_", "\u{0}$\u{0}"),
+            ] {
+                lowered = lowered.replace(token, separator);
             }
             lowered.split('\u{0}').map(str::to_string).collect()
         }
