@@ -147,7 +147,7 @@ The suite starts `program` with no arguments and talks to it over its standard i
 
 - At startup the suite runs the adapter once, reads its `hello` line for the name and capabilities, and closes its input.
 - For every client a test creates, the suite starts a new adapter process. The first request is `create`, with the client's settings. When the test drops the client, the suite closes the adapter's input; the adapter then disconnects its client and exits. An adapter still running 5 seconds later is killed.
-- Every request has an `id`, and the adapter answers each one with a `reply` carrying that `id`. Requests can overlap, because a test can start a call and act as the broker while it runs, so replies may come in any order.
+- Every request has an `id`, and the adapter answers each one with a `reply` carrying that `id`. Requests can overlap, because a test can start a call and act as the broker while it runs, so replies may come in any order. The suite waits 60 seconds for each reply, and a request left unanswered fails the test.
 - The adapter reports each application message its client receives with a `message` line, whenever it arrives.
 
 `bin/client_adapter.rs` in `mqtt5-conformance` is the adapter for the mqtt5 client, built as `mqtt5-conformance-client-adapter`, and the `client_adapter` integration test runs every client test through it.
@@ -175,7 +175,7 @@ A received message has the topic, the payload as an array of byte values, and `d
 
 ### Requests
 
-Each request is an object with `id`, `op` and the operation's fields. Byte strings are arrays of byte values, durations are `{"secs":N,"nanos":N}`, and optional fields may be `null` or left out.
+Each request is an object with `id`, `op` and the operation's fields. Byte strings are arrays of byte values, durations are `{"secs":N,"nanos":N}`, and the suite always sends every field, with `null` for an optional value that is not set.
 
 | `op` | Fields | `ok` result |
 |------|--------|-------------|
@@ -190,7 +190,7 @@ Each request is an object with `id`, `op` and the operation's fields. Byte strin
 | `reauthenticate` | | `null` once the enhanced re-authentication completed |
 | `is_connected` | | `bool` |
 
-An operation the client cannot perform, or that fails, gets an `error` reply.
+An operation the client cannot perform, or that fails, gets an `error` reply, and so does a request the adapter cannot read.
 
 The `spec` of `create` has these fields:
 

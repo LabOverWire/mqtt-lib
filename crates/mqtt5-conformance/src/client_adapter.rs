@@ -38,6 +38,7 @@ use tokio::sync::{mpsc, oneshot};
 const LINE_CAPACITY: usize = 1024;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -236,8 +237,34 @@ struct Link {
     next_id: AtomicU64,
 }
 
+struct PendingReply {
+    id: u64,
+    receiver: oneshot::Receiver<Outcome>,
+    waiters: Arc<Mutex<Waiters>>,
+}
+
+impl PendingReply {
+    async fn outcome(self) -> Result<Outcome, ClientError> {
+        match tokio::time::timeout(REPLY_TIMEOUT, self.receiver).await {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(_)) => Err(ClientError("adapter closed before replying".into())),
+            Err(_) => {
+                self.waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .replies
+                    .remove(&self.id);
+                Err(ClientError(format!(
+                    "adapter did not reply to request {} within 60 seconds",
+                    self.id
+                )))
+            }
+        }
+    }
+}
+
 impl Link {
-    fn send(&self, operation: Operation) -> Result<oneshot::Receiver<Outcome>, ClientError> {
+    fn send(&self, operation: Operation) -> Result<PendingReply, ClientError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let line = encode_line(&Request { id, operation })?;
         let (reply, receiver) = oneshot::channel();
@@ -256,7 +283,11 @@ impl Link {
                 .remove(&id);
             ClientError(format!("cannot send to adapter: {error}"))
         })?;
-        Ok(receiver)
+        Ok(PendingReply {
+            id,
+            receiver,
+            waiters: Arc::clone(&self.waiters),
+        })
     }
 }
 
@@ -285,7 +316,7 @@ impl AdapterClient {
         let client = Self { link, inbox };
         if let Ok(reply) = client.send(Operation::Create { spec }) {
             tokio::spawn(async move {
-                if let Ok(Outcome::Error(error)) = reply.await {
+                if let Ok(Outcome::Error(error)) = reply.outcome().await {
                     tracing::warn!(error, "adapter refused to create the client");
                 }
             });
@@ -293,7 +324,7 @@ impl AdapterClient {
         client
     }
 
-    fn send(&self, operation: Operation) -> Result<oneshot::Receiver<Outcome>, ClientError> {
+    fn send(&self, operation: Operation) -> Result<PendingReply, ClientError> {
         match &self.link {
             Ok(link) => link.send(operation),
             Err(error) => Err(error.clone()),
@@ -303,10 +334,9 @@ impl AdapterClient {
     fn call(&self, operation: Operation) -> ClientFuture<Result<serde_json::Value, ClientError>> {
         let reply = self.send(operation);
         Box::pin(async move {
-            match reply?.await {
-                Ok(Outcome::Ok(value)) => Ok(value),
-                Ok(Outcome::Error(error)) => Err(ClientError(error)),
-                Err(_) => Err(ClientError("adapter closed before replying".into())),
+            match reply?.outcome().await? {
+                Outcome::Ok(value) => Ok(value),
+                Outcome::Error(error) => Err(ClientError(error)),
             }
         })
     }
@@ -493,7 +523,7 @@ pub use serve::serve_mqtt5_adapter;
 mod serve {
     use super::{encode_line, AdapterOutput, Operation, Outcome, Request, LINE_CAPACITY};
     use crate::client_sut::inprocess::{mqtt5_capabilities, settle_token, Inbox, Mqtt5Client};
-    use crate::client_sut::{ClientUnderTest, ReceivedMessage, Settle};
+    use crate::client_sut::{ReceivedMessage, Settle};
     use mqtt5::AckToken;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
@@ -503,7 +533,6 @@ mod serve {
 
     struct StreamInbox {
         lines: mpsc::Sender<String>,
-        received: Mutex<Vec<ReceivedMessage>>,
         deferred: Mutex<Vec<(u64, AckToken)>>,
         next_deferred: AtomicU64,
     }
@@ -538,14 +567,10 @@ mod serve {
                 id
             });
             let event = AdapterOutput::Message {
-                topic: message.topic.clone(),
-                payload: message.payload.clone(),
+                topic: message.topic,
+                payload: message.payload,
                 deferred,
             };
-            self.received
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(message);
             match encode_line(&event) {
                 Ok(line) => {
                     if let Err(error) = self.lines.try_send(line) {
@@ -554,34 +579,6 @@ mod serve {
                 }
                 Err(error) => tracing::warn!(error = %error.0, "cannot encode a received message"),
             }
-        }
-
-        fn settle_all(&self, settle: Settle) -> usize {
-            let ids: Vec<u64> = self
-                .deferred
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .map(|(id, _)| *id)
-                .collect();
-            self.settle_ids(&ids, settle)
-        }
-
-        fn settle_newest(&self, settle: Settle) -> bool {
-            let newest = self
-                .deferred
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .last()
-                .map(|(id, _)| *id);
-            newest.is_some_and(|id| self.settle_ids(&[id], settle) == 1)
-        }
-
-        fn received(&self) -> Vec<ReceivedMessage> {
-            self.received
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
         }
     }
 
@@ -627,6 +624,13 @@ mod serve {
             Ok(value) => Outcome::Ok(value),
             Err(error) => Outcome::Error(error.0),
         }
+    }
+
+    fn request_id(line: &str) -> Option<u64> {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()?
+            .get("id")?
+            .as_u64()
     }
 
     async fn reply(lines: &mpsc::Sender<String>, id: u64, result: Outcome) {
@@ -679,10 +683,19 @@ mod serve {
         let mut calls = JoinSet::new();
         let mut input = input.lines();
         while let Some(line) = input.next_line().await? {
+            while calls.try_join_next().is_some() {}
             let Request { id, operation } = match serde_json::from_str(&line) {
                 Ok(request) => request,
                 Err(error) => {
                     tracing::warn!(%error, line, "unreadable request");
+                    if let Some(id) = request_id(&line) {
+                        reply(
+                            &lines,
+                            id,
+                            Outcome::Error(format!("unreadable request: {error}")),
+                        )
+                        .await;
+                    }
                     continue;
                 }
             };
@@ -690,7 +703,6 @@ mod serve {
                 (Operation::Create { spec }, None) => {
                     let inbox = Arc::new(StreamInbox {
                         lines: lines.clone(),
-                        received: Mutex::new(Vec::new()),
                         deferred: Mutex::new(Vec::new()),
                         next_deferred: AtomicU64::new(1),
                     });

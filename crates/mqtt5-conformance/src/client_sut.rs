@@ -369,9 +369,6 @@ pub(crate) mod inprocess {
 
     pub(crate) trait Inbox: Send + Sync + 'static {
         fn deliver(&self, message: ReceivedMessage, token: Option<AckToken>);
-        fn settle_all(&self, settle: Settle) -> usize;
-        fn settle_newest(&self, settle: Settle) -> bool;
-        fn received(&self) -> Vec<ReceivedMessage>;
     }
 
     #[derive(Default)]
@@ -393,7 +390,9 @@ pub(crate) mod inprocess {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(message);
         }
+    }
 
+    impl LocalInbox {
         fn settle_all(&self, settle: Settle) -> usize {
             let tokens: Vec<AckToken> = self
                 .deferred
@@ -467,8 +466,11 @@ pub(crate) mod inprocess {
         }
     }
 
-    impl<I: Inbox> ClientUnderTest for Mqtt5Client<I> {
-        fn connect(&self, url: &str) -> ClientFuture<Result<ConnectOutcome, ClientError>> {
+    impl<I: Inbox> Mqtt5Client<I> {
+        pub(crate) fn connect(
+            &self,
+            url: &str,
+        ) -> ClientFuture<Result<ConnectOutcome, ClientError>> {
             let client = self.client.clone();
             let options = self.options.clone();
             let authentication = self.authentication.clone();
@@ -491,7 +493,7 @@ pub(crate) mod inprocess {
             })
         }
 
-        fn publish(
+        pub(crate) fn publish(
             &self,
             topic: &str,
             payload: &[u8],
@@ -521,7 +523,11 @@ pub(crate) mod inprocess {
             })
         }
 
-        fn subscribe(&self, filter: &str, qos: u8) -> ClientFuture<Result<(), ClientError>> {
+        pub(crate) fn subscribe(
+            &self,
+            filter: &str,
+            qos: u8,
+        ) -> ClientFuture<Result<(), ClientError>> {
             let client = self.client.clone();
             let filter = filter.to_owned();
             let inbox = Arc::clone(&self.inbox);
@@ -542,7 +548,7 @@ pub(crate) mod inprocess {
             })
         }
 
-        fn subscribe_deferred(
+        pub(crate) fn subscribe_deferred(
             &self,
             filter: &str,
             qos: u8,
@@ -567,15 +573,7 @@ pub(crate) mod inprocess {
             })
         }
 
-        fn settle_deferred(&self, settle: Settle) -> usize {
-            self.inbox.settle_all(settle)
-        }
-
-        fn settle_newest_deferred(&self, settle: Settle) -> bool {
-            self.inbox.settle_newest(settle)
-        }
-
-        fn unsubscribe(&self, filter: &str) -> ClientFuture<Result<(), ClientError>> {
+        pub(crate) fn unsubscribe(&self, filter: &str) -> ClientFuture<Result<(), ClientError>> {
             let client = self.client.clone();
             let filter = filter.to_owned();
             Box::pin(async move {
@@ -586,7 +584,7 @@ pub(crate) mod inprocess {
             })
         }
 
-        fn disconnect(&self) -> ClientFuture<Result<(), ClientError>> {
+        pub(crate) fn disconnect(&self) -> ClientFuture<Result<(), ClientError>> {
             let client = self.client.clone();
             Box::pin(async move {
                 client
@@ -596,7 +594,7 @@ pub(crate) mod inprocess {
             })
         }
 
-        fn reauthenticate(&self) -> ClientFuture<Result<(), ClientError>> {
+        pub(crate) fn reauthenticate(&self) -> ClientFuture<Result<(), ClientError>> {
             let client = self.client.clone();
             Box::pin(async move {
                 client
@@ -606,9 +604,60 @@ pub(crate) mod inprocess {
             })
         }
 
-        fn is_connected(&self) -> ClientFuture<bool> {
+        pub(crate) fn is_connected(&self) -> ClientFuture<bool> {
             let client = self.client.clone();
             Box::pin(async move { client.is_connected().await })
+        }
+    }
+
+    impl ClientUnderTest for Mqtt5Client<LocalInbox> {
+        fn connect(&self, url: &str) -> ClientFuture<Result<ConnectOutcome, ClientError>> {
+            Mqtt5Client::connect(self, url)
+        }
+
+        fn publish(
+            &self,
+            topic: &str,
+            payload: &[u8],
+            spec: PublishSpec,
+        ) -> ClientFuture<Result<PublishOutcome, ClientError>> {
+            Mqtt5Client::publish(self, topic, payload, spec)
+        }
+
+        fn subscribe(&self, filter: &str, qos: u8) -> ClientFuture<Result<(), ClientError>> {
+            Mqtt5Client::subscribe(self, filter, qos)
+        }
+
+        fn subscribe_deferred(
+            &self,
+            filter: &str,
+            qos: u8,
+        ) -> ClientFuture<Result<(), ClientError>> {
+            Mqtt5Client::subscribe_deferred(self, filter, qos)
+        }
+
+        fn settle_deferred(&self, settle: Settle) -> usize {
+            self.inbox.settle_all(settle)
+        }
+
+        fn settle_newest_deferred(&self, settle: Settle) -> bool {
+            self.inbox.settle_newest(settle)
+        }
+
+        fn unsubscribe(&self, filter: &str) -> ClientFuture<Result<(), ClientError>> {
+            Mqtt5Client::unsubscribe(self, filter)
+        }
+
+        fn disconnect(&self) -> ClientFuture<Result<(), ClientError>> {
+            Mqtt5Client::disconnect(self)
+        }
+
+        fn reauthenticate(&self) -> ClientFuture<Result<(), ClientError>> {
+            Mqtt5Client::reauthenticate(self)
+        }
+
+        fn is_connected(&self) -> ClientFuture<bool> {
+            Mqtt5Client::is_connected(self)
         }
 
         fn received(&self) -> Vec<ReceivedMessage> {

@@ -42,6 +42,15 @@
 
 ## Diary Entries
 
+### Client SUT mode, phase 3: review of the adapter protocol (2027-01-02)
+
+**Findings and fixes**, each reproduced before the fix:
+- A request the adapter never answered hung the suite, since a call waited for its reply without a deadline. A wrapper that dropped only `disconnect` requests kept `outbound_reserved_flags_and_nonzero_packet_ids` running past 60 s. Each call now waits 60 s for its reply; the same run now fails after 60 s with `adapter did not reply to request 6 within 60 seconds`.
+- The reference adapter dropped a request it could not parse without a reply. It now replies with an `error` when the line has a readable `id`: `{"id":2,"op":"bogus"}` gets `unreadable request: unknown variant`.
+- The reference adapter kept every finished call task until its input ended. `packet_id_not_reused_while_in_flight_after_wrap` (about 65 000 publishes) grew the adapter to 104 MB in 25 s. Finished tasks are now collected before each request, and the adapter stays at 15 MB.
+- `StreamInbox` kept a copy of every received message and implemented settling by position, neither of which the adapter uses. The `Inbox` trait now has only `deliver`; the operations are inherent methods of `Mqtt5Client`, and only `Mqtt5Client<LocalInbox>` implements `ClientUnderTest` with the settling and `received` of `LocalInbox`.
+- The README said optional request fields may be left out, but the specs have required `Vec` and `bool` fields. It now says the suite sends every field, with `null` for an unset optional value, and documents the 60 s reply wait.
+
 ### Client SUT mode, phase 3: external client adapter protocol (2027-01-02)
 
 **Trigger**: #166 part 2 asked that the client tests could be pointed at a third-party client. Until now a client had to implement `ClientUnderTest` in Rust inside the suite.
