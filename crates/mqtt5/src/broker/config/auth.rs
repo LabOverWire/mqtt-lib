@@ -183,6 +183,12 @@ pub enum JwtKeySource {
     },
 }
 
+/// Minimum allowed JWKS refresh interval in seconds.
+pub const MIN_JWKS_INTERVAL_SECS: u64 = 1;
+
+/// Maximum allowed JWKS refresh interval and cache lifetime in seconds (365 days).
+pub const MAX_JWKS_INTERVAL_SECS: u64 = 365 * 24 * 60 * 60;
+
 fn default_refresh_interval() -> u64 {
     3600
 }
@@ -204,8 +210,8 @@ impl JwtKeySource {
             ..
         } = self
         {
-            let min = crate::broker::auth_mechanisms::jwks::MIN_JWKS_INTERVAL_SECS;
-            let max = crate::broker::auth_mechanisms::jwks::MAX_JWKS_INTERVAL_SECS;
+            let min = MIN_JWKS_INTERVAL_SECS;
+            let max = MAX_JWKS_INTERVAL_SECS;
             if !(min..=max).contains(refresh_interval_secs) {
                 return Err(crate::error::MqttError::Configuration(format!(
                     "JWKS refresh_interval_secs must be in {min}..={max} seconds, got {refresh_interval_secs}"
@@ -465,15 +471,24 @@ pub struct FederatedJwtConfig {
 }
 
 impl FederatedJwtConfig {
-    /// Validates every issuer's key source configuration.
+    /// Validates the key source configuration of every enabled issuer.
+    ///
+    /// Disabled issuers are skipped, as the federated provider skips them.
     ///
     /// # Errors
     ///
-    /// Returns an error if any issuer has an out-of-range JWKS refresh interval or cache lifetime.
+    /// Returns an error if an enabled issuer has an out-of-range JWKS refresh interval or cache
+    /// lifetime.
     pub fn validate(&self) -> crate::error::Result<()> {
-        for issuer in &self.issuers {
-            issuer.key_source.validate().map_err(|e| {
-                crate::error::MqttError::Configuration(format!("issuer '{}': {e}", issuer.name))
+        for issuer in self.issuers.iter().filter(|issuer| issuer.enabled) {
+            issuer.key_source.validate().map_err(|error| match error {
+                crate::error::MqttError::Configuration(reason) => {
+                    crate::error::MqttError::Configuration(format!(
+                        "issuer '{}': {reason}",
+                        issuer.name
+                    ))
+                }
+                other => other,
             })?;
         }
         Ok(())

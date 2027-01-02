@@ -8,6 +8,7 @@ mod transport;
 pub use auth::{
     AuthConfig, AuthMethod, ClaimPattern, FederatedAuthMode, FederatedJwtConfig, JwtAlgorithm,
     JwtConfig, JwtIssuerConfig, JwtKeySource, JwtRoleMapping, RateLimitConfig, RoleMergeMode,
+    MAX_JWKS_INTERVAL_SECS, MIN_JWKS_INTERVAL_SECS,
 };
 pub use change_only::ChangeOnlyDeliveryConfig;
 pub use echo_suppression::EchoSuppressionConfig;
@@ -791,7 +792,7 @@ mod tests {
             config
         }
 
-        const MAX_SECS: u64 = crate::broker::auth_mechanisms::jwks::MAX_JWKS_INTERVAL_SECS;
+        const MAX_SECS: u64 = MAX_JWKS_INTERVAL_SECS;
         assert!(config_with(3600, 86400).validate().is_ok());
         assert!(config_with(1, 0).validate().is_ok());
         assert!(config_with(MAX_SECS, MAX_SECS).validate().is_ok());
@@ -799,6 +800,24 @@ mod tests {
         assert!(config_with(MAX_SECS + 1, 86400).validate().is_err());
         assert!(config_with(3600, MAX_SECS + 1).validate().is_err());
         assert!(config_with(3600, u64::MAX).validate().is_err());
+
+        let message = config_with(0, 86400)
+            .validate()
+            .map(|_| ())
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(
+            message.as_deref(),
+            Some(
+                "Configuration error: issuer 'g': JWKS refresh_interval_secs must be in 1..=31536000 seconds, got 0"
+            )
+        );
+
+        let mut disabled = config_with(0, u64::MAX);
+        if let Some(federated) = disabled.auth_config.federated_jwt_config.as_mut() {
+            federated.issuers[0].enabled = false;
+        }
+        assert!(disabled.validate().is_ok());
     }
 
     #[test]
