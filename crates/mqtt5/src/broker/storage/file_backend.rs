@@ -1299,17 +1299,21 @@ impl FileBackend {
     }
 
     fn waiting_copy_name(path: &Path) -> Option<String> {
-        let stem = path.file_stem().and_then(|stem| stem.to_str())?;
-        Some(Self::filename_to_topic(stem).unwrap_or_else(|| stem.to_string()))
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_string)
     }
 
-    fn may_name_same_topic(named: &str, topic: &str) -> bool {
+    fn may_name_same_topic(stem: &str, topic: &str) -> bool {
+        let named = Self::filename_to_topic(stem).unwrap_or_else(|| stem.to_string());
         let legacy = named
             .replace("_slash_", "/")
             .replace("_plus_", "+")
             .replace("_hash_", "#")
             .replace("_dollar_", "$");
-        Self::levels_may_match(named, topic) || Self::levels_may_match(&legacy, topic)
+        stem.eq_ignore_ascii_case(&Self::legacy_file_stem(topic))
+            || Self::levels_may_match(&named, topic)
+            || Self::levels_may_match(&legacy, topic)
     }
 
     fn levels_may_match(named: &str, topic: &str) -> bool {
