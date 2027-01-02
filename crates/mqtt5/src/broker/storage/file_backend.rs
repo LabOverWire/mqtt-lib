@@ -1299,17 +1299,42 @@ impl FileBackend {
     }
 
     fn waiting_copy_name(path: &Path) -> Option<String> {
-        let stem = path.file_stem().and_then(|stem| stem.to_str())?;
-        Some(Self::filename_to_topic(stem).unwrap_or_else(|| stem.to_string()))
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_string)
     }
 
-    fn may_name_same_topic(named: &str, topic: &str) -> bool {
+    fn may_name_same_topic(stem: &str, topic: &str) -> bool {
+        let named = Self::filename_to_topic(stem).unwrap_or_else(|| stem.to_string());
         let legacy = named
             .replace("_slash_", "/")
             .replace("_plus_", "+")
             .replace("_hash_", "#")
             .replace("_dollar_", "$");
-        Self::levels_may_match(named, topic) || Self::levels_may_match(&legacy, topic)
+        Self::legacy_name_may_match(stem, topic)
+            || Self::levels_may_match(&named, topic)
+            || Self::levels_may_match(&legacy, topic)
+    }
+
+    fn legacy_name_may_match(stem: &str, topic: &str) -> bool {
+        fn segments(name: &str) -> Vec<String> {
+            let mut lowered = name.to_ascii_lowercase();
+            for (token, separator) in [
+                ("_slash_", "\u{0}/\u{0}"),
+                ("_plus_", "\u{0}+\u{0}"),
+                ("_hash_", "\u{0}#\u{0}"),
+                ("_dollar_", "\u{0}$\u{0}"),
+            ] {
+                lowered = lowered.replace(token, separator);
+            }
+            lowered.split('\u{0}').map(str::to_string).collect()
+        }
+        let stored = segments(stem);
+        let expected = segments(&Self::legacy_file_stem(topic));
+        stored.len() == expected.len()
+            && stored.iter().zip(&expected).all(|(stored, expected)| {
+                stored == expected || !stored.is_ascii() || !expected.is_ascii()
+            })
     }
 
     fn levels_may_match(named: &str, topic: &str) -> bool {
