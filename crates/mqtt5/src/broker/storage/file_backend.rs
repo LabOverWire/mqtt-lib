@@ -71,6 +71,12 @@ enum RetainedMigration {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum RetainedRenames {
+    AllNames,
+    UndecodableNames,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum StoredVersion {
     SessionFiles,
     CaseFoldedNames,
@@ -176,13 +182,15 @@ impl FileBackend {
         if stored_version == StoredVersion::SessionFiles {
             Self::write_storage_version(&base_dir, CASE_FOLDED_NAMES_STORAGE_VERSION).await?;
         }
-        let retained_migration = if stored_version == StoredVersion::Current
+        let scope = if stored_version == StoredVersion::Current
             && !retained_dir.join(RETAINED_STAGING_DIR).exists()
         {
-            RetainedMigration::Complete
+            RetainedRenames::UndecodableNames
         } else {
-            Self::rename_retained_files(base_dir.clone(), retained_dir.clone()).await?
+            RetainedRenames::AllNames
         };
+        let retained_migration =
+            Self::rename_retained_files(base_dir.clone(), retained_dir.clone(), scope).await?;
         if retained_migration == RetainedMigration::Incomplete {
             warn!(
                 "Some retained files kept their old names; they are served under the topic they \
@@ -756,26 +764,50 @@ impl FileBackend {
         })
     }
 
+    fn legacy_file_stem(topic: &str) -> String {
+        topic
+            .replace('/', "_slash_")
+            .replace('+', "_plus_")
+            .replace('#', "_hash_")
+            .replace('$', "_dollar_")
+    }
+
+    fn held_topic(message: Option<&RetainedMessage>, name_path: &Path) -> Option<String> {
+        let held = message
+            .map(|message| &message.topic)
+            .filter(|topic| is_valid_topic_name(topic));
+        let stem = name_path.file_stem().and_then(|stem| stem.to_str());
+        match held {
+            Some(topic)
+                if stem.is_some_and(|stem| {
+                    stem.eq_ignore_ascii_case(&Self::legacy_file_stem(topic))
+                }) =>
+            {
+                Some(topic.clone())
+            }
+            held => {
+                let named_topic = Self::retained_topic(name_path)?;
+                Some(held.cloned().unwrap_or(named_topic))
+            }
+        }
+    }
+
     fn migrated_topic(
         content_path: &Path,
         name_path: &Path,
     ) -> Option<(String, Option<RetainedMessage>)> {
-        let named_topic = Self::retained_topic(name_path)?;
         let stored = Self::stored_retained_message(content_path);
-        let topic = stored
-            .as_ref()
-            .map(|message| message.topic.clone())
-            .filter(|topic| is_valid_topic_name(topic))
-            .unwrap_or(named_topic);
+        let topic = Self::held_topic(stored.as_ref(), name_path)?;
         Some((topic, stored))
     }
 
     async fn rename_retained_files(
         base_dir: PathBuf,
         retained_dir: PathBuf,
+        scope: RetainedRenames,
     ) -> Result<RetainedMigration> {
         tokio::task::spawn_blocking(move || {
-            Self::rename_retained_files_blocking(&base_dir, &retained_dir)
+            Self::rename_retained_files_blocking(&base_dir, &retained_dir, scope)
         })
         .await
         .map_err(|e| MqttError::Io(format!("Failed to rename retained files: {e}")))?
@@ -794,7 +826,11 @@ impl FileBackend {
             .collect())
     }
 
-    fn stage_retained_files(retained_dir: &Path, staging_dir: &Path) -> RetainedMigration {
+    fn stage_retained_files(
+        retained_dir: &Path,
+        staging_dir: &Path,
+        scope: RetainedRenames,
+    ) -> RetainedMigration {
         let paths = match Self::json_files(retained_dir) {
             Ok(paths) => paths,
             Err(e) => {
@@ -807,7 +843,9 @@ impl FileBackend {
         };
         let mut migration = RetainedMigration::Complete;
         for path in paths {
-            if Self::is_hashed_retained_file(&path) {
+            if (scope == RetainedRenames::UndecodableNames && Self::filename_topic(&path).is_some())
+                || Self::is_hashed_retained_file(&path)
+            {
                 continue;
             }
             let Some((topic, _)) = Self::migrated_topic(&path, &path) else {
@@ -836,9 +874,16 @@ impl FileBackend {
     fn rename_retained_files_blocking(
         base_dir: &Path,
         retained_dir: &Path,
+        scope: RetainedRenames,
     ) -> Result<RetainedMigration> {
         let staging_dir = retained_dir.join(RETAINED_STAGING_DIR);
-        let mut migration = Self::stage_retained_files(retained_dir, &staging_dir);
+        let mut migration = Self::stage_retained_files(retained_dir, &staging_dir, scope);
+        if scope == RetainedRenames::UndecodableNames
+            && migration == RetainedMigration::Complete
+            && !staging_dir.is_dir()
+        {
+            return Ok(migration);
+        }
         if migration == RetainedMigration::Incomplete && !staging_dir.is_dir() {
             warn!(
                 "Retained staging directory {} is missing; the storage version stays unchanged \
@@ -1145,7 +1190,7 @@ impl FileBackend {
                         file = %file_path.display(),
                         "Skipping unreadable retained message: {e}"
                     );
-                    unreadable_waiting_names.extend(Self::filename_topic(&file_path));
+                    unreadable_waiting_names.extend(Self::waiting_copy_name(&file_path));
                 }
             }
         }
@@ -1160,18 +1205,16 @@ impl FileBackend {
     }
 
     async fn read_unmigrated(&self, path: &Path) -> Result<Option<(String, RetainedMessage)>> {
-        let Some(named_topic) = Self::retained_topic(path) else {
+        if self.retained_migration == RetainedMigration::Complete
+            && Self::retained_topic(path).is_none()
+        {
             return Ok(None);
-        };
+        }
         Ok(self
             .read_retained(path.to_path_buf())
             .await?
-            .map(|message| {
-                let topic = Some(&message.topic)
-                    .filter(|topic| is_valid_topic_name(topic))
-                    .cloned()
-                    .unwrap_or(named_topic);
-                (topic, message)
+            .and_then(|message| {
+                Self::held_topic(Some(&message), path).map(|topic| (topic, message))
             }))
     }
 
@@ -1206,7 +1249,7 @@ impl FileBackend {
             if stem.is_some_and(|stem| {
                 !stem.starts_with('~')
                     && Self::filename_to_topic(stem)
-                        .is_some_and(|topic| Self::retained_file_stem(&topic) != stem)
+                        .is_none_or(|topic| Self::retained_file_stem(&topic) != stem)
             }) {
                 unmigrated.push(path);
             }
@@ -1232,7 +1275,7 @@ impl FileBackend {
                         file = %path.display(),
                         "Skipping unreadable retained file with an old name: {e}"
                     );
-                    let named = Self::filename_topic(&path);
+                    let named = Self::waiting_copy_name(&path);
                     if named.is_some_and(|named| Self::may_name_same_topic(&named, topic)) {
                         unreadable.get_or_insert(e);
                     }
@@ -1253,6 +1296,11 @@ impl FileBackend {
         path.file_stem()
             .and_then(|stem| stem.to_str())
             .and_then(Self::filename_to_topic)
+    }
+
+    fn waiting_copy_name(path: &Path) -> Option<String> {
+        let stem = path.file_stem().and_then(|stem| stem.to_str())?;
+        Some(Self::filename_to_topic(stem).unwrap_or_else(|| stem.to_string()))
     }
 
     fn may_name_same_topic(named: &str, topic: &str) -> bool {
