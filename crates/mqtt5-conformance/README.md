@@ -101,7 +101,7 @@ The client test modules live in `src/client_conformance_tests/`:
 |--------|---------|-------|
 | `section1_data_repr` | 1.5 | UTF-8 strings and variable byte integers the client sends and receives |
 | `section2_packet_format` | 2 | Fixed header flags, packet identifiers, property length |
-| `section3_connect` | 3.1 | CONNECT encoding, keep alive, session resume, request problem information, enhanced auth |
+| `section3_connect` | 3.1 | CONNECT encoding, keep alive, Clean Start and session resume, request problem information, enhanced auth |
 | `section3_connack` | 3.2 | How the client obeys the capabilities a CONNACK announces, and Session Present 0 |
 | `section3_publish` | 3.3 | PUBLISH the client sends and inbound PUBLISH it must refuse or resolve |
 | `section3_qos_ack` | 3.4-3.7 | PUBACK, PUBREC and PUBCOMP the client sends |
