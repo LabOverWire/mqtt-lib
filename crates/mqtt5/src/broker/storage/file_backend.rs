@@ -70,10 +70,17 @@ enum RetainedMigration {
     Incomplete,
 }
 
+enum StagedFile {
+    Moved,
+    Restored,
+    Waiting,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RetainedRenames {
-    AllNames,
-    UndecodableNames,
+    All,
+    Unfinished,
+    Undecodable,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,12 +189,13 @@ impl FileBackend {
         if stored_version == StoredVersion::SessionFiles {
             Self::write_storage_version(&base_dir, CASE_FOLDED_NAMES_STORAGE_VERSION).await?;
         }
-        let scope = if stored_version == StoredVersion::Current
-            && !retained_dir.join(RETAINED_STAGING_DIR).exists()
-        {
-            RetainedRenames::UndecodableNames
-        } else {
-            RetainedRenames::AllNames
+        let scope = match (
+            stored_version == StoredVersion::Current,
+            retained_dir.join(RETAINED_STAGING_DIR).exists(),
+        ) {
+            (true, false) => RetainedRenames::Undecodable,
+            (true, true) => RetainedRenames::Unfinished,
+            (false, _) => RetainedRenames::All,
         };
         let retained_migration =
             Self::rename_retained_files(base_dir.clone(), retained_dir.clone(), scope).await?;
@@ -737,31 +745,31 @@ impl FileBackend {
         }
     }
 
-    fn is_hashed_retained_file(path: &Path) -> bool {
-        path.file_stem()
-            .and_then(|stem| stem.to_str())
-            .filter(|stem| stem.starts_with('~'))
-            .is_some_and(|stem| {
-                std::fs::read(path)
-                    .ok()
-                    .and_then(|data| serde_json::from_slice::<RetainedMessage>(&data).ok())
-                    .is_some_and(|message| {
-                        is_valid_topic_name(&message.topic)
-                            && Self::retained_file_stem(&message.topic) == stem
-                    })
-            })
+    fn is_hashed_stem(stem: &str) -> bool {
+        stem.strip_prefix('~').is_some_and(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    }
+
+    fn holds_hashed_topic(stem: &str, message: Option<&RetainedMessage>) -> bool {
+        message.is_some_and(|message| {
+            is_valid_topic_name(&message.topic) && Self::retained_file_stem(&message.topic) == stem
+        })
+    }
+
+    fn read_stored_retained(path: &Path) -> std::io::Result<Option<RetainedMessage>> {
+        match std::fs::read(path) {
+            Ok(data) => Ok(serde_json::from_slice::<RetainedMessage>(&data).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn stored_retained_message(path: &Path) -> Option<RetainedMessage> {
-        std::fs::read(path)
-            .ok()
-            .and_then(|data| serde_json::from_slice::<RetainedMessage>(&data).ok())
-    }
-
-    fn other_file_is_newer(target: &Path, stored: Option<&RetainedMessage>) -> bool {
-        Self::stored_retained_message(target).is_some_and(|existing| {
-            stored.is_none_or(|stored| existing.stored_at_secs >= stored.stored_at_secs)
-        })
+        Self::read_stored_retained(path).ok().flatten()
     }
 
     fn legacy_file_stem(topic: &str) -> String {
@@ -843,10 +851,26 @@ impl FileBackend {
         };
         let mut migration = RetainedMigration::Complete;
         for path in paths {
-            if (scope == RetainedRenames::UndecodableNames && Self::filename_topic(&path).is_some())
-                || Self::is_hashed_retained_file(&path)
-            {
+            if scope == RetainedRenames::Undecodable && Self::filename_topic(&path).is_some() {
                 continue;
+            }
+            if let Some(stem) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .filter(|stem| scope == RetainedRenames::Unfinished && Self::is_hashed_stem(stem))
+            {
+                match Self::read_stored_retained(&path) {
+                    Ok(message) if Self::holds_hashed_topic(stem, message.as_ref()) => continue,
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(
+                            "Retained file {} is unreadable ({e}); it keeps its name and is checked again on a later start",
+                            path.display()
+                        );
+                        migration = RetainedMigration::Incomplete;
+                        continue;
+                    }
+                }
             }
             let Some((topic, _)) = Self::migrated_topic(&path, &path) else {
                 continue;
@@ -871,6 +895,77 @@ impl FileBackend {
         migration
     }
 
+    fn move_staged_retained_file(
+        retained_dir: &Path,
+        staging_dir: &Path,
+        staged_path: &Path,
+    ) -> StagedFile {
+        let Some(file_name) = staged_path.file_name() else {
+            return StagedFile::Restored;
+        };
+        let original = retained_dir.join(file_name);
+        let Some((topic, stored)) = Self::migrated_topic(staged_path, &original) else {
+            return match std::fs::rename(staged_path, &original) {
+                Ok(()) => StagedFile::Restored,
+                Err(e) => {
+                    warn!(
+                        "Could not restore retained file {}: {e}",
+                        original.display()
+                    );
+                    StagedFile::Waiting
+                }
+            };
+        };
+        let target = retained_dir.join(format!("{}.json", Self::retained_file_stem(&topic)));
+        let existing = match Self::read_stored_retained(&target) {
+            Ok(existing) => existing,
+            Err(e) => {
+                warn!(
+                    "Retained file {} is unreadable ({e}); {} stays in {} and is migrated on a later start",
+                    target.display(),
+                    original.display(),
+                    staging_dir.display()
+                );
+                return StagedFile::Waiting;
+            }
+        };
+        if existing.is_some_and(|existing| {
+            stored
+                .as_ref()
+                .is_none_or(|stored| existing.stored_at_secs >= stored.stored_at_secs)
+        }) {
+            return match std::fs::remove_file(staged_path) {
+                Ok(()) => {
+                    warn!(
+                        "Dropped retained file {} for topic {topic}: {} holds a newer message",
+                        original.display(),
+                        target.display()
+                    );
+                    StagedFile::Moved
+                }
+                Err(e) => {
+                    warn!(
+                        "Could not remove retained file {}: {e}",
+                        staged_path.display()
+                    );
+                    StagedFile::Waiting
+                }
+            };
+        }
+        match std::fs::rename(staged_path, &target) {
+            Ok(()) => StagedFile::Moved,
+            Err(e) => {
+                warn!(
+                    "Could not rename retained file {} to {} ({e}); it stays in {} and is migrated on a later start",
+                    original.display(),
+                    target.display(),
+                    staging_dir.display()
+                );
+                StagedFile::Waiting
+            }
+        }
+    }
+
     fn rename_retained_files_blocking(
         base_dir: &Path,
         retained_dir: &Path,
@@ -878,7 +973,7 @@ impl FileBackend {
     ) -> Result<RetainedMigration> {
         let staging_dir = retained_dir.join(RETAINED_STAGING_DIR);
         let mut migration = Self::stage_retained_files(retained_dir, &staging_dir, scope);
-        if scope == RetainedRenames::UndecodableNames
+        if scope == RetainedRenames::Undecodable
             && migration == RetainedMigration::Complete
             && !staging_dir.is_dir()
         {
@@ -907,52 +1002,11 @@ impl FileBackend {
         sync_directory(retained_dir)?;
         let mut renamed = 0;
         for staged_path in staged {
-            let Some(file_name) = staged_path.file_name() else {
-                continue;
-            };
-            let original = retained_dir.join(file_name);
-            let Some((topic, stored)) = Self::migrated_topic(&staged_path, &original) else {
-                if let Err(e) = std::fs::rename(&staged_path, &original) {
-                    warn!(
-                        "Could not restore retained file {}: {e}",
-                        original.display()
-                    );
-                    migration = RetainedMigration::Incomplete;
-                }
-                continue;
-            };
-            let target = retained_dir.join(format!("{}.json", Self::retained_file_stem(&topic)));
-            if Self::other_file_is_newer(&target, stored.as_ref()) {
-                match std::fs::remove_file(&staged_path) {
-                    Ok(()) => {
-                        renamed += 1;
-                        warn!(
-                            "Dropped retained file {} for topic {topic}: {} holds a newer message",
-                            original.display(),
-                            target.display()
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Could not remove retained file {}: {e}",
-                            staged_path.display()
-                        );
-                        migration = RetainedMigration::Incomplete;
-                    }
-                }
-                continue;
+            match Self::move_staged_retained_file(retained_dir, &staging_dir, &staged_path) {
+                StagedFile::Moved => renamed += 1,
+                StagedFile::Restored => {}
+                StagedFile::Waiting => migration = RetainedMigration::Incomplete,
             }
-            if let Err(e) = std::fs::rename(&staged_path, &target) {
-                warn!(
-                    "Could not rename retained file {} to {} ({e}); it stays in {} and is migrated on a later start",
-                    original.display(),
-                    target.display(),
-                    staging_dir.display()
-                );
-                migration = RetainedMigration::Incomplete;
-                continue;
-            }
-            renamed += 1;
         }
         sync_directory(retained_dir)?;
         if migration == RetainedMigration::Complete {
