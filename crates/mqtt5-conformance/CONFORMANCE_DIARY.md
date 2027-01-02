@@ -33,14 +33,60 @@
 - [x] Final 7 remaining untested — 7 tests, 0 remaining Untested
 - [x] Offline queued delivery (8 tests, 4 normative statements)
 - [x] Client SUT mode, phase 1: framework and `conf_client_a.rs` (38 tests, 35 normative statements)
-- [ ] Client SUT mode, phase 2: `conf_client_b.rs`, `conf_client_c.rs`, `conf_client_d.rs`, `conf_client_offline_queue.rs`
-- [ ] Client SUT mode, phase 3: external client adapter protocol
+- [x] Client SUT mode, phase 2: `conf_client_b.rs`, `conf_client_c.rs`, `conf_client_d.rs`, `conf_client_offline_queue.rs`
+- [x] Client SUT mode, phase 3: external client adapter protocol
 
 **Rule**: after every step, every detail learned, every fix applied — add an entry here. New entries go on top, beneath this plan list.
 
 ---
 
 ## Diary Entries
+
+### Client SUT mode, phase 3: third review of the adapter protocol (2027-01-02)
+
+**Design change**: an adapter that misbehaves now fails its client instead of only logging. `ClientUnderTest::received` returns `Result<Vec<ReceivedMessage>, ClientError>`, and the adapter client keeps a fault that every later call and `received` return.
+
+**Findings and fixes**, each reproduced before the fix:
+- A line the suite could not read was logged and dropped. A fake client whose adapter wrote a delivered topic with lone surrogates (Python `surrogateescape`) passed `surrogate_in_inbound_topic_is_malformed`, because the dropped delivery counted as not delivered (control: the same client with the topic written with U+FFFD fails it). An unreadable line now fails the client.
+- A `create` answered with `error`, or never answered, was ignored and the test ran with a client that did not have the requested settings (`pingreq_sent_when_idle` passed both ways). Every call now waits for the `create` reply and fails when it is an error or does not come within 60 seconds.
+- The README said every start waits 120 seconds for `hello`; only the startup run does, and the per-client adapters' `hello` is skipped. The rustdoc of `ExternalClientSut::start` still said 30 seconds.
+- A stuck adapter is killed by its process id only, so a wrapper script that does not `exec` leaves the client running. The README now says so.
+
+### Client SUT mode, phase 3: second review of the adapter protocol (2027-01-02)
+
+**Findings and fixes**, each reproduced before the fix:
+- An `is_connected` error counted as disconnected, so a client that stayed connected passed `reserved_flags_on_inbound_suback_is_malformed` when its adapter answered `is_connected` with an error (control: the same fake client answering truthfully fails it). `ClientUnderTest::is_connected` is now `connection_state`, which returns `Result<ConnectionState, ClientError>`, and the tests fail on an error through `common::still_connected`.
+- The suite dropped the `settle` reply and counted the ids it sent, so an adapter that settled nothing still passed the setup check of `queued_acks_discarded_when_session_not_present`. `settle_deferred` and `settle_newest_deferred` are now async, return the adapter's count and fail on an error reply.
+- A freshly built 40 MB adapter on the external drive took 74 s to print `hello` on its first start, so the wait is now 120 s.
+- The reference adapter dropped received messages once 1024 output lines were queued (3000 sent, 1638 reported). Its output channel is now unbounded, since a client's inbound message volume has no known limit and the client's callback cannot wait.
+- The README's `create` example is marked as shortened.
+
+**Side finding**: `section3_disconnect::no_packet_after_disconnect_while_deferred_ack_settles` fails intermittently in-process on main as well, 8 of 10 runs on macOS, with a PUBACK after the DISCONNECT (#542). The test that runs all client tests through the adapter inherits it.
+
+### Client SUT mode, phase 3: review of the adapter protocol (2027-01-02)
+
+**Findings and fixes**, each reproduced before the fix:
+- A request the adapter never answered hung the suite, since a call waited for its reply without a deadline. A wrapper that dropped only `disconnect` requests kept `outbound_reserved_flags_and_nonzero_packet_ids` running past 60 s. Each call now waits 60 s for its reply; the same run now fails after 60 s with `adapter did not reply to request 6 within 60 seconds`.
+- The reference adapter dropped a request it could not parse without a reply. It now replies with an `error` when the line has a readable `id`: `{"id":2,"op":"bogus"}` gets `unreadable request: unknown variant`.
+- The reference adapter kept every finished call task until its input ended. `packet_id_not_reused_while_in_flight_after_wrap` (about 65 000 publishes) grew the adapter to 104 MB in 25 s. Finished tasks are now collected before each request, and the adapter stays at 15 MB.
+- `StreamInbox` kept a copy of every received message and implemented settling by position, neither of which the adapter uses. The `Inbox` trait now has only `deliver`; the operations are inherent methods of `Mqtt5Client`, and only `Mqtt5Client<LocalInbox>` implements `ClientUnderTest` with the settling and `received` of `LocalInbox`.
+- The README said optional request fields may be left out, but the specs have required `Vec` and `bool` fields. It now says the suite sends every field, with `null` for an unset optional value, and documents the 60 s reply wait.
+
+### Client SUT mode, phase 3: external client adapter protocol (2027-01-02)
+
+**Trigger**: #166 part 2 asked that the client tests could be pointed at a third-party client. Until now a client had to implement `ClientUnderTest` in Rust inside the suite.
+
+**Design**: an adapter is a separate program that wraps one client library and speaks JSON lines on its standard input and output. `--client-adapter <program>` selects it. The suite runs the adapter once at startup to read its `hello` line (name and capability labels), then starts one adapter process for every client a test creates, so clients never share state and dropping a client is closing a pipe. Requests carry an `id` and replies may come in any order, because tests start calls and keep acting as the broker while they run. Received messages are pushed as `message` lines; a message on a deferred subscription carries a number, and `settle` names the numbers to settle, so the suite settles exactly the messages it has seen. The full protocol is in the CLI README.
+- `client_adapter.rs`: the protocol types, `ExternalClientSut` and the suite side of one adapter process. Calls are sent when they are made, not when their future is first polled, so the order of calls is the order the test made them.
+- `ClientSut::name` returns `&str` and `ClientCapabilities::supported` is a `Vec`, since an adapter reports both at run time. `ClientRequirement::from_label` reads a label back; an unknown label is an error, so a misspelt capability does not silently skip tests.
+- The in-process adapter's message and deferred acknowledgement handling moved behind an `Inbox` trait, so `mqtt5-conformance-client-adapter` serves the protocol with the same mqtt5 client code instead of a second copy.
+
+**Checks**:
+- The `client_adapter` test runs all 110 client tests through `mqtt5-conformance-client-adapter`; all pass (162 s). The CLI lists the same 110 tests through the adapter and in-process.
+- Control: with the adapter no longer reporting received messages, 12 of the 110 fail, each on its delivery assertion (for example `client_acks_inbound_by_qos`: left 0, right 2).
+- The first start of a freshly built adapter took 5.4 s on macOS, later starts 5 ms, so the wait for `hello` is 30 s (raised to 120 s in the second review).
+
+**Not covered**: `conf_client_quic.rs` and `crates/mqtt5-wasm/tests/conformance_client.rs` stay where they are. The scripted broker speaks TCP only, and the wasm client would need its own adapter program running in a JavaScript host.
 
 ### Client SUT mode, phase 2: `conf_client_offline_queue.rs` (2026-12-31)
 

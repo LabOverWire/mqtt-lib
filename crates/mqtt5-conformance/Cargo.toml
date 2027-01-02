@@ -12,6 +12,11 @@ description = "MQTT v5.0 OASIS specification conformance test suite"
 name = "mqtt5_conformance"
 path = "src/lib.rs"
 
+[[bin]]
+name = "mqtt5-conformance-client-adapter"
+path = "src/bin/client_adapter.rs"
+required-features = ["inprocess-fixture"]
+
 [features]
 default = ["inprocess-fixture"]
 inprocess-fixture = ["dep:mqtt5"]

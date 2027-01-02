@@ -555,7 +555,7 @@ async fn queued_acks_discarded_when_session_not_present(sut: ClientSutHandle) {
     let (mut conn, _) = accept_next(&broker, false, &[]).await;
     wait_connected(&client, true).await;
     assert_eq!(
-        client.settle_deferred(Settle::Ack),
+        client.settle_deferred(Settle::Ack).await.expect("settle"),
         1,
         "setup: one delivery holds a token"
     );

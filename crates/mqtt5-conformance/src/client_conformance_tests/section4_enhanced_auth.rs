@@ -1,5 +1,5 @@
 use super::common::{
-    begin, every_packet_until_quiet, finish, read_connect, start, Session, TIMEOUT,
+    begin, every_packet_until_quiet, finish, read_connect, start, still_connected, Session, TIMEOUT,
 };
 use crate::client_conformance_test;
 use crate::client_sut::{AuthSpec, ClientSutHandle, ConnectSpec};
@@ -260,7 +260,7 @@ async fn disconnect_during_reauthentication_closes_connection(sut: ClientSutHand
     assert!(
         close.closed,
         "[MQTT-4.12.1-2] [MQTT-4.13.2-1] after a server DISCONNECT 0x87 during re-authentication the client left the network connection open for 4s (is_connected={})",
-        s.client.is_connected().await
+        still_connected(&s.client).await
     );
 }
 
@@ -276,7 +276,7 @@ async fn failed_reauthentication_closes_connection(sut: ClientSutHandle) {
     assert!(
         close.closed,
         "[MQTT-4.12.1-2] after a server AUTH with the invalid Reason Code 0x87 during re-authentication the client left the network connection open for 4s (is_connected={})",
-        s.client.is_connected().await
+        still_connected(&s.client).await
     );
 }
 

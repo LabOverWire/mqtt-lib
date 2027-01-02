@@ -11,6 +11,7 @@
 //! mqtt5-conformance --sut external.toml          # external broker
 //! mqtt5-conformance --sut external.toml --report report.json
 //! mqtt5-conformance --client mqtt5               # in-process mqtt5 client
+//! mqtt5-conformance --client-adapter ./adapter    # client behind an adapter process
 //! ```
 //!
 //! Any unrecognised argument is forwarded to libtest-mimic, so `--list`,
@@ -23,6 +24,7 @@ use futures_util::FutureExt;
 use libtest_mimic::{Arguments, Conclusion, Failed, Trial};
 use mqtt5_conformance::{
     capabilities::{Capabilities, Requirement},
+    client_adapter::ExternalClientSut,
     client_sut::ClientSutHandle,
     registry::{ConformanceTest, TestKind, CONFORMANCE_TESTS},
     sut::{SutDescriptor, SutHandle},
@@ -84,6 +86,7 @@ fn main() -> ExitCode {
 struct CliOptions {
     sut: Option<PathBuf>,
     client: Option<String>,
+    client_adapter: Option<PathBuf>,
     report: Option<PathBuf>,
 }
 
@@ -91,6 +94,7 @@ impl CliOptions {
     fn from_env() -> Result<(Self, Arguments), String> {
         let mut sut: Option<PathBuf> = None;
         let mut client: Option<String> = None;
+        let mut client_adapter: Option<PathBuf> = None;
         let mut report: Option<PathBuf> = None;
         let mut forwarded: Vec<String> = Vec::new();
 
@@ -107,6 +111,12 @@ impl CliOptions {
                 client = Some(value.to_owned());
             } else if arg == "--client" {
                 client = Some(raw.next().ok_or("--client needs a client name")?);
+            } else if let Some(value) = arg.strip_prefix("--client-adapter=") {
+                client_adapter = Some(PathBuf::from(value));
+            } else if arg == "--client-adapter" {
+                client_adapter = Some(PathBuf::from(
+                    raw.next().ok_or("--client-adapter needs a program")?,
+                ));
             } else if let Some(value) = arg.strip_prefix("--report=") {
                 report = Some(PathBuf::from(value));
             } else if arg == "--report" {
@@ -121,6 +131,7 @@ impl CliOptions {
             Self {
                 sut,
                 client,
+                client_adapter,
                 report,
             },
             libtest,
@@ -178,15 +189,24 @@ enum Mode {
 
 impl Mode {
     fn from_options(options: &CliOptions, runtime: &Runtime) -> Result<Self, String> {
-        match (&options.client, &options.sut) {
-            (Some(_), Some(_)) => Err("--client and --sut cannot be combined".to_owned()),
-            (Some(name), None) if name == "mqtt5" => Ok(Self::Client(
+        match (&options.client, &options.client_adapter, &options.sut) {
+            (Some(_), Some(_), _) => {
+                Err("--client and --client-adapter cannot be combined".to_owned())
+            }
+            (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => {
+                Err("--client and --client-adapter cannot be combined with --sut".to_owned())
+            }
+            (Some(name), None, None) if name == "mqtt5" => Ok(Self::Client(
                 mqtt5_conformance::client_sut::inprocess_client(),
             )),
-            (Some(name), None) => Err(format!(
+            (Some(name), None, None) => Err(format!(
                 "unknown client {name:?} (the only built-in client is \"mqtt5\")"
             )),
-            (None, _) => {
+            (None, Some(program), None) => runtime
+                .block_on(ExternalClientSut::start(program.clone()))
+                .map(Self::Client)
+                .map_err(|error| error.0),
+            (None, None, _) => {
                 let plan = SutPlan::from_options(options)?;
                 let capabilities = plan.capabilities_snapshot(runtime);
                 Ok(Self::Server { plan, capabilities })

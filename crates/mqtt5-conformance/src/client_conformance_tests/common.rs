@@ -1,6 +1,6 @@
 use crate::client_sut::{
     ClientError, ClientFuture, ClientSutHandle, ClientUnderTest, ConnectOutcome, ConnectSpec,
-    PublishOutcome, PublishSpec, ReceivedMessage,
+    ConnectionState, PublishOutcome, PublishSpec, ReceivedMessage,
 };
 use crate::packet_parser::ParsedPublish;
 use crate::scripted_broker::{
@@ -106,9 +106,17 @@ pub async fn accept_next(
     (conn, connect)
 }
 
+pub async fn still_connected(client: &Arc<dyn ClientUnderTest>) -> bool {
+    client
+        .connection_state()
+        .await
+        .expect("the client reports its connection state")
+        == ConnectionState::Connected
+}
+
 pub async fn wait_connected(client: &Arc<dyn ClientUnderTest>, want: bool) {
     let reached = tokio::time::timeout(Duration::from_secs(5), async {
-        while client.is_connected().await != want {
+        while still_connected(client).await != want {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -294,7 +302,9 @@ pub async fn wait_for_received(
 ) -> Vec<ReceivedMessage> {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     loop {
-        let received = client.received();
+        let received = client
+            .received()
+            .expect("the client reports what it received");
         if received.len() >= count || tokio::time::Instant::now() >= deadline {
             return received;
         }
@@ -307,7 +317,9 @@ pub async fn received_after(
     wait: Duration,
 ) -> Vec<ReceivedMessage> {
     tokio::time::sleep(wait).await;
-    client.received()
+    client
+        .received()
+        .expect("the client reports what it received")
 }
 
 pub struct MalformedOutcome {
@@ -327,8 +339,12 @@ pub async fn inject_after_subscribe(
     session.conn.send(bytes).await.expect("send packet");
     let close = session.conn.observe_close(Duration::from_secs(3)).await;
     MalformedOutcome {
-        delivered: session.client.received().len(),
-        still_connected: session.client.is_connected().await,
+        delivered: session
+            .client
+            .received()
+            .expect("the client reports what it received")
+            .len(),
+        still_connected: still_connected(&session.client).await,
         close,
     }
 }

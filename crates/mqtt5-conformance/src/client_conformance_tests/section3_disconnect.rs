@@ -57,7 +57,7 @@ async fn no_packet_after_disconnect_while_deferred_ack_settles(sut: ClientSutHan
             .unwrap();
         wait_for_received(&s.client, 1).await;
         assert_eq!(
-            s.client.settle_deferred(Settle::Ack),
+            s.client.settle_deferred(Settle::Ack).await.expect("settle"),
             1,
             "the message was delivered with a token"
         );

@@ -56,13 +56,17 @@ async fn deferred_settled_newest_first(sut: &ClientSutHandle, qos: u8, ack_type:
         2,
         "both messages were delivered"
     );
-    assert!(
-        s.client.settle_newest_deferred(Settle::Ack),
+    assert_eq!(
+        s.client
+            .settle_newest_deferred(Settle::Ack)
+            .await
+            .expect("settle"),
+        1,
         "the second message holds a token"
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
-        s.client.settle_deferred(Settle::Ack),
+        s.client.settle_deferred(Settle::Ack).await.expect("settle"),
         1,
         "the first message holds a token"
     );
@@ -111,7 +115,7 @@ async fn automatic_puback_waits_for_earlier_deferred_one(sut: ClientSutHandle) {
         "both messages were delivered"
     );
     assert_eq!(
-        s.client.settle_deferred(Settle::Ack),
+        s.client.settle_deferred(Settle::Ack).await.expect("settle"),
         1,
         "the deferred message holds a token"
     );

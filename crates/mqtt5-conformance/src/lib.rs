@@ -14,6 +14,7 @@ extern crate self as mqtt5_conformance;
 
 pub mod assertions;
 pub mod capabilities;
+pub mod client_adapter;
 #[cfg(feature = "inprocess-fixture")]
 pub mod client_conformance_tests;
 pub mod client_sut;
