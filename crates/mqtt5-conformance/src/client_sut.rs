@@ -222,7 +222,12 @@ pub trait ClientUnderTest: Send + Sync {
     fn disconnect(&self) -> ClientFuture<Result<(), ClientError>>;
     fn reauthenticate(&self) -> ClientFuture<Result<(), ClientError>>;
     fn connection_state(&self) -> ClientFuture<Result<ConnectionState, ClientError>>;
-    fn received(&self) -> Vec<ReceivedMessage>;
+    /// The application messages the client has received so far.
+    ///
+    /// # Errors
+    /// Returns an error when the client can no longer report its messages
+    /// truthfully, such as an adapter that sent a line the suite cannot read.
+    fn received(&self) -> Result<Vec<ReceivedMessage>, ClientError>;
 }
 
 #[derive(Debug, Clone)]
@@ -682,8 +687,8 @@ pub(crate) mod inprocess {
             Box::pin(async move { Ok(ConnectionState::from(connected.await)) })
         }
 
-        fn received(&self) -> Vec<ReceivedMessage> {
-            self.inbox.received()
+        fn received(&self) -> Result<Vec<ReceivedMessage>, ClientError> {
+            Ok(self.inbox.received())
         }
     }
 

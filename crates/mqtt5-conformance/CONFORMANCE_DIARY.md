@@ -42,6 +42,16 @@
 
 ## Diary Entries
 
+### Client SUT mode, phase 3: third review of the adapter protocol (2027-01-02)
+
+**Design change**: an adapter that misbehaves now fails its client instead of only logging. `ClientUnderTest::received` returns `Result<Vec<ReceivedMessage>, ClientError>`, and the adapter client keeps a fault that every later call and `received` return.
+
+**Findings and fixes**, each reproduced before the fix:
+- A line the suite could not read was logged and dropped. A fake client whose adapter wrote a delivered topic with lone surrogates (Python `surrogateescape`) passed `surrogate_in_inbound_topic_is_malformed`, because the dropped delivery counted as not delivered (control: the same client with the topic written with U+FFFD fails it). An unreadable line now fails the client.
+- A `create` answered with `error`, or never answered, was ignored and the test ran with a client that did not have the requested settings (`pingreq_sent_when_idle` passed both ways). Every call now waits for the `create` reply and fails when it is an error or does not come within 60 seconds.
+- The README said every start waits 120 seconds for `hello`; only the startup run does, and the per-client adapters' `hello` is skipped. The rustdoc of `ExternalClientSut::start` still said 30 seconds.
+- A stuck adapter is killed by its process id only, so a wrapper script that does not `exec` leaves the client running. The README now says so.
+
 ### Client SUT mode, phase 3: second review of the adapter protocol (2027-01-02)
 
 **Findings and fixes**, each reproduced before the fix:

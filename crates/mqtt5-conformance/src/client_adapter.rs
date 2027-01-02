@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 const LINE_CAPACITY: usize = 1024;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(120);
@@ -159,7 +159,7 @@ impl ExternalClientSut {
     ///
     /// # Errors
     /// Returns an error if the adapter cannot be started, does not send a
-    /// hello line within 30 seconds, or names a capability the suite does not
+    /// hello line within 120 seconds, or names a capability the suite does not
     /// know.
     pub async fn start(program: impl Into<PathBuf>) -> Result<ClientSutHandle, ClientError> {
         let program = program.into();
@@ -222,7 +222,18 @@ impl ClientSut for ExternalClientSut {
 
 struct Waiters {
     open: bool,
+    fault: Option<ClientError>,
     replies: HashMap<u64, oneshot::Sender<Outcome>>,
+}
+
+fn fail_waiters(waiters: &Mutex<Waiters>, fault: ClientError) {
+    let mut waiters = waiters.lock().unwrap_or_else(PoisonError::into_inner);
+    for (_, waiter) in waiters.replies.drain() {
+        if waiter.send(Outcome::Error(fault.0.clone())).is_err() {
+            tracing::debug!("nobody waits for a request of a failed adapter");
+        }
+    }
+    waiters.fault.get_or_insert(fault);
 }
 
 #[derive(Default)]
@@ -270,6 +281,9 @@ impl Link {
         let (reply, receiver) = oneshot::channel();
         {
             let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(fault) = &waiters.fault {
+                return Err(fault.clone());
+            }
             if !waiters.open {
                 return Err(ClientError("adapter closed its output".into()));
             }
@@ -291,9 +305,12 @@ impl Link {
     }
 }
 
+type Creation = Option<Result<(), ClientError>>;
+
 struct AdapterClient {
     link: Result<Link, ClientError>,
     inbox: Arc<Mutex<Inbox>>,
+    created: watch::Receiver<Creation>,
 }
 
 impl AdapterClient {
@@ -302,6 +319,7 @@ impl AdapterClient {
         let link = spawn_adapter(program).map(|(child, stdin, stdout)| {
             let waiters = Arc::new(Mutex::new(Waiters {
                 open: true,
+                fault: None,
                 replies: HashMap::new(),
             }));
             let (lines, outgoing) = mpsc::channel(LINE_CAPACITY);
@@ -313,14 +331,35 @@ impl AdapterClient {
                 next_id: AtomicU64::new(1),
             }
         });
-        let client = Self { link, inbox };
-        if let Ok(reply) = client.send(Operation::Create { spec }) {
-            tokio::spawn(async move {
-                if let Ok(Outcome::Error(error)) = reply.outcome().await {
-                    tracing::warn!(error, "adapter refused to create the client");
-                }
-            });
-        }
+        let (creation, created) = watch::channel(None);
+        let client = Self {
+            link,
+            inbox,
+            created,
+        };
+        let reply = client.send(Operation::Create { spec });
+        let waiters = client
+            .link
+            .as_ref()
+            .ok()
+            .map(|link| Arc::clone(&link.waiters));
+        tokio::spawn(async move {
+            let outcome = match reply {
+                Ok(reply) => reply.outcome().await,
+                Err(error) => Err(error),
+            };
+            let result = match outcome {
+                Ok(Outcome::Ok(_)) => Ok(()),
+                Ok(Outcome::Error(error)) => Err(ClientError(format!(
+                    "adapter refused to create the client: {error}"
+                ))),
+                Err(error) => Err(error),
+            };
+            if let (Err(fault), Some(waiters)) = (&result, waiters) {
+                fail_waiters(&waiters, fault.clone());
+            }
+            creation.send_replace(Some(result));
+        });
         client
     }
 
@@ -333,8 +372,18 @@ impl AdapterClient {
 
     fn call(&self, operation: Operation) -> ClientFuture<Result<serde_json::Value, ClientError>> {
         let reply = self.send(operation);
+        let mut created = self.created.clone();
         Box::pin(async move {
-            match reply?.outcome().await? {
+            let reply = reply?;
+            let creation = created
+                .wait_for(Option::is_some)
+                .await
+                .map(|state| state.clone())
+                .map_err(|_| ClientError("adapter client setup ended without a result".into()))?;
+            if let Some(Err(error)) = creation {
+                return Err(error);
+            }
+            match reply.outcome().await? {
                 Outcome::Ok(value) => Ok(value),
                 Outcome::Error(error) => Err(ClientError(error)),
             }
@@ -405,7 +454,10 @@ async fn read_lines(stdout: ChildStdout, waiters: Arc<Mutex<Waiters>>, inbox: Ar
                 inbox.received.push(ReceivedMessage { topic, payload });
                 inbox.deferred.extend(deferred);
             }
-            Err(error) => tracing::warn!(%error, line, "adapter sent an unreadable line"),
+            Err(error) => fail_waiters(
+                &waiters,
+                ClientError(format!("adapter sent an unreadable line {line:?}: {error}")),
+            ),
         }
     }
     let mut waiters = waiters.lock().unwrap_or_else(PoisonError::into_inner);
@@ -497,12 +549,22 @@ impl ClientUnderTest for AdapterClient {
         Box::pin(async move { call.await.map(ConnectionState::from) })
     }
 
-    fn received(&self) -> Vec<ReceivedMessage> {
-        self.inbox
+    fn received(&self) -> Result<Vec<ReceivedMessage>, ClientError> {
+        let link = self.link.as_ref().map_err(Clone::clone)?;
+        if let Some(fault) = &link
+            .waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fault
+        {
+            return Err(fault.clone());
+        }
+        Ok(self
+            .inbox
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .received
-            .clone()
+            .clone())
     }
 }
 

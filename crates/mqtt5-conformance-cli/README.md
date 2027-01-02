@@ -145,10 +145,11 @@ An adapter is a program that wraps one MQTT client library so the client tests c
 
 The suite starts `program` with no arguments and talks to it over its standard input and output, one JSON object per line. Anything else the adapter writes, such as logs, goes to standard error.
 
-- At startup the suite runs the adapter once, reads its `hello` line for the name and capabilities, and closes its input. Every start waits up to 120 seconds for `hello`, because the first start of a freshly built binary can be slow.
-- For every client a test creates, the suite starts a new adapter process. The first request is `create`, with the client's settings. When the test drops the client, the suite closes the adapter's input; the adapter then disconnects its client and exits. An adapter still running 5 seconds later is killed.
-- Every request has an `id`, and the adapter answers each one with a `reply` carrying that `id`. Requests can overlap, because a test can start a call and act as the broker while it runs, so replies may come in any order. The suite waits 60 seconds for each reply, and a request left unanswered fails the test.
+- At startup the suite runs the adapter once, reads its `hello` line for the name and capabilities, and closes its input. This start waits up to 120 seconds for `hello`, because the first start of a freshly built binary can be slow. The adapters started for each client send `hello` first as well, and the suite skips it.
+- For every client a test creates, the suite starts a new adapter process. The first request is `create`, with the client's settings. When the test drops the client, the suite closes the adapter's input; the adapter then disconnects its client and exits. An adapter still running 5 seconds later is killed. Only the started process is killed, so an adapter that is a wrapper script should start the client with `exec`.
+- Every request has an `id`, and the adapter answers each one with a `reply` carrying that `id`. Requests can overlap, because a test can start a call and act as the broker while it runs, so replies may come in any order. The suite waits 60 seconds for each reply, and a request left unanswered fails the test. A `create` answered with `error` also fails the test, since the client would not have the settings the test asked for.
 - The adapter reports each application message its client receives with a `message` line, whenever it arrives.
+- A line the suite cannot read fails the test, so an adapter must not drop or garble a message it cannot encode.
 
 `bin/client_adapter.rs` in `mqtt5-conformance` is the adapter for the mqtt5 client, built as `mqtt5-conformance-client-adapter`, and the `client_adapter` integration test runs every client test through it.
 

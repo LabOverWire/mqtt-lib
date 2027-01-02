@@ -302,7 +302,9 @@ pub async fn wait_for_received(
 ) -> Vec<ReceivedMessage> {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     loop {
-        let received = client.received();
+        let received = client
+            .received()
+            .expect("the client reports what it received");
         if received.len() >= count || tokio::time::Instant::now() >= deadline {
             return received;
         }
@@ -315,7 +317,9 @@ pub async fn received_after(
     wait: Duration,
 ) -> Vec<ReceivedMessage> {
     tokio::time::sleep(wait).await;
-    client.received()
+    client
+        .received()
+        .expect("the client reports what it received")
 }
 
 pub struct MalformedOutcome {
@@ -335,7 +339,11 @@ pub async fn inject_after_subscribe(
     session.conn.send(bytes).await.expect("send packet");
     let close = session.conn.observe_close(Duration::from_secs(3)).await;
     MalformedOutcome {
-        delivered: session.client.received().len(),
+        delivered: session
+            .client
+            .received()
+            .expect("the client reports what it received")
+            .len(),
         still_connected: still_connected(&session.client).await,
         close,
     }
