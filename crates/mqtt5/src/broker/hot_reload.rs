@@ -550,7 +550,17 @@ mod tests {
         let manager =
             HotReloadManager::new(federated_config(3600), temp_file.path().to_path_buf()).unwrap();
 
-        assert!(manager.reload_now().await.is_err());
+        let refused = manager
+            .reload_now()
+            .await
+            .err()
+            .map(|error| error.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|message| message.contains("refresh_interval_secs")),
+            "{refused:?}"
+        );
         assert_eq!(refresh_interval(&manager.get_config().await), Some(3600));
     }
 
