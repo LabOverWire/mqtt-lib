@@ -8,6 +8,7 @@ mod transport;
 pub use auth::{
     AuthConfig, AuthMethod, ClaimPattern, FederatedAuthMode, FederatedJwtConfig, JwtAlgorithm,
     JwtConfig, JwtIssuerConfig, JwtKeySource, JwtRoleMapping, RateLimitConfig, RoleMergeMode,
+    MAX_JWKS_INTERVAL_SECS, MIN_JWKS_INTERVAL_SECS,
 };
 pub use change_only::ChangeOnlyDeliveryConfig;
 pub use echo_suppression::EchoSuppressionConfig;
@@ -544,6 +545,13 @@ impl BrokerConfig {
             ));
         }
 
+        if let (AuthMethod::JwtFederated, Some(federated)) = (
+            self.auth_config.auth_method,
+            &self.auth_config.federated_jwt_config,
+        ) {
+            federated.validate()?;
+        }
+
         for ws in [&self.websocket_config, &self.websocket_tls_config]
             .into_iter()
             .flatten()
@@ -765,6 +773,59 @@ mod tests {
             .with_sys_topics_enabled(false)
             .with_sys_topics_interval(Duration::ZERO);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_federated_jwt_jwks_settings_validation() {
+        fn config_with(refresh: u64, ttl: u64) -> BrokerConfig {
+            let mut config = BrokerConfig::default();
+            config.auth_config.federated_jwt_config = Some(FederatedJwtConfig {
+                issuers: vec![JwtIssuerConfig::new(
+                    "g",
+                    "https://accounts.google.com",
+                    JwtKeySource::Jwks {
+                        uri: "https://www.googleapis.com/oauth2/v3/certs".to_string(),
+                        fallback_key_file: "fallback.pem".into(),
+                        refresh_interval_secs: refresh,
+                        cache_ttl_secs: ttl,
+                    },
+                )],
+                clock_skew_secs: 60,
+            });
+            config.auth_config.auth_method = AuthMethod::JwtFederated;
+            config
+        }
+
+        const MAX_SECS: u64 = MAX_JWKS_INTERVAL_SECS;
+        assert!(config_with(3600, 86400).validate().is_ok());
+        assert!(config_with(1, 0).validate().is_ok());
+        assert!(config_with(MAX_SECS, MAX_SECS).validate().is_ok());
+        assert!(config_with(0, 86400).validate().is_err());
+        assert!(config_with(MAX_SECS + 1, 86400).validate().is_err());
+        assert!(config_with(3600, MAX_SECS + 1).validate().is_err());
+        assert!(config_with(3600, u64::MAX).validate().is_err());
+
+        let message = config_with(0, 86400)
+            .validate()
+            .map(|_| ())
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(
+            message.as_deref(),
+            Some(
+                "Configuration error: issuer 'g': JWKS refresh_interval_secs must be in 1..=31536000 seconds, got 0"
+            )
+        );
+
+        let mut disabled = config_with(0, u64::MAX);
+        if let Some(federated) = disabled.auth_config.federated_jwt_config.as_mut() {
+            federated.issuers[0].enabled = false;
+        }
+        assert!(disabled.validate().is_ok());
+
+        let mut unused = config_with(0, u64::MAX);
+        unused.auth_config.auth_method = AuthMethod::Password;
+        assert!(unused.validate().is_ok());
     }
 
     #[test]
