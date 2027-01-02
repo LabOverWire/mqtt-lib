@@ -1,10 +1,13 @@
 use super::common::{
     accept_next, begin, drop_connection, finish, packets_until_quiet, parse_publish,
-    queued_publish_then_reconnect, read_connect, reconnect_with, start, subscribe_and_ack,
-    subscribe_deferred_and_ack, wait_connected, wait_for_received, SHORT, TIMEOUT,
+    publishes_until_quiet, queued_publish_then_reconnect, read_connect, reconnect_with, start,
+    subscribe_and_ack, subscribe_deferred_and_ack, wait_connected, wait_for_received, SHORT,
+    TIMEOUT,
 };
 use crate::client_conformance_test;
-use crate::client_sut::{ClientSutHandle, ClientUnderTest, ConnectSpec, PublishSpec, Settle};
+use crate::client_sut::{
+    ClientSutHandle, ClientUnderTest, ConnectSpec, PublishOutcome, PublishSpec, Settle,
+};
 use crate::scripted_broker::{
     ack, property_u16, property_u32, property_u8, publish, publish_first_byte, BrokerConnection,
     Packet, PROP_MAXIMUM_PACKET_SIZE, PROP_MAXIMUM_QOS, PROP_RETAIN_AVAILABLE,
@@ -221,6 +224,155 @@ async fn maximum_packet_size_newly_imposed_on_reconnect(sut: ClientSutHandle) {
         sent.as_ref().is_none_or(|p| p.wire_len() <= 64),
         "[MQTT-3.2.2-15] client sent {}-byte PUBLISH after conn 2 CONNACK Maximum Packet Size=64 (publish returned {result:?})",
         sent.map_or(0, |p| p.wire_len())
+    );
+}
+
+/// [MQTT-3.2.2-15] A message queued while offline that exceeds the Maximum
+/// Packet Size of the connection it would be sent on is not sent.
+#[client_conformance_test(
+    ids = ["MQTT-3.2.2-15"],
+    requires = ["client.automatic_reconnect", "client.offline_queue"],
+)]
+async fn maximum_packet_size_applies_to_messages_queued_while_offline(sut: ClientSutHandle) {
+    let spec = ConnectSpec::new("mps-queued")
+        .resuming(300)
+        .reconnecting_after(Duration::from_millis(1500), Duration::from_millis(2000));
+    let session = start(&sut, spec, false, &[]).await;
+    session.result.as_ref().unwrap();
+    let (client, broker) = drop_connection(session).await;
+    for (topic, payload) in [("t/big", vec![b'x'; 300]), ("t/marker", b"m".to_vec())] {
+        let queued = client.publish(topic, &payload, PublishSpec::qos(1)).await;
+        assert!(
+            matches!(queued, Ok(PublishOutcome::Pending)),
+            "setup: publish to {topic} while offline is queued: {queued:?}"
+        );
+    }
+    let (mut conn, _) =
+        accept_next(&broker, true, &property_u32(PROP_MAXIMUM_PACKET_SIZE, 100)).await;
+    let sent = publishes_until_quiet(&mut conn, Duration::from_millis(1500)).await;
+    drop(client);
+    let oversized: Vec<usize> = sent
+        .iter()
+        .map(Packet::wire_len)
+        .filter(|len| *len > 100)
+        .collect();
+    assert!(
+        oversized.is_empty(),
+        "[MQTT-3.2.2-15] message queued offline was flushed as a PUBLISH of {oversized:?} bytes after CONNACK Maximum Packet Size=100"
+    );
+    assert!(
+        sent.iter().any(|p| parse_publish(p).topic == "t/marker"),
+        "setup: the queued message that fits Maximum Packet Size=100 was not sent"
+    );
+}
+
+async fn resent_on_resumed_session(
+    sut: &ClientSutHandle,
+    client_id: &str,
+    payload: &[u8],
+    spec: PublishSpec,
+    resumed_props: &[u8],
+) -> Vec<Packet> {
+    let session_spec = ConnectSpec::new(client_id).reconnecting().resuming(300);
+    let mut s = start(sut, session_spec, false, &[]).await;
+    s.result.as_ref().unwrap();
+    let unacknowledged = tokio::spawn(s.client.publish("t/old", payload, spec));
+    s.conn
+        .next_of_type(PUBLISH, TIMEOUT)
+        .await
+        .expect("setup: the first PUBLISH was not sent");
+    let marker = tokio::spawn(s.client.publish("t/marker", b"m", PublishSpec::qos(1)));
+    s.conn
+        .next_of_type(PUBLISH, TIMEOUT)
+        .await
+        .expect("setup: the marker PUBLISH was not sent");
+    let (client, broker) = drop_connection(s).await;
+    let (mut conn, _) = accept_next(&broker, true, resumed_props).await;
+    let resent = publishes_until_quiet(&mut conn, Duration::from_millis(1500)).await;
+    drop(client);
+    unacknowledged.abort();
+    marker.abort();
+    assert!(
+        resent
+            .iter()
+            .any(|p| parse_publish(p).topic == "t/marker"),
+        "setup: the unacknowledged PUBLISH that still conforms was not resent on the resumed session"
+    );
+    resent
+}
+
+/// [MQTT-3.2.2-11] An unacknowledged `QoS` 2 PUBLISH is not resent on a
+/// resumed session whose CONNACK has Maximum `QoS` 1.
+#[client_conformance_test(ids = ["MQTT-3.2.2-11"], requires = ["client.automatic_reconnect"])]
+async fn maximum_qos_applies_to_unacknowledged_publish_on_resume(sut: ClientSutHandle) {
+    let resent = resent_on_resumed_session(
+        &sut,
+        "mq-resend",
+        b"2",
+        PublishSpec::qos(2),
+        &property_u8(PROP_MAXIMUM_QOS, 1),
+    )
+    .await;
+    let above: Vec<u8> = resent
+        .iter()
+        .map(|p| parse_publish(p).qos)
+        .filter(|qos| *qos > 1)
+        .collect();
+    assert!(
+        above.is_empty(),
+        "[MQTT-3.2.2-11] unacknowledged PUBLISH resent at QoS {above:?} after the resumed session's CONNACK had Maximum QoS=1"
+    );
+}
+
+/// [MQTT-3.2.2-14] An unacknowledged PUBLISH with RETAIN 1 is not resent on a
+/// resumed session whose CONNACK has Retain Available 0.
+#[client_conformance_test(ids = ["MQTT-3.2.2-14"], requires = ["client.automatic_reconnect"])]
+async fn retain_available_applies_to_unacknowledged_publish_on_resume(sut: ClientSutHandle) {
+    let spec = PublishSpec {
+        qos: 1,
+        retain: true,
+        ..PublishSpec::default()
+    };
+    let resent = resent_on_resumed_session(
+        &sut,
+        "ra-resend",
+        b"r",
+        spec,
+        &property_u8(PROP_RETAIN_AVAILABLE, 0),
+    )
+    .await;
+    let retained: Vec<String> = resent
+        .iter()
+        .map(parse_publish)
+        .filter(|p| p.retain)
+        .map(|p| p.topic)
+        .collect();
+    assert!(
+        retained.is_empty(),
+        "[MQTT-3.2.2-14] unacknowledged PUBLISH resent with RETAIN=1 after the resumed session's CONNACK had Retain Available=0 (topics {retained:?})"
+    );
+}
+
+/// [MQTT-3.2.2-15] An unacknowledged PUBLISH larger than the Maximum Packet
+/// Size of a resumed session's CONNACK is not resent.
+#[client_conformance_test(ids = ["MQTT-3.2.2-15"], requires = ["client.automatic_reconnect"])]
+async fn maximum_packet_size_applies_to_unacknowledged_publish_on_resume(sut: ClientSutHandle) {
+    let resent = resent_on_resumed_session(
+        &sut,
+        "mps-resend",
+        &[b'x'; 300],
+        PublishSpec::qos(1),
+        &property_u32(PROP_MAXIMUM_PACKET_SIZE, 100),
+    )
+    .await;
+    let oversized: Vec<usize> = resent
+        .iter()
+        .map(Packet::wire_len)
+        .filter(|len| *len > 100)
+        .collect();
+    assert!(
+        oversized.is_empty(),
+        "[MQTT-3.2.2-15] unacknowledged PUBLISH of {oversized:?} bytes resent after the resumed session's CONNACK had Maximum Packet Size=100"
     );
 }
 
