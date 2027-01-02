@@ -45,6 +45,12 @@ Run the client tests against the in-process mqtt5 client:
 ./target/conformance/mqtt5-conformance --client mqtt5
 ```
 
+Run the client tests against another client, through an adapter program that speaks the [client adapter protocol](../mqtt5-conformance-cli/README.md#client-adapter-protocol):
+
+```bash
+./target/conformance/mqtt5-conformance --client-adapter ./my-client-adapter
+```
+
 Generate a JSON conformance report:
 
 ```bash
@@ -242,6 +248,8 @@ Tests self-register at link time via `linkme::distributed_slice`. The `CONFORMAN
 
 `--client mqtt5` runs only the client tests, against the in-process mqtt5 client; without it the CLI runs only the broker tests. A client is plugged in through two traits in `client_sut.rs`: `ClientSut` creates a client from a `ConnectSpec` and reports its `ClientCapabilities`, and `ClientUnderTest` exposes connect, publish, subscribe, a subscribe whose acknowledgements the test settles, all at once or newest first, unsubscribe, disconnect, re-authenticate, the connection state and the messages received. The tests drive the client through these calls and play the broker side with `ScriptedBroker`, which accepts the client's TCP connection and reads and writes raw packets.
 
+`--client-adapter <program>` runs the same tests against a client in another process, in any language. `ExternalClientSut` in `client_adapter.rs` starts one `program` process per client and sends each `ClientUnderTest` call to it as a JSON line; the adapter answers each call and reports the messages its client receives. The protocol is in the [CLI README](../mqtt5-conformance-cli/README.md#client-adapter-protocol). `mqtt5-conformance-client-adapter` (`src/bin/client_adapter.rs`) is the adapter for the mqtt5 client, and `tests/client_adapter.rs` runs every client test through it.
+
 ### Capability Gating
 
 Each `ConformanceTest` carries a `requires` array of `Requirement` values. Before running a test, the runner checks each requirement against the SUT's `Capabilities`. If any requirement fails, the test is skipped with a label identifying the missing capability.
@@ -255,6 +263,7 @@ Each `ConformanceTest` carries a `requires` array of `Requirement` values. Befor
 | `capabilities.rs` | `Capabilities` struct, `Requirement` enum, `TransportSupport`, `EnhancedAuthSupport`, `HookSupport` |
 | `registry.rs` | `ConformanceTest` record, `TestKind` (server or client runner), `CONFORMANCE_TESTS` distributed slice |
 | `client_sut.rs` | `ClientSut` and `ClientUnderTest` adapter traits, `ConnectSpec`, `PublishSpec`, `ClientCapabilities`, the in-process mqtt5 adapter |
+| `client_adapter.rs` | The client adapter protocol, `ExternalClientSut` for clients in another process, and the protocol server behind `mqtt5-conformance-client-adapter` |
 | `scripted_broker.rs` | `ScriptedBroker` and `BrokerConnection` (the broker side of client tests), packet builders |
 | `skip.rs` | `skip_if_missing()` evaluator, `SkipReason` |
 | `test_client/` | `TestClient` enum, `Subscription`, `ReceivedMessage`, in-process and raw backends |

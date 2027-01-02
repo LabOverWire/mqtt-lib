@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -5,14 +6,14 @@ use std::time::Duration;
 
 pub type ClientFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WillSpec {
     pub topic: String,
     pub payload: Vec<u8>,
     pub qos: u8,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthSpec {
     pub method: String,
     pub initial_response: Option<Vec<u8>>,
@@ -22,7 +23,7 @@ pub struct AuthSpec {
     pub abort_after_challenges: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectSpec {
     pub client_id: String,
     pub keep_alive: Duration,
@@ -141,7 +142,7 @@ impl ConnectSpec {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PublishSpec {
     pub qos: u8,
     pub retain: bool,
@@ -161,12 +162,13 @@ impl PublishSpec {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ConnectOutcome {
     pub session_present: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PublishOutcome {
     Completed,
     Pending,
@@ -175,13 +177,14 @@ pub enum PublishOutcome {
 #[derive(Debug, Clone)]
 pub struct ClientError(pub String);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Settle {
     Ack,
     Reject(u8),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReceivedMessage {
     pub topic: String,
     pub payload: Vec<u8>,
@@ -206,9 +209,9 @@ pub trait ClientUnderTest: Send + Sync {
     fn received(&self) -> Vec<ReceivedMessage>;
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ClientCapabilities {
-    pub supported: &'static [ClientRequirement],
+    pub supported: Vec<ClientRequirement>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,10 +237,22 @@ impl ClientRequirement {
             Self::DeferredAck => "client.deferred_ack",
         }
     }
+
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        [
+            Self::AutomaticReconnect,
+            Self::OfflineQueue,
+            Self::EnhancedAuth,
+            Self::DeferredAck,
+        ]
+        .into_iter()
+        .find(|requirement| requirement.label() == label)
+    }
 }
 
 pub trait ClientSut: Send + Sync {
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
     fn capabilities(&self) -> ClientCapabilities;
     fn create(&self, spec: ConnectSpec) -> Arc<dyn ClientUnderTest>;
 }
@@ -248,7 +263,7 @@ pub type ClientSutHandle = Arc<dyn ClientSut>;
 pub use inprocess::inprocess_client;
 
 #[cfg(feature = "inprocess-fixture")]
-mod inprocess {
+pub(crate) mod inprocess {
     use super::{
         AuthSpec, ClientCapabilities, ClientError, ClientFuture, ClientRequirement, ClientSut,
         ClientSutHandle, ClientUnderTest, ConnectOutcome, ConnectSpec, PublishOutcome, PublishSpec,
@@ -343,7 +358,7 @@ mod inprocess {
         options.with_deferred_ack(spec.deferred_ack)
     }
 
-    fn settle_token(token: AckToken, settle: Settle) {
+    pub(crate) fn settle_token(token: AckToken, settle: Settle) {
         match settle {
             Settle::Ack => token.ack(),
             Settle::Reject(reason) => {
@@ -352,12 +367,84 @@ mod inprocess {
         }
     }
 
-    struct Mqtt5Client {
+    pub(crate) trait Inbox: Send + Sync + 'static {
+        fn deliver(&self, message: ReceivedMessage, token: Option<AckToken>);
+        fn settle_all(&self, settle: Settle) -> usize;
+        fn settle_newest(&self, settle: Settle) -> bool;
+        fn received(&self) -> Vec<ReceivedMessage>;
+    }
+
+    #[derive(Default)]
+    struct LocalInbox {
+        received: Mutex<Vec<ReceivedMessage>>,
+        deferred: Mutex<Vec<AckToken>>,
+    }
+
+    impl Inbox for LocalInbox {
+        fn deliver(&self, message: ReceivedMessage, token: Option<AckToken>) {
+            if let Some(token) = token {
+                self.deferred
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(token);
+            }
+            self.received
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(message);
+        }
+
+        fn settle_all(&self, settle: Settle) -> usize {
+            let tokens: Vec<AckToken> = self
+                .deferred
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain(..)
+                .collect();
+            let settled = tokens.len();
+            for token in tokens {
+                settle_token(token, settle);
+            }
+            settled
+        }
+
+        fn settle_newest(&self, settle: Settle) -> bool {
+            let newest = self
+                .deferred
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop();
+            newest.is_some_and(|token| {
+                settle_token(token, settle);
+                true
+            })
+        }
+
+        fn received(&self) -> Vec<ReceivedMessage> {
+            self.received
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    pub(crate) struct Mqtt5Client<I: Inbox> {
         client: MqttClient,
         options: ConnectOptions,
         authentication: Option<AuthSpec>,
-        received: Arc<Mutex<Vec<ReceivedMessage>>>,
-        deferred: Arc<Mutex<Vec<AckToken>>>,
+        inbox: Arc<I>,
+    }
+
+    impl<I: Inbox> Mqtt5Client<I> {
+        pub(crate) fn new(spec: ConnectSpec, inbox: Arc<I>) -> Self {
+            let options = connect_options(&spec);
+            Self {
+                client: MqttClient::with_options(options.clone()),
+                options,
+                authentication: spec.authentication,
+                inbox,
+            }
+        }
     }
 
     fn subscribe_options(value: u8) -> SubscribeOptions {
@@ -367,7 +454,7 @@ mod inprocess {
         }
     }
 
-    impl Drop for Mqtt5Client {
+    impl<I: Inbox> Drop for Mqtt5Client<I> {
         fn drop(&mut self) {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 let client = self.client.clone();
@@ -380,7 +467,7 @@ mod inprocess {
         }
     }
 
-    impl ClientUnderTest for Mqtt5Client {
+    impl<I: Inbox> ClientUnderTest for Mqtt5Client<I> {
         fn connect(&self, url: &str) -> ClientFuture<Result<ConnectOutcome, ClientError>> {
             let client = self.client.clone();
             let options = self.options.clone();
@@ -437,17 +524,17 @@ mod inprocess {
         fn subscribe(&self, filter: &str, qos: u8) -> ClientFuture<Result<(), ClientError>> {
             let client = self.client.clone();
             let filter = filter.to_owned();
-            let received = Arc::clone(&self.received);
+            let inbox = Arc::clone(&self.inbox);
             Box::pin(async move {
                 client
                     .subscribe_with_options(filter, subscribe_options(qos), move |message| {
-                        received
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(ReceivedMessage {
+                        inbox.deliver(
+                            ReceivedMessage {
                                 topic: message.topic,
                                 payload: message.payload,
-                            });
+                            },
+                            None,
+                        );
                     })
                     .await
                     .map(|_| ())
@@ -462,22 +549,17 @@ mod inprocess {
         ) -> ClientFuture<Result<(), ClientError>> {
             let client = self.client.clone();
             let filter = filter.to_owned();
-            let received = Arc::clone(&self.received);
-            let deferred = Arc::clone(&self.deferred);
+            let inbox = Arc::clone(&self.inbox);
             Box::pin(async move {
                 client
                     .subscribe_with_ack(filter, subscribe_options(qos), move |publish, token| {
-                        deferred
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(token);
-                        received
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(ReceivedMessage {
+                        inbox.deliver(
+                            ReceivedMessage {
                                 topic: publish.topic_name.clone(),
                                 payload: publish.payload.to_vec(),
-                            });
+                            },
+                            Some(token),
+                        );
                     })
                     .await
                     .map(|_| ())
@@ -486,32 +568,11 @@ mod inprocess {
         }
 
         fn settle_deferred(&self, settle: Settle) -> usize {
-            let tokens: Vec<AckToken> = self
-                .deferred
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .drain(..)
-                .collect();
-            let settled = tokens.len();
-            for token in tokens {
-                settle_token(token, settle);
-            }
-            settled
+            self.inbox.settle_all(settle)
         }
 
         fn settle_newest_deferred(&self, settle: Settle) -> bool {
-            let newest = self
-                .deferred
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pop();
-            match newest {
-                Some(token) => {
-                    settle_token(token, settle);
-                    true
-                }
-                None => false,
-            }
+            self.inbox.settle_newest(settle)
         }
 
         fn unsubscribe(&self, filter: &str) -> ClientFuture<Result<(), ClientError>> {
@@ -551,10 +612,18 @@ mod inprocess {
         }
 
         fn received(&self) -> Vec<ReceivedMessage> {
-            self.received
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
+            self.inbox.received()
+        }
+    }
+
+    pub(crate) fn mqtt5_capabilities() -> ClientCapabilities {
+        ClientCapabilities {
+            supported: vec![
+                ClientRequirement::AutomaticReconnect,
+                ClientRequirement::OfflineQueue,
+                ClientRequirement::EnhancedAuth,
+                ClientRequirement::DeferredAck,
+            ],
         }
     }
 
@@ -566,25 +635,11 @@ mod inprocess {
         }
 
         fn capabilities(&self) -> ClientCapabilities {
-            ClientCapabilities {
-                supported: &[
-                    ClientRequirement::AutomaticReconnect,
-                    ClientRequirement::OfflineQueue,
-                    ClientRequirement::EnhancedAuth,
-                    ClientRequirement::DeferredAck,
-                ],
-            }
+            mqtt5_capabilities()
         }
 
         fn create(&self, spec: ConnectSpec) -> Arc<dyn ClientUnderTest> {
-            let options = connect_options(&spec);
-            Arc::new(Mqtt5Client {
-                client: MqttClient::with_options(options.clone()),
-                options,
-                authentication: spec.authentication,
-                received: Arc::new(Mutex::new(Vec::new())),
-                deferred: Arc::new(Mutex::new(Vec::new())),
-            })
+            Arc::new(Mqtt5Client::new(spec, Arc::new(LocalInbox::default())))
         }
     }
 

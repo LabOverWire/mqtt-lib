@@ -33,14 +33,30 @@
 - [x] Final 7 remaining untested — 7 tests, 0 remaining Untested
 - [x] Offline queued delivery (8 tests, 4 normative statements)
 - [x] Client SUT mode, phase 1: framework and `conf_client_a.rs` (38 tests, 35 normative statements)
-- [ ] Client SUT mode, phase 2: `conf_client_b.rs`, `conf_client_c.rs`, `conf_client_d.rs`, `conf_client_offline_queue.rs`
-- [ ] Client SUT mode, phase 3: external client adapter protocol
+- [x] Client SUT mode, phase 2: `conf_client_b.rs`, `conf_client_c.rs`, `conf_client_d.rs`, `conf_client_offline_queue.rs`
+- [x] Client SUT mode, phase 3: external client adapter protocol
 
 **Rule**: after every step, every detail learned, every fix applied — add an entry here. New entries go on top, beneath this plan list.
 
 ---
 
 ## Diary Entries
+
+### Client SUT mode, phase 3: external client adapter protocol (2027-01-02)
+
+**Trigger**: #166 part 2 asked that the client tests could be pointed at a third-party client. Until now a client had to implement `ClientUnderTest` in Rust inside the suite.
+
+**Design**: an adapter is a separate program that wraps one client library and speaks JSON lines on its standard input and output. `--client-adapter <program>` selects it. The suite runs the adapter once at startup to read its `hello` line (name and capability labels), then starts one adapter process for every client a test creates, so clients never share state and dropping a client is closing a pipe. Requests carry an `id` and replies may come in any order, because tests start calls and keep acting as the broker while they run. Received messages are pushed as `message` lines; a message on a deferred subscription carries a number, and `settle` names the numbers to settle, so the suite settles exactly the messages it has seen. The full protocol is in the CLI README.
+- `client_adapter.rs`: the protocol types, `ExternalClientSut` and the suite side of one adapter process. Calls are sent when they are made, not when their future is first polled, so the order of calls is the order the test made them.
+- `ClientSut::name` returns `&str` and `ClientCapabilities::supported` is a `Vec`, since an adapter reports both at run time. `ClientRequirement::from_label` reads a label back; an unknown label is an error, so a misspelt capability does not silently skip tests.
+- The in-process adapter's message and deferred acknowledgement handling moved behind an `Inbox` trait, so `mqtt5-conformance-client-adapter` serves the protocol with the same mqtt5 client code instead of a second copy.
+
+**Checks**:
+- The `client_adapter` test runs all 110 client tests through `mqtt5-conformance-client-adapter`; all pass (162 s). The CLI lists the same 110 tests through the adapter and in-process.
+- Control: with the adapter no longer reporting received messages, 12 of the 110 fail, each on its delivery assertion (for example `client_acks_inbound_by_qos`: left 0, right 2).
+- The first start of a freshly built adapter took 5.4 s on macOS, later starts 5 ms, so the wait for `hello` is 30 s.
+
+**Not covered**: `conf_client_quic.rs` and `crates/mqtt5-wasm/tests/conformance_client.rs` stay where they are. The scripted broker speaks TCP only, and the wasm client would need its own adapter program running in a JavaScript host.
 
 ### Client SUT mode, phase 2: `conf_client_offline_queue.rs` (2026-12-31)
 
