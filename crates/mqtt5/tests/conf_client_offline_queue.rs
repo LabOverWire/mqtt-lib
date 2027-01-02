@@ -684,7 +684,7 @@ async fn clean_start_discards_unacked_session_state_but_keeps_offline_queue() {
     assert_eq!(
         topics(&seen),
         vec!["oq/unsent"],
-        "Clean Start 1 discards unacknowledged session state [MQTT-3.1.2-4]; never-sent queued messages still go out"
+        "Clean Start 1 discards unacknowledged session state; never-sent queued messages still go out"
     );
     assert_eq!(
         settled(sent).await,
