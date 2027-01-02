@@ -762,3 +762,104 @@ async fn remove_with_unreadable_legacy_named_waiting_copy_never_lets_it_return()
     };
     assert_eq!(after, expected, "remove returned {removed:?}");
 }
+
+#[cfg(unix)]
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_with_unreadable_hashed_current_never_serves_older_copy() {
+    let dir = tempfile::tempdir().expect("dir");
+    let long_topic = format!("long/{}", "x".repeat(195));
+    let retained_dir = dir.path().join("retained");
+    let backend = open_blocked(
+        dir.path(),
+        &[("Room%2Fa.json", retained("Room/a", "room", 60))],
+    )
+    .await;
+    backend
+        .store_retained_message(&long_topic, retained(&long_topic, "new", 0))
+        .await
+        .expect("store");
+    write_json(
+        &retained_dir.join(".migrating").join("old.json"),
+        &retained(&long_topic, "old", 60),
+    );
+    let before = backend
+        .get_retained_message(&long_topic)
+        .await
+        .expect("get")
+        .map(|message| payload(&message));
+    backend.shutdown().await.expect("shutdown");
+    drop(backend);
+    let hashed = std::fs::read_dir(&retained_dir)
+        .expect("list")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('~'))
+        })
+        .expect("hashed file");
+    set_mode(&hashed, 0o000);
+    let backend = FileBackend::new(dir.path()).await.expect("reopen");
+    let root_after = files_in(&retained_dir);
+    let staging_after = files_in(&retained_dir.join(".migrating"));
+    let during = backend
+        .get_retained_message(&long_topic)
+        .await
+        .map(|message| message.map(|message| payload(&message)));
+    for name in &root_after {
+        let path = retained_dir.join(name);
+        if path.is_file() {
+            set_mode(&path, 0o644);
+        }
+    }
+    for name in &staging_after {
+        set_mode(&retained_dir.join(".migrating").join(name), 0o644);
+    }
+    let after = backend
+        .get_retained_message(&long_topic)
+        .await
+        .map(|message| message.map(|message| payload(&message)));
+    let all = served(&backend).await;
+    backend.shutdown().await.expect("shutdown");
+    drop(backend);
+    let restarted = FileBackend::new(dir.path()).await.expect("reopen readable");
+    let after_restart = restarted
+        .get_retained_message(&long_topic)
+        .await
+        .expect("get after restart")
+        .map(|message| payload(&message));
+    restarted.shutdown().await.expect("shutdown");
+    let staging_after_restart = files_in(&retained_dir.join(".migrating"));
+    assert_eq!(before.as_deref(), Some("new"));
+    assert!(
+        !staging_after_restart.contains(&"old.json".to_string()),
+        "{staging_after_restart:?}"
+    );
+    assert_eq!(after_restart.as_deref(), Some("new"));
+    assert!(
+        during.as_ref().is_err() || during.as_ref().is_ok_and(|m| m.as_deref() == Some("new")),
+        "get served {during:?} while the newer hashed file was unreadable, root {root_after:?}"
+    );
+    assert_eq!(after.ok().flatten().as_deref(), Some("new"));
+    assert_eq!(
+        all.iter()
+            .filter(|(topic, _)| topic.starts_with('~'))
+            .collect::<Vec<_>>(),
+        Vec::<&(String, String)>::new()
+    );
+}
