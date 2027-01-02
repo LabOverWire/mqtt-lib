@@ -846,7 +846,7 @@ impl FileBackend {
             if let Some(stem) = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
-                .filter(|stem| stem.starts_with('~'))
+                .filter(|stem| stem.starts_with('~') && Self::filename_to_topic(stem).is_some())
             {
                 match Self::read_stored_retained(&path) {
                     Ok(message) if Self::holds_hashed_topic(stem, message.as_ref()) => continue,
