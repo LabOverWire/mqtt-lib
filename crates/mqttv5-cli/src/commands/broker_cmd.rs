@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{ArgAction, Args, Subcommand};
 use dialoguer::Confirm;
+use mqtt5::broker::config::{MAX_JWKS_INTERVAL_SECS, MIN_JWKS_INTERVAL_SECS};
 use mqtt5::broker::{BrokerConfig, MqttBroker};
 use std::path::{Path, PathBuf};
 use tokio::signal;
@@ -8,21 +9,19 @@ use tracing::{debug, info};
 
 use super::parsers::{parse_delivery_strategy, parse_duration_secs};
 
-const MAX_JWKS_REFRESH_SECS: u64 = 365 * 24 * 60 * 60;
-
 fn parse_jwks_refresh_secs(s: &str) -> Result<u64, String> {
     let secs = parse_duration_secs(s)?;
-    if (1..=MAX_JWKS_REFRESH_SECS).contains(&secs) {
+    if (MIN_JWKS_INTERVAL_SECS..=MAX_JWKS_INTERVAL_SECS).contains(&secs) {
         Ok(secs)
     } else {
         Err(format!(
-            "{secs} is not in 1..={MAX_JWKS_REFRESH_SECS} seconds"
+            "{secs} is not in {MIN_JWKS_INTERVAL_SECS}..={MAX_JWKS_INTERVAL_SECS} seconds"
         ))
     }
 }
 
 fn jwks_cache_ttl_secs(refresh_secs: u64) -> u64 {
-    refresh_secs.saturating_mul(24).min(MAX_JWKS_REFRESH_SECS)
+    refresh_secs.saturating_mul(24).min(MAX_JWKS_INTERVAL_SECS)
 }
 
 fn parse_storage_backend(
@@ -1202,8 +1201,9 @@ async fn load_config_from_file(config_path: &Path) -> Result<BrokerConfig> {
 
 #[cfg(test)]
 mod tests {
-    use super::{jwks_cache_ttl_secs, parse_jwks_refresh_secs, MAX_JWKS_REFRESH_SECS};
+    use super::{jwks_cache_ttl_secs, parse_jwks_refresh_secs};
     use mqtt5::broker::auth_mechanisms::FederatedJwtAuthProvider;
+    use mqtt5::broker::config::MAX_JWKS_INTERVAL_SECS;
     use mqtt5::broker::config::{JwtIssuerConfig, JwtKeySource};
     use std::path::PathBuf;
 
@@ -1211,12 +1211,12 @@ mod tests {
     fn jwks_cache_ttl_is_a_day_per_refresh_hour_capped_at_one_year() {
         assert_eq!(jwks_cache_ttl_secs(3600), 86_400);
         assert_eq!(
-            jwks_cache_ttl_secs(MAX_JWKS_REFRESH_SECS / 24),
-            MAX_JWKS_REFRESH_SECS
+            jwks_cache_ttl_secs(MAX_JWKS_INTERVAL_SECS / 24),
+            MAX_JWKS_INTERVAL_SECS
         );
         assert_eq!(
-            jwks_cache_ttl_secs(MAX_JWKS_REFRESH_SECS),
-            MAX_JWKS_REFRESH_SECS
+            jwks_cache_ttl_secs(MAX_JWKS_INTERVAL_SECS),
+            MAX_JWKS_INTERVAL_SECS
         );
     }
 
@@ -1225,8 +1225,8 @@ mod tests {
         for refresh in [
             1,
             3600,
-            MAX_JWKS_REFRESH_SECS / 24 + 1,
-            MAX_JWKS_REFRESH_SECS,
+            MAX_JWKS_INTERVAL_SECS / 24 + 1,
+            MAX_JWKS_INTERVAL_SECS,
         ] {
             let issuer = JwtIssuerConfig::new(
                 "cli-issuer",
@@ -1248,8 +1248,8 @@ mod tests {
         assert_eq!(parse_jwks_refresh_secs("1"), Ok(1));
         assert_eq!(parse_jwks_refresh_secs("1h"), Ok(3600));
         assert_eq!(
-            parse_jwks_refresh_secs(&MAX_JWKS_REFRESH_SECS.to_string()),
-            Ok(MAX_JWKS_REFRESH_SECS)
+            parse_jwks_refresh_secs(&MAX_JWKS_INTERVAL_SECS.to_string()),
+            Ok(MAX_JWKS_INTERVAL_SECS)
         );
         for rejected in ["0", "31536001", "18446744073709551615", "soon"] {
             assert!(parse_jwks_refresh_secs(rejected).is_err(), "{rejected}");

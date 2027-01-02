@@ -183,12 +183,48 @@ pub enum JwtKeySource {
     },
 }
 
+/// Minimum allowed JWKS refresh interval in seconds.
+pub const MIN_JWKS_INTERVAL_SECS: u64 = 1;
+
+/// Maximum allowed JWKS refresh interval and cache lifetime in seconds (365 days).
+pub const MAX_JWKS_INTERVAL_SECS: u64 = 365 * 24 * 60 * 60;
+
 fn default_refresh_interval() -> u64 {
     3600
 }
 
 fn default_cache_ttl() -> u64 {
     86400
+}
+
+impl JwtKeySource {
+    /// Validates the key source configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a JWKS refresh interval or cache lifetime is out of range.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        if let Self::Jwks {
+            refresh_interval_secs,
+            cache_ttl_secs,
+            ..
+        } = self
+        {
+            let min = MIN_JWKS_INTERVAL_SECS;
+            let max = MAX_JWKS_INTERVAL_SECS;
+            if !(min..=max).contains(refresh_interval_secs) {
+                return Err(crate::error::MqttError::Configuration(format!(
+                    "JWKS refresh_interval_secs must be in {min}..={max} seconds, got {refresh_interval_secs}"
+                )));
+            }
+            if *cache_ttl_secs > max {
+                return Err(crate::error::MqttError::Configuration(format!(
+                    "JWKS cache_ttl_secs must be at most {max} seconds, got {cache_ttl_secs}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -432,4 +468,29 @@ pub struct FederatedJwtConfig {
     pub issuers: Vec<JwtIssuerConfig>,
     #[serde(default = "default_clock_skew")]
     pub clock_skew_secs: u64,
+}
+
+impl FederatedJwtConfig {
+    /// Validates the key source configuration of every enabled issuer.
+    ///
+    /// Disabled issuers are skipped, as the federated provider skips them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an enabled issuer has an out-of-range JWKS refresh interval or cache
+    /// lifetime.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        for issuer in self.issuers.iter().filter(|issuer| issuer.enabled) {
+            issuer.key_source.validate().map_err(|error| match error {
+                crate::error::MqttError::Configuration(reason) => {
+                    crate::error::MqttError::Configuration(format!(
+                        "issuer '{}': {reason}",
+                        issuer.name
+                    ))
+                }
+                other => other,
+            })?;
+        }
+        Ok(())
+    }
 }
