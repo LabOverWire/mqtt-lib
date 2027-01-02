@@ -772,6 +772,13 @@ impl FileBackend {
         Self::read_stored_retained(path).ok().flatten()
     }
 
+    fn has_legacy_token(stem: &str) -> bool {
+        let lowered = stem.to_ascii_lowercase();
+        ["_slash_", "_plus_", "_hash_", "_dollar_"]
+            .iter()
+            .any(|token| lowered.contains(token))
+    }
+
     fn legacy_file_stem(topic: &str) -> String {
         topic
             .replace('/', "_slash_")
@@ -877,6 +884,18 @@ impl FileBackend {
             };
             let target = retained_dir.join(format!("{}.json", Self::retained_file_stem(&topic)));
             if target == path {
+                let unreadable = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .filter(|stem| Self::has_legacy_token(stem))
+                    .and_then(|_| Self::read_stored_retained(&path).err());
+                if let Some(e) = unreadable {
+                    warn!(
+                        "Retained file {} is unreadable ({e}); its name may be from 0.22.1 or earlier, so it is checked again on a later start",
+                        path.display()
+                    );
+                    migration = RetainedMigration::Incomplete;
+                }
                 continue;
             }
             let Some(file_name) = path.file_name() else {
@@ -1193,7 +1212,7 @@ impl FileBackend {
                     continue;
                 };
                 let unmigrated = self.retained_migration == RetainedMigration::Incomplete
-                    && Self::retained_file_stem(&topic) != stem;
+                    && (Self::retained_file_stem(&topic) != stem || Self::has_legacy_token(stem));
                 if unmigrated || !wanted(&topic) {
                     continue;
                 }
@@ -1302,8 +1321,10 @@ impl FileBackend {
             let stem = path.file_stem().and_then(|stem| stem.to_str());
             if stem.is_some_and(|stem| {
                 !stem.starts_with('~')
-                    && Self::filename_to_topic(stem)
+                    && (Self::filename_to_topic(stem)
                         .is_none_or(|topic| Self::retained_file_stem(&topic) != stem)
+                        || (self.retained_migration == RetainedMigration::Incomplete
+                            && Self::has_legacy_token(stem)))
             }) {
                 unmigrated.push(path);
             }
@@ -1320,7 +1341,11 @@ impl FileBackend {
     ) -> (Vec<(PathBuf, RetainedMessage)>, Option<MqttError>) {
         let mut copies = Vec::new();
         let mut unreadable = None;
+        let current_path = self.retained_path(topic);
         for path in self.unmigrated_files().await {
+            if path == current_path {
+                continue;
+            }
             match self.read_unmigrated(&path).await {
                 Ok(Some((held, message))) if held == topic => copies.push((path, message)),
                 Ok(_) => {}
