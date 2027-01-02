@@ -743,6 +743,15 @@ impl FileBackend {
         }
     }
 
+    fn is_hashed_stem(stem: &str) -> bool {
+        stem.strip_prefix('~').is_some_and(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    }
+
     fn holds_hashed_topic(stem: &str, message: Option<&RetainedMessage>) -> bool {
         message.is_some_and(|message| {
             is_valid_topic_name(&message.topic) && Self::retained_file_stem(&message.topic) == stem
@@ -846,7 +855,7 @@ impl FileBackend {
             if let Some(stem) = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
-                .filter(|stem| stem.starts_with('~') && Self::filename_to_topic(stem).is_some())
+                .filter(|stem| Self::is_hashed_stem(stem))
             {
                 match Self::read_stored_retained(&path) {
                     Ok(message) if Self::holds_hashed_topic(stem, message.as_ref()) => continue,
