@@ -1311,9 +1311,25 @@ impl FileBackend {
             .replace("_plus_", "+")
             .replace("_hash_", "#")
             .replace("_dollar_", "$");
-        stem.eq_ignore_ascii_case(&Self::legacy_file_stem(topic))
+        Self::legacy_name_may_match(stem, topic)
             || Self::levels_may_match(&named, topic)
             || Self::levels_may_match(&legacy, topic)
+    }
+
+    fn legacy_name_may_match(stem: &str, topic: &str) -> bool {
+        fn segments(name: &str) -> Vec<String> {
+            let mut lowered = name.to_ascii_lowercase();
+            for token in ["_slash_", "_plus_", "_hash_", "_dollar_"] {
+                lowered = lowered.replace(token, "\u{0}");
+            }
+            lowered.split('\u{0}').map(str::to_string).collect()
+        }
+        let stored = segments(stem);
+        let expected = segments(&Self::legacy_file_stem(topic));
+        stored.len() == expected.len()
+            && stored.iter().zip(&expected).all(|(stored, expected)| {
+                stored == expected || !stored.is_ascii() || !expected.is_ascii()
+            })
     }
 
     fn levels_may_match(named: &str, topic: &str) -> bool {

@@ -123,3 +123,28 @@ async fn unreadable_copy_of_another_topic_does_not_hide_a_topic() {
     );
     assert_eq!(get, "Ok(Some(\"older\"))");
 }
+
+#[tokio::test]
+async fn legacy_name_with_non_ascii_level_in_another_form_ties_to_its_topic() {
+    let cases = [
+        (
+            "Bäume/a_plus_b",
+            "Ba\u{308}ume_slash_a_plus_b",
+            "%42%C3%A4ume%2Fa_plus_b",
+        ),
+        (
+            "Ärger/a_plus_b",
+            "ärger_slash_a_plus_b",
+            "%C3%84rger%2Fa_plus_b",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (topic, legacy_stem, v3_stem) in cases {
+        let (during, get) =
+            served_while_newer_legacy_copy_is_unreadable(topic, legacy_stem, v3_stem).await;
+        if !during.is_empty() || !get.starts_with("Err(") {
+            failures.push(format!("{topic}: filter={during:?} get={get}"));
+        }
+    }
+    assert!(failures.is_empty(), "older copy served: {failures:#?}");
+}
