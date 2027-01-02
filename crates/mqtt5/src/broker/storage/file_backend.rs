@@ -78,8 +78,9 @@ enum StagedFile {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RetainedRenames {
-    AllNames,
-    UndecodableNames,
+    All,
+    Unfinished,
+    Undecodable,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -188,12 +189,13 @@ impl FileBackend {
         if stored_version == StoredVersion::SessionFiles {
             Self::write_storage_version(&base_dir, CASE_FOLDED_NAMES_STORAGE_VERSION).await?;
         }
-        let scope = if stored_version == StoredVersion::Current
-            && !retained_dir.join(RETAINED_STAGING_DIR).exists()
-        {
-            RetainedRenames::UndecodableNames
-        } else {
-            RetainedRenames::AllNames
+        let scope = match (
+            stored_version == StoredVersion::Current,
+            retained_dir.join(RETAINED_STAGING_DIR).exists(),
+        ) {
+            (true, false) => RetainedRenames::Undecodable,
+            (true, true) => RetainedRenames::Unfinished,
+            (false, _) => RetainedRenames::All,
         };
         let retained_migration =
             Self::rename_retained_files(base_dir.clone(), retained_dir.clone(), scope).await?;
@@ -849,13 +851,13 @@ impl FileBackend {
         };
         let mut migration = RetainedMigration::Complete;
         for path in paths {
-            if scope == RetainedRenames::UndecodableNames && Self::filename_topic(&path).is_some() {
+            if scope == RetainedRenames::Undecodable && Self::filename_topic(&path).is_some() {
                 continue;
             }
             if let Some(stem) = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
-                .filter(|stem| Self::is_hashed_stem(stem))
+                .filter(|stem| scope == RetainedRenames::Unfinished && Self::is_hashed_stem(stem))
             {
                 match Self::read_stored_retained(&path) {
                     Ok(message) if Self::holds_hashed_topic(stem, message.as_ref()) => continue,
@@ -971,7 +973,7 @@ impl FileBackend {
     ) -> Result<RetainedMigration> {
         let staging_dir = retained_dir.join(RETAINED_STAGING_DIR);
         let mut migration = Self::stage_retained_files(retained_dir, &staging_dir, scope);
-        if scope == RetainedRenames::UndecodableNames
+        if scope == RetainedRenames::Undecodable
             && migration == RetainedMigration::Complete
             && !staging_dir.is_dir()
         {

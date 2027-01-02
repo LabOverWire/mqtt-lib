@@ -66,13 +66,13 @@ fn set_mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
 }
 
-fn version_2_dir_with_tilde_topic(dir: &Path, unreadable: bool) -> PathBuf {
+fn version_2_dir_with_tilde_topic(dir: &Path, topic: &str, unreadable: bool) -> PathBuf {
     let retained_dir = dir.join("retained");
     std::fs::create_dir_all(&retained_dir).expect("retained");
     std::fs::write(dir.join(".storage_version"), "2").expect("version");
-    let mut packet = PublishPacket::new("~foo", b"v2".to_vec(), QoS::AtLeastOnce);
+    let mut packet = PublishPacket::new(topic, b"v2".to_vec(), QoS::AtLeastOnce);
     packet.retain = true;
-    let path = retained_dir.join("~foo.json");
+    let path = retained_dir.join(format!("{topic}.json"));
     std::fs::write(
         &path,
         serde_json::to_vec(&RetainedMessage::new(packet)).expect("json"),
@@ -92,12 +92,12 @@ async fn payload_of(backend: &FileBackend, topic: &str) -> Option<String> {
         .map(|message| String::from_utf8_lossy(&message.payload).to_string())
 }
 
-async fn served_after_remove_and_restart(unreadable: bool) -> Option<String> {
+async fn served_after_remove_and_restart(topic: &str, unreadable: bool) -> Option<String> {
     let dir = tempfile::tempdir().expect("dir");
-    let path = version_2_dir_with_tilde_topic(dir.path(), unreadable);
+    let path = version_2_dir_with_tilde_topic(dir.path(), topic, unreadable);
     let backend = FileBackend::new(dir.path()).await.expect("open");
     backend
-        .remove_retained_message("~foo")
+        .remove_retained_message(topic)
         .await
         .expect("remove");
     backend.shutdown().await.expect("shutdown");
@@ -106,14 +106,14 @@ async fn served_after_remove_and_restart(unreadable: bool) -> Option<String> {
         set_mode(&path, 0o644);
     }
     let backend = FileBackend::new(dir.path()).await.expect("reopen");
-    let served = payload_of(&backend, "~foo").await;
+    let served = payload_of(&backend, topic).await;
     backend.shutdown().await.expect("shutdown");
     served
 }
 
-async fn served_once_readable(unreadable: bool) -> Option<String> {
+async fn served_once_readable(topic: &str, unreadable: bool) -> Option<String> {
     let dir = tempfile::tempdir().expect("dir");
-    let path = version_2_dir_with_tilde_topic(dir.path(), unreadable);
+    let path = version_2_dir_with_tilde_topic(dir.path(), topic, unreadable);
     let backend = FileBackend::new(dir.path()).await.expect("open");
     let retained_dir = dir.path().join("retained");
     for entry in std::fs::read_dir(&retained_dir).expect("list") {
@@ -122,20 +122,44 @@ async fn served_once_readable(unreadable: bool) -> Option<String> {
             set_mode(&file, 0o644);
         }
     }
-    let served = payload_of(&backend, "~foo").await;
+    let served = payload_of(&backend, topic).await;
     backend.shutdown().await.expect("shutdown");
     assert!(!path.exists() || !unreadable, "version 2 name kept");
     served
 }
 
+fn version_2_tilde_topics() -> [String; 2] {
+    ["~foo".to_string(), format!("~{}", "ab".repeat(32))]
+}
+
 #[tokio::test]
 async fn removed_version_2_tilde_topic_stays_removed_whether_or_not_readable_at_start() {
-    assert_eq!(served_after_remove_and_restart(false).await, None);
-    assert_eq!(served_after_remove_and_restart(true).await, None);
+    for topic in version_2_tilde_topics() {
+        assert_eq!(
+            served_after_remove_and_restart(&topic, false).await,
+            None,
+            "{topic}"
+        );
+        assert_eq!(
+            served_after_remove_and_restart(&topic, true).await,
+            None,
+            "{topic}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn version_2_tilde_topic_unreadable_at_start_is_served_once_readable() {
-    assert_eq!(served_once_readable(false).await.as_deref(), Some("v2"));
-    assert_eq!(served_once_readable(true).await.as_deref(), Some("v2"));
+    for topic in version_2_tilde_topics() {
+        assert_eq!(
+            served_once_readable(&topic, false).await.as_deref(),
+            Some("v2"),
+            "{topic}"
+        );
+        assert_eq!(
+            served_once_readable(&topic, true).await.as_deref(),
+            Some("v2"),
+            "{topic}"
+        );
+    }
 }
