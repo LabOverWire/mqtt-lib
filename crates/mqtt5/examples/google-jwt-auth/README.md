@@ -160,7 +160,7 @@ EOF
   --ws-host 0.0.0.0:8080
 ```
 
-`refresh_interval_secs` (default 3600) must be between 1 and 31536000 (one year), and `cache_ttl_secs` (default 86400) must be at most 31536000. The broker refuses to start with a configuration error when either is out of range for an enabled issuer, and a hot reload of such a configuration is rejected and keeps the running one. A `cache_ttl_secs` of 0 is accepted and means fetched keys are never used, so only the fallback key verifies tokens.
+`refresh_interval_secs` (default 3600) must be between 1 and 31536000 (one year), and `cache_ttl_secs` (default 86400) must be at most 31536000. The broker refuses to start with a configuration error when either is out of range for an enabled issuer, and a reload of such a configuration file is rejected and keeps the running one. A `cache_ttl_secs` of 0 is accepted and means fetched keys are never used, so only the fallback key verifies tokens.
 
 ## Troubleshooting
 

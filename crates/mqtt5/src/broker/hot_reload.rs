@@ -504,6 +504,56 @@ mod tests {
     use super::*;
     use tempfile::NamedTempFile;
 
+    fn federated_config(refresh_interval_secs: u64) -> BrokerConfig {
+        use crate::broker::config::{
+            AuthMethod, FederatedJwtConfig, JwtIssuerConfig, JwtKeySource,
+        };
+        let mut config = BrokerConfig::default();
+        config.auth_config.auth_method = AuthMethod::JwtFederated;
+        config.auth_config.federated_jwt_config = Some(FederatedJwtConfig {
+            issuers: vec![JwtIssuerConfig::new(
+                "g",
+                "https://accounts.google.com",
+                JwtKeySource::Jwks {
+                    uri: "https://www.googleapis.com/oauth2/v3/certs".to_string(),
+                    fallback_key_file: "fallback.pem".into(),
+                    refresh_interval_secs,
+                    cache_ttl_secs: 86400,
+                },
+            )],
+            clock_skew_secs: 60,
+        });
+        config
+    }
+
+    fn refresh_interval(config: &BrokerConfig) -> Option<u64> {
+        use crate::broker::config::JwtKeySource;
+        let federated = config.auth_config.federated_jwt_config.as_ref()?;
+        match federated.issuers.first()?.key_source {
+            JwtKeySource::Jwks {
+                refresh_interval_secs,
+                ..
+            } => Some(refresh_interval_secs),
+            JwtKeySource::StaticFile { .. } => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_with_a_zero_jwks_refresh_interval_keeps_the_running_config() {
+        let temp_file = NamedTempFile::new().unwrap();
+        tokio::fs::write(
+            temp_file.path(),
+            serde_json::to_string_pretty(&federated_config(0)).unwrap(),
+        )
+        .await
+        .unwrap();
+        let manager =
+            HotReloadManager::new(federated_config(3600), temp_file.path().to_path_buf()).unwrap();
+
+        assert!(manager.reload_now().await.is_err());
+        assert_eq!(refresh_interval(&manager.get_config().await), Some(3600));
+    }
+
     #[tokio::test]
     async fn test_hot_reload_manager() {
         let temp_file = NamedTempFile::new().unwrap();

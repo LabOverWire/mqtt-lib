@@ -545,7 +545,10 @@ impl BrokerConfig {
             ));
         }
 
-        if let Some(federated) = &self.auth_config.federated_jwt_config {
+        if let (AuthMethod::JwtFederated, Some(federated)) = (
+            self.auth_config.auth_method,
+            &self.auth_config.federated_jwt_config,
+        ) {
             federated.validate()?;
         }
 
@@ -789,6 +792,7 @@ mod tests {
                 )],
                 clock_skew_secs: 60,
             });
+            config.auth_config.auth_method = AuthMethod::JwtFederated;
             config
         }
 
@@ -818,6 +822,10 @@ mod tests {
             federated.issuers[0].enabled = false;
         }
         assert!(disabled.validate().is_ok());
+
+        let mut unused = config_with(0, u64::MAX);
+        unused.auth_config.auth_method = AuthMethod::Password;
+        assert!(unused.validate().is_ok());
     }
 
     #[test]

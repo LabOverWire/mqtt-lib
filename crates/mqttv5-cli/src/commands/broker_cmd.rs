@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{ArgAction, Args, Subcommand};
 use dialoguer::Confirm;
-use mqtt5::broker::config::MAX_JWKS_INTERVAL_SECS;
+use mqtt5::broker::config::{MAX_JWKS_INTERVAL_SECS, MIN_JWKS_INTERVAL_SECS};
 use mqtt5::broker::{BrokerConfig, MqttBroker};
 use std::path::{Path, PathBuf};
 use tokio::signal;
@@ -11,11 +11,11 @@ use super::parsers::{parse_delivery_strategy, parse_duration_secs};
 
 fn parse_jwks_refresh_secs(s: &str) -> Result<u64, String> {
     let secs = parse_duration_secs(s)?;
-    if (1..=MAX_JWKS_INTERVAL_SECS).contains(&secs) {
+    if (MIN_JWKS_INTERVAL_SECS..=MAX_JWKS_INTERVAL_SECS).contains(&secs) {
         Ok(secs)
     } else {
         Err(format!(
-            "{secs} is not in 1..={MAX_JWKS_INTERVAL_SECS} seconds"
+            "{secs} is not in {MIN_JWKS_INTERVAL_SECS}..={MAX_JWKS_INTERVAL_SECS} seconds"
         ))
     }
 }
