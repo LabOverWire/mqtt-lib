@@ -190,6 +190,22 @@ pub struct ReceivedMessage {
     pub payload: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connected,
+    Disconnected,
+}
+
+impl From<bool> for ConnectionState {
+    fn from(connected: bool) -> Self {
+        if connected {
+            Self::Connected
+        } else {
+            Self::Disconnected
+        }
+    }
+}
+
 pub trait ClientUnderTest: Send + Sync {
     fn connect(&self, url: &str) -> ClientFuture<Result<ConnectOutcome, ClientError>>;
     fn publish(
@@ -200,12 +216,12 @@ pub trait ClientUnderTest: Send + Sync {
     ) -> ClientFuture<Result<PublishOutcome, ClientError>>;
     fn subscribe(&self, filter: &str, qos: u8) -> ClientFuture<Result<(), ClientError>>;
     fn subscribe_deferred(&self, filter: &str, qos: u8) -> ClientFuture<Result<(), ClientError>>;
-    fn settle_deferred(&self, settle: Settle) -> usize;
-    fn settle_newest_deferred(&self, settle: Settle) -> bool;
+    fn settle_deferred(&self, settle: Settle) -> ClientFuture<Result<usize, ClientError>>;
+    fn settle_newest_deferred(&self, settle: Settle) -> ClientFuture<Result<usize, ClientError>>;
     fn unsubscribe(&self, filter: &str) -> ClientFuture<Result<(), ClientError>>;
     fn disconnect(&self) -> ClientFuture<Result<(), ClientError>>;
     fn reauthenticate(&self) -> ClientFuture<Result<(), ClientError>>;
-    fn is_connected(&self) -> ClientFuture<bool>;
+    fn connection_state(&self) -> ClientFuture<Result<ConnectionState, ClientError>>;
     fn received(&self) -> Vec<ReceivedMessage>;
 }
 
@@ -266,8 +282,8 @@ pub use inprocess::inprocess_client;
 pub(crate) mod inprocess {
     use super::{
         AuthSpec, ClientCapabilities, ClientError, ClientFuture, ClientRequirement, ClientSut,
-        ClientSutHandle, ClientUnderTest, ConnectOutcome, ConnectSpec, PublishOutcome, PublishSpec,
-        ReceivedMessage, Settle,
+        ClientSutHandle, ClientUnderTest, ConnectOutcome, ConnectSpec, ConnectionState,
+        PublishOutcome, PublishSpec, ReceivedMessage, Settle,
     };
     use mqtt5::protocol::v5::reason_codes::ReasonCode;
     use mqtt5::{
@@ -636,12 +652,17 @@ pub(crate) mod inprocess {
             Mqtt5Client::subscribe_deferred(self, filter, qos)
         }
 
-        fn settle_deferred(&self, settle: Settle) -> usize {
-            self.inbox.settle_all(settle)
+        fn settle_deferred(&self, settle: Settle) -> ClientFuture<Result<usize, ClientError>> {
+            let settled = self.inbox.settle_all(settle);
+            Box::pin(async move { Ok(settled) })
         }
 
-        fn settle_newest_deferred(&self, settle: Settle) -> bool {
-            self.inbox.settle_newest(settle)
+        fn settle_newest_deferred(
+            &self,
+            settle: Settle,
+        ) -> ClientFuture<Result<usize, ClientError>> {
+            let settled = usize::from(self.inbox.settle_newest(settle));
+            Box::pin(async move { Ok(settled) })
         }
 
         fn unsubscribe(&self, filter: &str) -> ClientFuture<Result<(), ClientError>> {
@@ -656,8 +677,9 @@ pub(crate) mod inprocess {
             Mqtt5Client::reauthenticate(self)
         }
 
-        fn is_connected(&self) -> ClientFuture<bool> {
-            Mqtt5Client::is_connected(self)
+        fn connection_state(&self) -> ClientFuture<Result<ConnectionState, ClientError>> {
+            let connected = Mqtt5Client::is_connected(self);
+            Box::pin(async move { Ok(ConnectionState::from(connected.await)) })
         }
 
         fn received(&self) -> Vec<ReceivedMessage> {

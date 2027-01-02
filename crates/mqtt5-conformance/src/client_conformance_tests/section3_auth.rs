@@ -1,4 +1,4 @@
-use super::common::{packets_until_quiet, start, Session, TIMEOUT};
+use super::common::{packets_until_quiet, start, still_connected, Session, TIMEOUT};
 use super::section3_disconnect::DISCONNECT_REASON_CODES;
 use crate::client_conformance_test;
 use crate::client_sut::{AuthSpec, ClientSutHandle, ConnectSpec};
@@ -57,7 +57,7 @@ async fn auth_with_reserved_flags_closes_connection(sut: ClientSutHandle) {
     assert!(
         close.closed,
         "[MQTT-3.15.1-1] an AUTH with reserved flags 0x1 did not close the network connection within 5s (client is_connected={}, DISCONNECT reason {:?})",
-        s.client.is_connected().await,
+        still_connected(&s.client).await,
         close.disconnect_reason
     );
 }

@@ -145,7 +145,10 @@ async fn deferred_reject_reason(sut: &ClientSutHandle, qos: u8, ack_type: u8) ->
         .unwrap();
     wait_for_received(&s.client, 1).await;
     assert_eq!(
-        s.client.settle_deferred(Settle::Reject(0x89)),
+        s.client
+            .settle_deferred(Settle::Reject(0x89))
+            .await
+            .expect("settle"),
         1,
         "the message was delivered with a token"
     );

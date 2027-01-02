@@ -42,6 +42,17 @@
 
 ## Diary Entries
 
+### Client SUT mode, phase 3: second review of the adapter protocol (2027-01-02)
+
+**Findings and fixes**, each reproduced before the fix:
+- An `is_connected` error counted as disconnected, so a client that stayed connected passed `reserved_flags_on_inbound_suback_is_malformed` when its adapter answered `is_connected` with an error (control: the same fake client answering truthfully fails it). `ClientUnderTest::is_connected` is now `connection_state`, which returns `Result<ConnectionState, ClientError>`, and the tests fail on an error through `common::still_connected`.
+- The suite dropped the `settle` reply and counted the ids it sent, so an adapter that settled nothing still passed the setup check of `queued_acks_discarded_when_session_not_present`. `settle_deferred` and `settle_newest_deferred` are now async, return the adapter's count and fail on an error reply.
+- A freshly built 40 MB adapter on the external drive took 74 s to print `hello` on its first start, so the wait is now 120 s.
+- The reference adapter dropped received messages once 1024 output lines were queued (3000 sent, 1638 reported). Its output channel is now unbounded, since a client's inbound message volume has no known limit and the client's callback cannot wait.
+- The README's `create` example is marked as shortened.
+
+**Side finding**: `section3_disconnect::no_packet_after_disconnect_while_deferred_ack_settles` fails intermittently in-process on main as well, 8 of 10 runs on macOS, with a PUBACK after the DISCONNECT (#542). The test that runs all client tests through the adapter inherits it.
+
 ### Client SUT mode, phase 3: review of the adapter protocol (2027-01-02)
 
 **Findings and fixes**, each reproduced before the fix:
@@ -63,7 +74,7 @@
 **Checks**:
 - The `client_adapter` test runs all 110 client tests through `mqtt5-conformance-client-adapter`; all pass (162 s). The CLI lists the same 110 tests through the adapter and in-process.
 - Control: with the adapter no longer reporting received messages, 12 of the 110 fail, each on its delivery assertion (for example `client_acks_inbound_by_qos`: left 0, right 2).
-- The first start of a freshly built adapter took 5.4 s on macOS, later starts 5 ms, so the wait for `hello` is 30 s.
+- The first start of a freshly built adapter took 5.4 s on macOS, later starts 5 ms, so the wait for `hello` is 30 s (raised to 120 s in the second review).
 
 **Not covered**: `conf_client_quic.rs` and `crates/mqtt5-wasm/tests/conformance_client.rs` stay where they are. The scripted broker speaks TCP only, and the wasm client would need its own adapter program running in a JavaScript host.
 

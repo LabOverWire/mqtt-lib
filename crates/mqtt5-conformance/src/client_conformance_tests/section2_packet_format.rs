@@ -1,4 +1,4 @@
-use super::common::{parse_publish, start, TIMEOUT};
+use super::common::{parse_publish, start, still_connected, TIMEOUT};
 use crate::client_conformance_test;
 use crate::client_sut::{ClientSutHandle, ConnectSpec, PublishOutcome, PublishSpec};
 use crate::scripted_broker::{
@@ -23,7 +23,7 @@ async fn reserved_flags_on_inbound_puback_is_malformed(sut: ClientSutHandle) {
         .unwrap()
         .unwrap();
     assert!(
-        !matches!(result, Ok(PublishOutcome::Completed)) && !s.client.is_connected().await,
+        !matches!(result, Ok(PublishOutcome::Completed)) && !still_connected(&s.client).await,
         "[MQTT-2.1.3-1] PUBACK with reserved flag bits 0x2 accepted as a valid acknowledgement ({result:?})"
     );
 }
@@ -45,7 +45,7 @@ async fn reserved_flags_on_inbound_suback_is_malformed(sut: ClientSutHandle) {
         .await
         .unwrap()
         .unwrap();
-    let still_connected = s.client.is_connected().await;
+    let still_connected = still_connected(&s.client).await;
     assert!(
         result.is_err() && !still_connected,
         "[MQTT-2.1.3-1] SUBACK with reserved flag bits 0x2 accepted as a valid acknowledgement ({result:?}, still connected={still_connected})"

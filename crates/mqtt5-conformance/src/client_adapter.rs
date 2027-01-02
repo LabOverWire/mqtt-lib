@@ -21,8 +21,8 @@
 
 use crate::client_sut::{
     ClientCapabilities, ClientError, ClientFuture, ClientRequirement, ClientSut, ClientSutHandle,
-    ClientUnderTest, ConnectOutcome, ConnectSpec, PublishOutcome, PublishSpec, ReceivedMessage,
-    Settle,
+    ClientUnderTest, ConnectOutcome, ConnectSpec, ConnectionState, PublishOutcome, PublishSpec,
+    ReceivedMessage, Settle,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -36,7 +36,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 
 const LINE_CAPACITY: usize = 1024;
-const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(120);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -177,7 +177,7 @@ impl ExternalClientSut {
             }
             Err(_) => {
                 return Err(ClientError(
-                    "adapter sent no hello within 30 seconds".into(),
+                    "adapter sent no hello within 120 seconds".into(),
                 ))
             }
         };
@@ -352,12 +352,6 @@ impl AdapterClient {
                 .map_err(|error| ClientError(format!("unexpected adapter result {value}: {error}")))
         })
     }
-
-    fn settle(&self, ids: Vec<u64>, settle: Settle) {
-        if let Err(error) = self.send(Operation::Settle { ids, settle }) {
-            tracing::warn!(error = %error.0, "cannot send settle to the adapter");
-        }
-    }
 }
 
 async fn write_lines(child: Child, mut stdin: ChildStdin, mut outgoing: mpsc::Receiver<String>) {
@@ -460,7 +454,7 @@ impl ClientUnderTest for AdapterClient {
         })
     }
 
-    fn settle_deferred(&self, settle: Settle) -> usize {
+    fn settle_deferred(&self, settle: Settle) -> ClientFuture<Result<usize, ClientError>> {
         let ids = std::mem::take(
             &mut self
                 .inbox
@@ -468,23 +462,19 @@ impl ClientUnderTest for AdapterClient {
                 .unwrap_or_else(PoisonError::into_inner)
                 .deferred,
         );
-        let settled = ids.len();
-        if settled > 0 {
-            self.settle(ids, settle);
-        }
-        settled
+        self.call_as(Operation::Settle { ids, settle })
     }
 
-    fn settle_newest_deferred(&self, settle: Settle) -> bool {
+    fn settle_newest_deferred(&self, settle: Settle) -> ClientFuture<Result<usize, ClientError>> {
         let newest = self
             .inbox
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .deferred
             .pop();
-        newest.is_some_and(|id| {
-            self.settle(vec![id], settle);
-            true
+        self.call_as(Operation::Settle {
+            ids: newest.into_iter().collect(),
+            settle,
         })
     }
 
@@ -502,9 +492,9 @@ impl ClientUnderTest for AdapterClient {
         self.call_as(Operation::Reauthenticate)
     }
 
-    fn is_connected(&self) -> ClientFuture<bool> {
+    fn connection_state(&self) -> ClientFuture<Result<ConnectionState, ClientError>> {
         let call = self.call_as::<bool>(Operation::IsConnected);
-        Box::pin(async move { call.await.unwrap_or(false) })
+        Box::pin(async move { call.await.map(ConnectionState::from) })
     }
 
     fn received(&self) -> Vec<ReceivedMessage> {
@@ -521,7 +511,7 @@ pub use serve::serve_mqtt5_adapter;
 
 #[cfg(feature = "inprocess-fixture")]
 mod serve {
-    use super::{encode_line, AdapterOutput, Operation, Outcome, Request, LINE_CAPACITY};
+    use super::{encode_line, AdapterOutput, Operation, Outcome, Request};
     use crate::client_sut::inprocess::{mqtt5_capabilities, settle_token, Inbox, Mqtt5Client};
     use crate::client_sut::{ReceivedMessage, Settle};
     use mqtt5::AckToken;
@@ -532,7 +522,7 @@ mod serve {
     use tokio::task::JoinSet;
 
     struct StreamInbox {
-        lines: mpsc::Sender<String>,
+        lines: mpsc::UnboundedSender<String>,
         deferred: Mutex<Vec<(u64, AckToken)>>,
         next_deferred: AtomicU64,
     }
@@ -573,7 +563,7 @@ mod serve {
             };
             match encode_line(&event) {
                 Ok(line) => {
-                    if let Err(error) = self.lines.try_send(line) {
+                    if let Err(error) = self.lines.send(line) {
                         tracing::warn!(%error, "cannot report a received message");
                     }
                 }
@@ -633,10 +623,10 @@ mod serve {
             .as_u64()
     }
 
-    async fn reply(lines: &mpsc::Sender<String>, id: u64, result: Outcome) {
+    fn reply(lines: &mpsc::UnboundedSender<String>, id: u64, result: Outcome) {
         match encode_line(&AdapterOutput::Reply { id, result }) {
             Ok(line) => {
-                if lines.send(line).await.is_err() {
+                if lines.send(line).is_err() {
                     tracing::debug!(id, "output closed before the reply");
                 }
             }
@@ -646,7 +636,7 @@ mod serve {
 
     async fn write_output<W: AsyncWrite + Unpin>(
         mut output: W,
-        mut lines: mpsc::Receiver<String>,
+        mut lines: mpsc::UnboundedReceiver<String>,
     ) -> std::io::Result<()> {
         while let Some(line) = lines.recv().await {
             output.write_all(line.as_bytes()).await?;
@@ -666,7 +656,7 @@ mod serve {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let (lines, outgoing) = mpsc::channel(LINE_CAPACITY);
+        let (lines, outgoing) = mpsc::unbounded_channel();
         let writer = tokio::spawn(write_output(output, outgoing));
         let hello = AdapterOutput::Hello {
             name: "mqtt5".to_owned(),
@@ -677,7 +667,7 @@ mod serve {
                 .collect(),
         };
         let hello = encode_line(&hello).map_err(|error| std::io::Error::other(error.0))?;
-        lines.send(hello).await.map_err(std::io::Error::other)?;
+        lines.send(hello).map_err(std::io::Error::other)?;
 
         let mut client: Option<(Client, Arc<StreamInbox>)> = None;
         let mut calls = JoinSet::new();
@@ -693,8 +683,7 @@ mod serve {
                             &lines,
                             id,
                             Outcome::Error(format!("unreadable request: {error}")),
-                        )
-                        .await;
+                        );
                     }
                     continue;
                 }
@@ -707,24 +696,24 @@ mod serve {
                         next_deferred: AtomicU64::new(1),
                     });
                     client = Some((Arc::new(Mqtt5Client::new(spec, Arc::clone(&inbox))), inbox));
-                    reply(&lines, id, Outcome::Ok(serde_json::Value::Null)).await;
+                    reply(&lines, id, Outcome::Ok(serde_json::Value::Null));
                 }
                 (Operation::Create { .. }, Some(_)) => {
-                    reply(&lines, id, Outcome::Error("client already created".into())).await;
+                    reply(&lines, id, Outcome::Error("client already created".into()));
                 }
                 (_, None) => {
-                    reply(&lines, id, Outcome::Error("no client created".into())).await;
+                    reply(&lines, id, Outcome::Error("no client created".into()));
                 }
                 (Operation::Settle { ids, settle }, Some((_, inbox))) => {
                     let settled = inbox.settle_ids(&ids, settle);
-                    reply(&lines, id, Outcome::Ok(serde_json::json!(settled))).await;
+                    reply(&lines, id, Outcome::Ok(serde_json::json!(settled)));
                 }
                 (operation, Some((mqtt5, _))) => {
                     let mqtt5 = Arc::clone(mqtt5);
                     let lines = lines.clone();
                     calls.spawn(async move {
                         let result = perform(mqtt5, operation).await;
-                        reply(&lines, id, result).await;
+                        reply(&lines, id, result);
                     });
                 }
             }

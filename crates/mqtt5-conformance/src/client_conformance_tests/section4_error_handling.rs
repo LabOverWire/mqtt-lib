@@ -1,4 +1,4 @@
-use super::common::{begin, finish, inject_after_subscribe, read_connect, start};
+use super::common::{begin, finish, inject_after_subscribe, read_connect, start, still_connected};
 use super::section1_data_repr::surrogate_topic_publish;
 use crate::client_conformance_test;
 use crate::client_sut::{ClientSutHandle, ConnectSpec};
@@ -54,7 +54,7 @@ async fn network_connection_closed_after_server_disconnect(sut: ClientSutHandle)
     assert!(
         close.closed,
         "[MQTT-4.13.2-1] after a server DISCONNECT 0x8E the client left the network connection open for 4s (is_connected={})",
-        s.client.is_connected().await
+        still_connected(&s.client).await
     );
 }
 

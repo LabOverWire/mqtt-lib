@@ -145,7 +145,7 @@ An adapter is a program that wraps one MQTT client library so the client tests c
 
 The suite starts `program` with no arguments and talks to it over its standard input and output, one JSON object per line. Anything else the adapter writes, such as logs, goes to standard error.
 
-- At startup the suite runs the adapter once, reads its `hello` line for the name and capabilities, and closes its input.
+- At startup the suite runs the adapter once, reads its `hello` line for the name and capabilities, and closes its input. Every start waits up to 120 seconds for `hello`, because the first start of a freshly built binary can be slow.
 - For every client a test creates, the suite starts a new adapter process. The first request is `create`, with the client's settings. When the test drops the client, the suite closes the adapter's input; the adapter then disconnects its client and exits. An adapter still running 5 seconds later is killed.
 - Every request has an `id`, and the adapter answers each one with a `reply` carrying that `id`. Requests can overlap, because a test can start a call and act as the broker while it runs, so replies may come in any order. The suite waits 60 seconds for each reply, and a request left unanswered fails the test.
 - The adapter reports each application message its client receives with a `message` line, whenever it arrives.
@@ -190,7 +190,7 @@ Each request is an object with `id`, `op` and the operation's fields. Byte strin
 | `reauthenticate` | | `null` once the enhanced re-authentication completed |
 | `is_connected` | | `bool` |
 
-An operation the client cannot perform, or that fails, gets an `error` reply, and so does a request the adapter cannot read.
+An operation the client cannot perform, or that fails, gets an `error` reply, and so does a request the adapter cannot read. Tests take the `settle` count as the number of messages settled, and an `error` reply to `settle` or `is_connected` fails the test.
 
 The `spec` of `create` has these fields:
 
@@ -209,7 +209,7 @@ The `spec` of `create` has these fields:
 | `receive_maximum`, `topic_alias_maximum`, `maximum_packet_size` | The CONNECT properties, or `null` to leave them out |
 | `deferred_ack` | Whether the client holds acknowledgements of messages on deferred subscriptions until they are settled |
 
-A short exchange, with the adapter's lines marked `<`:
+A short exchange, with the adapter's lines marked `<` and the `create` spec shortened to a few of its fields (the suite sends all of them):
 
 ```text
 > {"id":1,"op":"create","spec":{"client_id":"c1","keep_alive":{"secs":60,"nanos":0},"clean_start":true,"deferred_ack":false,"announce_authentication_method":true}}
